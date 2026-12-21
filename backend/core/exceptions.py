@@ -107,9 +107,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         request_id, version = _request_context(request)
+        safe_message = (
+            "An internal server error occurred."
+            if exc.status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR
+            else (str(exc.detail) if exc.detail else "HTTP request error.")
+        )
         payload = build_error_response(
             code=f"HTTP_{exc.status_code}",
-            message=str(exc.detail) if exc.detail else "HTTP request error.",
+            message=safe_message,
             request_id=request_id,
             version=version,
         )

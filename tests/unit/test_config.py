@@ -53,12 +53,20 @@ def test_invalid_database_url_raises_validation_error(bad_url: str) -> None:
         ["http://localhost:3000", "*"],
         ["ftp://localhost:3000"],
         ["localhost:3000"],
+        ["http://localhost:3000/api"],
+        ["http://localhost:3000?debug=1"],
     ],
 )
 def test_invalid_cors_origins_raises_validation_error(bad_origins: list[str]) -> None:
-    """Wildcard or malformed CORS origins must be rejected."""
+    """Wildcard, path-bearing, or malformed CORS origins must be rejected."""
     with pytest.raises(ValidationError):
         Settings(_env_file=None, CORS_ORIGINS=bad_origins)
+
+
+def test_invalid_backend_host_raises_validation_error() -> None:
+    """Empty or whitespace-containing BACKEND_HOST must fail validation."""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, BACKEND_HOST="127.0.0.1 0.0.0.0")
 
 
 def test_live_trading_cannot_be_enabled_in_phase_zero() -> None:

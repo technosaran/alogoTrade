@@ -7,6 +7,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-quant_trading}
       POSTGRES_USER: ${POSTGRES_USER:-quant_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      TZ: UTC
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -17,6 +18,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 10s
     security_opt:
       - no-new-privileges:true
 
@@ -44,10 +46,13 @@ services:
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready')"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     read_only: true
@@ -58,6 +63,8 @@ services:
     build:
       context: ./apps/web
       dockerfile: ../../infrastructure/docker/frontend.Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://127.0.0.1:8000}
     container_name: pqts-web
     restart: unless-stopped
     depends_on:
@@ -67,8 +74,20 @@ services:
       NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://127.0.0.1:8000}
     ports:
       - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache
 
 volumes:
   pqts_postgres_data:

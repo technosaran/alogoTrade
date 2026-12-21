@@ -30,11 +30,14 @@ Run the backend API server:
 .\.venv\Scripts\python.exe -m uvicorn backend.api.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Verify database connectivity:
+Verify database connectivity and Alembic offline migration config:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\check_db.py
+.\.venv\Scripts\python.exe -m alembic upgrade head --sql
 ```
+
+For local PostgreSQL backups and non-destructive restores, see [Backup and Recovery](backup-and-recovery.md).
 
 ## 3. Frontend Setup
 

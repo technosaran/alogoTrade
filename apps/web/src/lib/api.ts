@@ -58,6 +58,16 @@ async function fetchEndpoint<T>(path: string): Promise<BackendCheckResult<T>> {
       cache: "no-store",
     });
 
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!contentType.includes("application/json")) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        payload: null,
+        networkError: `Unexpected non-JSON response (HTTP ${response.status}).`,
+      };
+    }
+
     const payload = (await response.json()) as ApiResponse<T>;
     return {
       ok: response.ok && payload.success,

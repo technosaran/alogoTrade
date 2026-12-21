@@ -26,7 +26,7 @@ class DatabaseManager:
         return self._settings.DATABASE_URL is not None
 
     def get_engine(self) -> Engine:
-        """Lazily initialize and return the SQLAlchemy Engine."""
+        """Lazily initialize and return the SQLAlchemy Engine with UTC session defaults."""
         if self._engine is None:
             if self._settings.DATABASE_URL is None:
                 raise RuntimeError("DATABASE_URL is not configured.")
@@ -37,6 +37,8 @@ class DatabaseManager:
                 pool_timeout=self._settings.DB_POOL_TIMEOUT_SECONDS,
                 pool_pre_ping=True,
                 echo=self._settings.DB_ECHO,
+                hide_parameters=not self._settings.DB_ECHO,
+                connect_args={"options": "-c timezone=utc"},
             )
         return self._engine
 
@@ -60,8 +62,11 @@ class DatabaseManager:
             with engine.connect() as connection:
                 connection.execute(text("SELECT 1"))
             return True
-        except SQLAlchemyError:
-            logger.warning("PostgreSQL connectivity check failed")
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "PostgreSQL connectivity check failed",
+                extra={"error_type": type(exc).__name__},
+            )
             return False
 
     def dispose(self) -> None:

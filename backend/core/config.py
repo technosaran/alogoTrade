@@ -54,6 +54,14 @@ class Settings(BaseSettings):
             raise ValueError("API_V1_PREFIX must not end with '/'.")
         return cleaned
 
+    @field_validator("BACKEND_HOST")
+    @classmethod
+    def validate_backend_host(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("BACKEND_HOST must be a non-empty host without whitespace.")
+        return cleaned
+
     @field_validator("CORS_ORIGINS")
     @classmethod
     def validate_cors_origins(cls, origins: list[str]) -> list[str]:
@@ -65,8 +73,16 @@ class Settings(BaseSettings):
             if cleaned == "*":
                 raise ValueError("Wildcard '*' is forbidden in CORS_ORIGINS.")
             parsed = urlparse(cleaned)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-                raise ValueError(f"Invalid CORS origin '{origin}'. Must be http(s)://host[:port].")
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    f"Invalid CORS origin '{origin}'. Must be http(s)://host[:port] with no path."
+                )
             validated.append(cleaned)
         return validated
 

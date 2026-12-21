@@ -1,6 +1,7 @@
 """Unit tests for architectural boundaries and SQLAlchemy storage lifecycle."""
 
-from unittest.mock import MagicMock
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
@@ -94,3 +95,39 @@ def test_alembic_script_directory_loads_cleanly() -> None:
     alembic_cfg = Config("alembic.ini")
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     assert script_dir.dir.endswith("migrations")
+
+
+def test_database_manager_enforces_utc_and_parameter_hiding() -> None:
+    """Engine configuration enforces UTC session timezone and hides SQL parameters."""
+    settings = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql+psycopg://quant_user:pass@127.0.0.1:5432/quant_trading",
+        DB_ECHO=False,
+    )
+    manager = DatabaseManager(settings)
+    with patch("backend.storage.database.create_engine") as mock_create_engine:
+        mock_create_engine.return_value = MagicMock()
+        manager.get_engine()
+
+    _, kwargs = mock_create_engine.call_args
+    assert kwargs["hide_parameters"] is True
+    assert kwargs["connect_args"] == {"options": "-c timezone=utc"}
+
+
+def test_postgres_init_sql_uses_dynamic_database_timezone() -> None:
+    """init.sql avoids invalid ALTER DATABASE CURRENT syntax and uses current_database()."""
+    sql_text = Path("infrastructure/database/init.sql").read_text(encoding="utf-8")
+    assert "ALTER DATABASE CURRENT" not in sql_text.upper()
+    assert "current_database()" in sql_text
+    assert "'UTC'" in sql_text
+
+
+def test_dockerfiles_enforce_correct_build_order_and_deterministic_npm_ci() -> None:
+    """Verify backend copies source before pip install and frontend uses strict npm ci."""
+    backend_df = Path("infrastructure/docker/backend.Dockerfile").read_text(encoding="utf-8")
+    assert backend_df.index("COPY backend ./backend") < backend_df.index("pip install .")
+    assert "README.md" in backend_df
+
+    frontend_df = Path("infrastructure/docker/frontend.Dockerfile").read_text(encoding="utf-8")
+    assert "npm ci" in frontend_df
+    assert "npm install" not in frontend_df

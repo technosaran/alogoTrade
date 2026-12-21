@@ -28,10 +28,12 @@ coverage.xml
 htmlcov/
 
 # Database dumps & local SQLite artifacts
+backups/
 *.db
 *.sqlite
 *.sqlite3
 *.dump
+*.sha256
 *.bak
 *.sql.gz
 
@@ -42,6 +44,7 @@ apps/web/out/
 apps/web/dist/
 apps/web/coverage/
 apps/web/next-env.d.ts
+apps/web/AGENTS.md
 *.tsbuildinfo
 
 # Logs & OS artifacts

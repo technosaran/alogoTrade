@@ -5,9 +5,10 @@ import os
 from alembic import command
 from alembic.config import Config
 import pytest
+from sqlalchemy import text
 
 from backend.core.config import Settings
-from backend.storage.database import check_database_connection
+from backend.storage.database import DatabaseManager, check_database_connection
 
 
 def test_alembic_offline_sql_generation() -> None:
@@ -30,3 +31,11 @@ def test_live_postgresql_connectivity() -> None:
     assert check_database_connection(settings) is True, (
         "Configured PostgreSQL instance is unreachable."
     )
+
+    manager = DatabaseManager(settings)
+    try:
+        with manager.get_engine().connect() as connection:
+            tz = connection.execute(text("SHOW TIMEZONE")).scalar_one()
+        assert str(tz).upper() == "UTC"
+    finally:
+        manager.dispose()
