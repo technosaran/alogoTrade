@@ -1,0 +1,83 @@
+"""Unit tests for configuration and environment variable validation."""
+
+from pydantic import ValidationError
+import pytest
+
+from backend.core.config import Settings, clear_settings_cache, get_settings
+
+
+def test_default_settings_are_safe_for_phase_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default configuration disables trading and requires no secrets to boot."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    clear_settings_cache()
+
+    settings = Settings(_env_file=None)
+    assert settings.APP_NAME == "personal-quant-trading-system"
+    assert settings.API_V1_PREFIX == "/api/v1"
+    assert settings.TRADING_MODE == "disabled"
+    assert settings.LIVE_TRADING_ENABLED is False
+    assert settings.is_database_configured is False
+    assert "http://localhost:3000" in settings.CORS_ORIGINS
+
+
+def test_valid_postgresql_database_url_is_masked() -> None:
+    """Configured PostgreSQL URLs are accepted and masked via SecretStr."""
+    settings = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql+psycopg://quant_user:super_secret@127.0.0.1:5432/quant_trading",
+    )
+    assert settings.is_database_configured is True
+    assert "super_secret" not in str(settings.DATABASE_URL)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "mysql://user:pass@localhost:3306/db",
+        "sqlite:///local.db",
+        "postgresql+psycopg://localhost",
+        "not-a-url",
+    ],
+)
+def test_invalid_database_url_raises_validation_error(bad_url: str) -> None:
+    """Non-PostgreSQL or malformed database URLs must fail validation."""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, DATABASE_URL=bad_url)
+
+
+@pytest.mark.parametrize(
+    "bad_origins",
+    [
+        [],
+        ["*"],
+        ["http://localhost:3000", "*"],
+        ["ftp://localhost:3000"],
+        ["localhost:3000"],
+    ],
+)
+def test_invalid_cors_origins_raises_validation_error(bad_origins: list[str]) -> None:
+    """Wildcard or malformed CORS origins must be rejected."""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, CORS_ORIGINS=bad_origins)
+
+
+def test_live_trading_cannot_be_enabled_in_phase_zero() -> None:
+    """LIVE_TRADING_ENABLED=True must be rejected at configuration load time."""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, LIVE_TRADING_ENABLED=True)
+
+
+@pytest.mark.parametrize("bad_prefix", ["api/v1", "/api/v1/"])
+def test_invalid_api_prefix_raises_validation_error(bad_prefix: str) -> None:
+    """API prefix must start with '/' and not have a trailing '/'."""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, API_V1_PREFIX=bad_prefix)
+
+
+def test_get_settings_cache_returns_singleton_until_cleared() -> None:
+    """get_settings caches validated configuration until explicitly cleared."""
+    clear_settings_cache()
+    first = get_settings()
+    second = get_settings()
+    assert first is second
+    clear_settings_cache()
