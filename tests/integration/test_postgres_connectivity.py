@@ -201,5 +201,58 @@ def test_live_postgresql_connectivity() -> None:
         # 1000 INR / ~409 INR per 4-share BUY -> at most 2 filled, 2 risk rejected!
         assert race_statuses.count(OrderStatus.FILLED.value) == 2
         assert race_statuses.count(OrderStatus.RISK_REJECTED.value) == 2
+
+        # Phase 2 PostgreSQL verification: dataset import, backtest, reproduce, and immutability
+        from backend.backtesting.engine import BacktestingEngine
+        from backend.market_data.datasets import HistoricalDatasetService
+
+        with manager.get_session_factory()() as p2_session:
+            p2_csv = "\n".join(
+                [
+                    "timestamp,open,high,low,close,volume",
+                    "2026-01-02,100,102,99,100,10000",
+                    "2026-01-05,99,100,97,98,10000",
+                    "2026-01-06,97,98,95,96,10000",
+                    "2026-01-07,96,97,94,95,10000",
+                    "2026-01-08,95,112,94,110,10000",
+                    "2026-01-09,112,122,111,120,10000",
+                    "2026-01-12,120,121,117,118,10000",
+                    "2026-01-13,115,116,79,80,10000",
+                    "2026-01-14,82,85,80,83,10000",
+                ]
+            )
+            ds_res = HistoricalDatasetService().import_csv_dataset(
+                p2_session, instrument_id=inst_id, timeframe="1d", csv_text=p2_csv
+            )
+            bt_engine = BacktestingEngine(settings=settings)
+            bt_run = bt_engine.run_backtest(
+                p2_session,
+                dataset_id=ds_res.dataset.id,
+                strategy_id="sma_crossover",
+                strategy_params={"fast_period": 2, "slow_period": 4},
+                initial_capital=Decimal("50000"),
+                slippage_bps=Decimal("5"),
+                max_participation_rate=Decimal("0.20"),
+            )
+            p2_session.commit()
+            bt_repro = bt_engine.reproduce_backtest(p2_session, bt_run.id)
+            assert bt_repro.final_equity == bt_run.final_equity
+            p2_session.commit()
+
+        with manager.get_engine().connect() as conn2:
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("UPDATE backtest_runs SET status = 'FAILED'"))
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises(IntegrityError):
+                conn2.execute(text("UPDATE historical_datasets SET status = 'BAD'"))
+                conn2.commit()
+            conn2.rollback()
+
+        # Verify 0004 downgrade to Phase 1 0003 preserves Phase 1 accounts, then re-upgrade
+        command.downgrade(alembic_cfg, "0003_phase1_final_safety")
+        command.upgrade(alembic_cfg, "head")
+        with manager.get_session_factory()() as p1_check:
+            assert PortfolioAccountingService().verify_trial_balance(p1_check, acct_id).is_balanced
     finally:
         manager.dispose()

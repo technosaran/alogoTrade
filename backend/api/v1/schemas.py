@@ -349,3 +349,229 @@ class FeeScheduleResponse(BaseModel):
     gst_on_charges_bps: StrictDecimal
     sec_sell_bps: StrictDecimal
     notes: str
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Historical Datasets, Indicators, Strategies, Backtesting Schemas
+# ---------------------------------------------------------------------------
+
+
+class ImportHistoricalDatasetRequest(BaseModel):
+    instrument_id: uuid.UUID
+    timeframe: Literal["1m", "5m", "15m", "1h", "1d"] = "1d"
+    csv_text: str = Field(min_length=10)
+    source: str = Field(default="local_csv", min_length=1, max_length=64)
+    license_note: str = Field(
+        default="User-supplied historical CSV dataset; offline research only.",
+        min_length=1,
+        max_length=255,
+    )
+    is_adjusted: bool = False
+    fail_on_invalid_rows: bool = True
+
+
+class HistoricalDatasetResponse(BaseModel):
+    id: uuid.UUID
+    instrument_id: uuid.UUID
+    exchange: str
+    symbol: str
+    timeframe: str
+    version: int
+    dataset_tag: str
+    source: str
+    license_note: str
+    is_adjusted: bool
+    status: str
+    record_count: int
+    accepted_count: int
+    rejected_count: int
+    missing_bars_count: int
+    start_timestamp: datetime
+    end_timestamp: datetime
+    checksum_sha256: str
+    imported_at: datetime
+
+
+class DatasetBarPreviewResponse(BaseModel):
+    bar_index: int
+    bar_timestamp: datetime
+    open: StrictDecimal
+    high: StrictDecimal
+    low: StrictDecimal
+    close: StrictDecimal
+    volume: StrictDecimal
+
+
+class HistoricalDatasetReportResponse(BaseModel):
+    dataset: HistoricalDatasetResponse
+    validation_report: dict[str, object]
+    bars_preview: list[DatasetBarPreviewResponse]
+
+
+class IndicatorCalculationResponse(BaseModel):
+    dataset_id: uuid.UUID
+    dataset_version: int
+    timeframe: str
+    timestamps: list[datetime]
+    closes: list[StrictDecimal]
+    series: dict[str, list[StrictDecimal | None]]
+
+
+class StrategyParameterSpecResponse(BaseModel):
+    name: str
+    param_type: str
+    default: int | str
+    description: str
+    min_value: str | None = None
+    max_value: str | None = None
+    choices: list[str] = []
+
+
+class StrategyDefinitionResponse(BaseModel):
+    strategy_id: str
+    name: str
+    description: str
+    version: str
+    supported_asset_classes: list[str]
+    supported_regions: list[str]
+    supported_timeframes: list[str]
+    parameters: list[StrategyParameterSpecResponse]
+    entry_conditions: str
+    exit_conditions: str
+    position_sizing: str
+    risk_constraints: str
+    disclaimer: str
+
+
+class ValidateStrategyRequest(BaseModel):
+    strategy_id: str = Field(min_length=1, max_length=64)
+    parameters: dict[str, object] = Field(default_factory=dict)
+    instrument_id: uuid.UUID | None = None
+    timeframe: Literal["1m", "5m", "15m", "1h", "1d"] | None = None
+
+
+class ValidateStrategyResponse(BaseModel):
+    valid: bool
+    strategy_id: str
+    strategy_version: str
+    normalized_parameters: dict[str, object]
+
+
+class BacktestRiskConfigRequest(BaseModel):
+    max_position_pct: StrictDecimal = Decimal("1.00")
+    max_capital_allocation_pct: StrictDecimal = Decimal("1.00")
+    max_order_notional: StrictDecimal = Decimal("10000000")
+    max_daily_loss: StrictDecimal | None = None
+    max_drawdown_pct: StrictDecimal = Decimal("0.50")
+
+
+class RunBacktestRequest(BaseModel):
+    dataset_id: uuid.UUID
+    strategy_id: str = Field(min_length=1, max_length=64)
+    strategy_params: dict[str, object] = Field(default_factory=dict)
+    initial_capital: StrictDecimal
+    fee_schedule_code: str | None = None
+    slippage_bps: StrictDecimal = Decimal("5")
+    max_participation_rate: StrictDecimal = Decimal("0.10")
+    risk_config: BacktestRiskConfigRequest = Field(default_factory=BacktestRiskConfigRequest)
+    start_timestamp: datetime | None = None
+    end_timestamp: datetime | None = None
+
+
+class BacktestRunResponse(BaseModel):
+    id: uuid.UUID
+    reproduced_from_run_id: uuid.UUID | None
+    dataset_id: uuid.UUID
+    dataset_version: int
+    dataset_checksum_sha256: str
+    instrument_id: uuid.UUID
+    timeframe: str
+    strategy_id: str
+    strategy_version: str
+    strategy_params: dict[str, object]
+    initial_capital: StrictDecimal
+    final_equity: StrictDecimal
+    fee_schedule_code: str
+    fee_schedule_snapshot: dict[str, object]
+    slippage_bps: StrictDecimal
+    max_participation_rate: StrictDecimal
+    risk_config: dict[str, object]
+    assumptions: dict[str, object]
+    metrics: dict[str, object]
+    engine_version: str
+    start_timestamp: datetime
+    end_timestamp: datetime
+    status: str
+    created_at: datetime
+    completed_at: datetime
+
+
+class BacktestTradeResponse(BaseModel):
+    id: int
+    entry_bar_index: int
+    exit_bar_index: int
+    entry_timestamp: datetime
+    exit_timestamp: datetime
+    side: str
+    quantity: StrictDecimal
+    entry_price: StrictDecimal
+    exit_price: StrictDecimal
+    gross_pnl: StrictDecimal
+    fees_and_taxes: StrictDecimal
+    slippage_cost: StrictDecimal
+    net_pnl: StrictDecimal
+    return_pct: StrictDecimal
+    holding_bars: int
+    holding_seconds: int
+    entry_reason: str
+    exit_reason: str
+
+
+class BacktestOrderResponse(BaseModel):
+    id: uuid.UUID
+    signal_bar_index: int
+    signal_timestamp: datetime
+    execution_bar_index: int | None
+    execution_timestamp: datetime | None
+    side: str
+    order_type: str
+    quantity: StrictDecimal
+    filled_quantity: StrictDecimal
+    limit_price: StrictDecimal | None
+    stop_price: StrictDecimal | None
+    fill_price: StrictDecimal | None
+    status: str
+    reason: str
+
+
+class BacktestEquityPointResponse(BaseModel):
+    bar_index: int
+    bar_timestamp: datetime
+    position_quantity: StrictDecimal
+    cash_balance: StrictDecimal
+    market_value: StrictDecimal
+    equity: StrictDecimal
+    drawdown_amount: StrictDecimal
+    drawdown_pct: StrictDecimal
+    daily_realized_pnl: StrictDecimal
+
+
+class CompareBacktestsRequest(BaseModel):
+    run_ids: list[uuid.UUID] = Field(min_length=2, max_length=10)
+
+
+class BacktestComparisonItemResponse(BaseModel):
+    run: BacktestRunResponse
+    equity_curve: list[BacktestEquityPointResponse]
+
+
+class BacktestComparisonResponse(BaseModel):
+    instrument_id: uuid.UUID
+    timeframe: str
+    start_timestamp: datetime
+    end_timestamp: datetime
+    initial_capital: StrictDecimal
+    fee_schedule_code: str
+    slippage_bps: StrictDecimal
+    max_participation_rate: StrictDecimal
+    runs: list[BacktestComparisonItemResponse]

@@ -14,17 +14,17 @@ All trading subsystems communicate across **explicit `Protocol` interfaces** def
    - Has zero dependencies on `api/`, `storage/`, or broker adapters.
 
 3. **`backend/market_data/`**
-   - Implements `MarketDataProvider` in Phase 1+ to normalize Indian and global market feeds into `MarketBar` objects.
+   - Implements `MarketDataProvider` (`local_csv`, optional delayed `stooq_eod`) and `HistoricalDatasetService` (`historical_datasets`, `historical_dataset_bars`) with versioned CSV ingestion, validation reports, and missing-candle detection.
 
 4. **`backend/research/`**
-   - Quantitative notebooks/modules for statistical research, factor construction, and signal diagnostics using NumPy, Pandas, and SciPy.
+   - Implements causal, zero-lookahead technical indicators (`SMA`, `EMA`, `RSI`, `MACD`, `Bollinger Bands`, `ATR`, `Rolling Volatility`, `Volume MA`) and `ResearchIndicatorService`.
 
 5. **`backend/strategies/`**
-   - Implements `Strategy.generate_intents(...) -> Sequence[OrderIntent]`.
+   - Implements `BaseResearchStrategy` & allowlisted `StrategyRegistry` (`sma_crossover`, `ema_crossover`, `rsi_threshold`, `bollinger_mean_reversion`, `macd_crossover`) with typed parameter validation and **zero Python `eval`/`exec`**.
    - **Hard Rule:** Strategies may never import `backend/execution/` or broker SDKs, and may never place orders directly.
 
 6. **`backend/backtesting/`**
-   - Implements `BacktestEngine` for deterministic historical simulation over `MarketBar` streams.
+   - Implements `BacktestingEngine` (`backtest_runs`, `backtest_orders`, `backtest_trades`, `backtest_equity_points`) and `compute_backtest_metrics` strictly isolated from Phase 1 paper trading accounts (`portfolio_accounts`, `orders`).
 
 7. **`backend/risk/`**
    - Implements `RiskValidator.validate(intent, portfolio) -> RiskDecision`.

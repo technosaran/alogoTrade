@@ -8,6 +8,7 @@ from backend.api.v1.instruments import router as instruments_router
 from backend.api.v1.market_data import router as market_data_router
 from backend.api.v1.orders import router as orders_router
 from backend.api.v1.portfolio import router as portfolio_router
+from backend.api.v1.research import router as research_router
 from backend.api.v1.risk import router as risk_router
 from backend.api.v1.system import router as system_router
 
@@ -19,4 +20,5 @@ api_v1_router.include_router(market_data_router)
 api_v1_router.include_router(risk_router)
 api_v1_router.include_router(portfolio_router)
 api_v1_router.include_router(orders_router)
+api_v1_router.include_router(research_router)
 api_v1_router.include_router(audit_router)

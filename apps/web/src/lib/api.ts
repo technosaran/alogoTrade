@@ -122,12 +122,19 @@ export function getApiBaseUrl(): string {
   );
 }
 
-async function fetchEndpoint<T>(path: string): Promise<BackendCheckResult<T>> {
+export async function requestEndpoint<T>(
+  path: string,
+  options?: { method?: "GET" | "POST"; body?: unknown },
+): Promise<BackendCheckResult<T>> {
   const url = `${getApiBaseUrl()}${path}`;
   try {
     const response = await fetch(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
+      method: options?.method ?? "GET",
+      headers: {
+        Accept: "application/json",
+        ...(options?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       cache: "no-store",
     });
 
@@ -158,6 +165,10 @@ async function fetchEndpoint<T>(path: string): Promise<BackendCheckResult<T>> {
       networkError: message,
     };
   }
+}
+
+async function fetchEndpoint<T>(path: string): Promise<BackendCheckResult<T>> {
+  return requestEndpoint<T>(path, { method: "GET" });
 }
 
 export function fetchSystemHealth(): Promise<BackendCheckResult<HealthReport>> {

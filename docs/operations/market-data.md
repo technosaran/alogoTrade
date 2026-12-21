@@ -21,3 +21,10 @@
 1. **Future-Dated Bar Rejection:** Bars with `bar_timestamp > evaluation_time_utc` are rejected by both `PreTradeRiskValidator` and `PaperExecutionAdapter`.
 2. **EOD-as-Intraday Protection:** `1d` EOD bars from prior local trading dates are always rejected for fills, and same-day `1d` fills are blocked by default (`PAPER_ALLOW_EOD_FILLS=false`) so delayed EOD closes are never treated as real-time intraday execution prices.
 3. **Intraday Staleness Bound:** Intraday bars (`1m`, `5m`, `15m`, `1h`) must match the current exchange local date and fall within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES` (default `60` minutes).
+
+## Phase 2 Historical Dataset Import & Validation (`POST /api/v1/research/datasets/import`)
+
+- **Immutable Versioning:** Each CSV import creates a new version (`v1`, `v2`, ...) keyed by `(instrument_id, timeframe, version)` with SHA-256 checksum, `start_timestamp`/`end_timestamp`, and UTC normalization. Earlier dataset versions are never overwritten.
+- **Row-Level Validation Report:** Duplicate timestamps, negative/zero OHLC prices, negative volumes, invalid `high`/`low` relationships, invalid timezones, and optional future-dated bars are flagged in `validation_report["rejected_rows"]`. With `fail_on_invalid_rows=true` (default), invalid rows reject the batch cleanly.
+- **Missing Candle Detection:** Daily datasets (`1d`) detect missing expected exchange sessions using `TradingCalendarModel` & holiday overrides; intraday datasets detect step gaps exceeding the candle interval.
+

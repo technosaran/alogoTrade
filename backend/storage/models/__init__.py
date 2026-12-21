@@ -18,11 +18,25 @@ from backend.storage.models.portfolio import (
     PortfolioAccountModel,
     PositionModel,
 )
+from backend.storage.models.research import (
+    BacktestEquityPointModel,
+    BacktestOrderModel,
+    BacktestRunModel,
+    BacktestTradeModel,
+    HistoricalDatasetBarModel,
+    HistoricalDatasetModel,
+)
 
 __all__ = [
     "AuditEventModel",
+    "BacktestEquityPointModel",
+    "BacktestOrderModel",
+    "BacktestRunModel",
+    "BacktestTradeModel",
     "CalendarOverrideModel",
     "FeeScheduleModel",
+    "HistoricalDatasetBarModel",
+    "HistoricalDatasetModel",
     "IngestionRunModel",
     "InstrumentModel",
     "JournalEntryModel",
