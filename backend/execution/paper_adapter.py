@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
-import uuid
+import hashlib
 
 from backend.core.config import Settings
 from backend.core.domain import (
@@ -28,7 +28,7 @@ class PaperFillOutcome:
     """Deterministic simulation result for a risk-approved paper order."""
 
     filled: bool
-    status: str  # FILLED | PARTIALLY_FILLED | RESTING | NO_DATA | STALE_DATA | NO_LIQUIDITY
+    status: str  # FILLED | PARTIALLY_FILLED | RESTING | AMBIGUOUS_PATH | NO_DATA | STALE_DATA
     reason: str
     fill_quantity: Decimal = ZERO
     fill_price: Decimal = ZERO
@@ -44,15 +44,19 @@ class PaperExecutionAdapter:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def submit_order(self, order: ValidatedOrder) -> ExecutionReceipt:
+    def submit_order(
+        self, order: ValidatedOrder, *, submitted_at: datetime | None = None
+    ) -> ExecutionReceipt:
         """Acknowledge a risk-approved paper order without assuming immediate fill."""
         if order.environment != ExecutionEnvironment.PAPER or self._settings.LIVE_TRADING_ENABLED:
             raise LiveTradingDisabledError("PaperExecutionAdapter only accepts PAPER orders.")
 
-        now_utc = datetime.now(UTC)
+        now_utc = (submitted_at or order.approved_at or datetime.now(UTC)).astimezone(UTC)
+        client_id = order.intent.idempotency_key or order.validation_id
+        receipt_digest = hashlib.sha256(f"{order.validation_id}|{client_id}".encode()).hexdigest()
         return ExecutionReceipt(
-            client_order_id=order.intent.idempotency_key or order.validation_id,
-            broker_order_id=f"PAPER-{uuid.uuid4().hex[:16]}",
+            client_order_id=client_id,
+            broker_order_id=f"PAPER-{receipt_digest[:16]}",
             environment=ExecutionEnvironment.PAPER,
             status="ACKNOWLEDGED",
             submitted_at=now_utc,
@@ -86,16 +90,16 @@ class PaperExecutionAdapter:
           - SELL: triggers when bar.low <= stop_price. Gap-through-stop uses bar.open if
             bar.open <= stop_price else stop_price, then subtracts adverse SELL slippage.
         - STOP_LIMIT:
-          - BUY: requires stop trigger (bar.high >= stop_price). Effective trigger price is
-            bar.open if bar.open >= stop_price else stop_price. If trigger > limit_price and
-            bar.low > limit_price, gap exceeded limit and order stays RESTING; if bar.low <=
-            limit_price <= trigger, fills at limit_price; otherwise fills at min(limit_price,
-            slipped trigger). Never exceeds limit_price.
-          - SELL: requires stop trigger (bar.low <= stop_price). Effective trigger price is
-            bar.open if bar.open <= stop_price else stop_price. If trigger < limit_price and
-            bar.high < limit_price, gap fell below limit and order stays RESTING; if bar.high >=
-            limit_price >= trigger, fills at limit_price; otherwise fills at max(limit_price,
-            slipped trigger). Never falls below limit_price.
+          - Conservative OHLC ordering check: when post-trigger limit recovery is required
+            (trigger_px > limit_price for BUY, trigger_px < limit_price for SELL) and the
+            stop was NOT already triggered at bar.open, an OHLC bar only proves price
+            revisited limit_price AFTER triggering if bar.close is within the limit. If
+            bar.low/bar.high touched the limit while open and close stayed outside it,
+            intrabar sequence is ambiguous and execution stays unfilled (AMBIGUOUS_PATH).
+          - BUY: requires bar.high >= stop_price. If trigger_px > limit_price, requires
+            (triggered_at_open and bar.low <= limit_price) or bar.close <= limit_price.
+          - SELL: requires bar.low <= stop_price. If trigger_px < limit_price, requires
+            (triggered_at_open and bar.high >= limit_price) or bar.close >= limit_price.
         """
         if order.environment != ExecutionEnvironment.PAPER or self._settings.LIVE_TRADING_ENABLED:
             raise LiveTradingDisabledError("Live execution is forbidden in Phase 1.")
@@ -261,7 +265,8 @@ class PaperExecutionAdapter:
                             f"stop={stop_price}."
                         ),
                     )
-                trigger_px = reference_bar.open if reference_bar.open >= stop_price else stop_price
+                triggered_at_open = reference_bar.open >= stop_price
+                trigger_px = reference_bar.open if triggered_at_open else stop_price
                 if trigger_px > limit_price:
                     if reference_bar.low > limit_price:
                         return PaperFillOutcome(
@@ -270,6 +275,19 @@ class PaperExecutionAdapter:
                             reason=(
                                 f"BUY STOP_LIMIT triggered at {trigger_px} above limit "
                                 f"{limit_price} and bar low {reference_bar.low} stayed above limit."
+                            ),
+                        )
+                    can_verify_post_trigger_limit = (
+                        triggered_at_open and reference_bar.low <= limit_price
+                    ) or reference_bar.close <= limit_price
+                    if not can_verify_post_trigger_limit:
+                        return PaperFillOutcome(
+                            filled=False,
+                            status="AMBIGUOUS_PATH",
+                            reason=(
+                                f"Ambiguous OHLC intrabar ordering for BUY STOP_LIMIT: bar touched "
+                                f"limit {limit_price} and stop {stop_price}, "
+                                f"but close {reference_bar.close} > limit."
                             ),
                         )
                     ref_price = limit_price
@@ -293,7 +311,8 @@ class PaperExecutionAdapter:
                             f"stop={stop_price}."
                         ),
                     )
-                trigger_px = reference_bar.open if reference_bar.open <= stop_price else stop_price
+                triggered_at_open = reference_bar.open <= stop_price
+                trigger_px = reference_bar.open if triggered_at_open else stop_price
                 if trigger_px < limit_price:
                     if reference_bar.high < limit_price:
                         return PaperFillOutcome(
@@ -302,6 +321,19 @@ class PaperExecutionAdapter:
                             reason=(
                                 f"SELL STOP_LIMIT triggered at {trigger_px} below limit "
                                 f"{limit_price}; bar high {reference_bar.high} stayed below limit."
+                            ),
+                        )
+                    can_verify_post_trigger_limit = (
+                        triggered_at_open and reference_bar.high >= limit_price
+                    ) or reference_bar.close >= limit_price
+                    if not can_verify_post_trigger_limit:
+                        return PaperFillOutcome(
+                            filled=False,
+                            status="AMBIGUOUS_PATH",
+                            reason=(
+                                "Ambiguous OHLC path for SELL STOP_LIMIT: bar touched "
+                                f"limit {limit_price} and stop {stop_price}, "
+                                f"but close {reference_bar.close} < limit."
                             ),
                         )
                     ref_price = limit_price
@@ -356,6 +388,11 @@ class PaperExecutionAdapter:
             slippage_cost=slippage_cost,
         )
         outcome_status = "FILLED" if exec_qty == remaining_quantity else "PARTIALLY_FILLED"
+        fill_fingerprint = (
+            f"{order.validation_id}|{reference_bar.id}|"
+            f"{reference_bar.bar_timestamp.isoformat()}|{exec_qty}|{fill_price}"
+        )
+        fill_digest = hashlib.sha256(fill_fingerprint.encode("utf-8")).hexdigest()
         return PaperFillOutcome(
             filled=True,
             status=outcome_status,
@@ -368,7 +405,7 @@ class PaperExecutionAdapter:
             reference_price=ref_price,
             slippage_bps=slip_bps,
             fees=fees,
-            external_fill_id=f"PFILL-{uuid.uuid4().hex[:16]}",
+            external_fill_id=f"PFILL-{fill_digest[:16]}",
         )
 
     @staticmethod

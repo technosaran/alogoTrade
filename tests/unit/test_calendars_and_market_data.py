@@ -290,3 +290,81 @@ def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> N
         ).is_open
         is False
     )
+
+
+def test_calendar_import_rejects_duplicates_gaps_and_inconsistent_overrides(
+    db_session: Session,
+) -> None:
+    """Calendar imports reject duplicates, coverage gaps, bad JSON types, and inconsistencies."""
+    cal_svc = MarketCalendarService()
+    cal_svc.seed_defaults(db_session)
+
+    # First mark 2026 COMPLETE
+    cal_svc.import_calendar_schedule(
+        db_session,
+        calendar_code="NSE_CASH",
+        version="2026.2",
+        completeness_status="COMPLETE",
+        coverage_start_date=date(2026, 1, 1),
+        coverage_end_date=date(2026, 12, 31),
+        overrides=[],
+    )
+
+    # Importing 2028 skipping 2027 creates an unverified coverage gap -> rejected
+    with pytest.raises(DomainValidationError, match="Non-contiguous COMPLETE"):
+        cal_svc.import_calendar_schedule(
+            db_session,
+            calendar_code="NSE_CASH",
+            version="2028.1",
+            completeness_status="COMPLETE",
+            coverage_start_date=date(2028, 1, 1),
+            coverage_end_date=date(2028, 12, 31),
+            overrides=[],
+        )
+
+    # Duplicate session_date in import payload -> rejected
+    with pytest.raises(DomainValidationError, match="Duplicate override date"):
+        cal_svc.import_overrides_from_payload(
+            db_session,
+            calendar_code="NSE_CASH",
+            fmt="json",
+            payload_text=(
+                "["
+                '{"session_date":"2027-01-26","name":"Republic Day"},'
+                '{"session_date":"2027-01-26","name":"Duplicate"}'
+                "]"
+            ),
+            version="2027.1",
+            completeness_status="COMPLETE",
+            coverage_start_date=date(2027, 1, 1),
+            coverage_end_date=date(2027, 12, 31),
+        )
+
+    # Non-boolean is_closed string in JSON -> rejected instead of bool("false") == True
+    with pytest.raises(DomainValidationError, match="JSON boolean"):
+        cal_svc.import_overrides_from_payload(
+            db_session,
+            calendar_code="NSE_CASH",
+            fmt="json",
+            payload_text='[{"session_date":"2027-01-26","name":"Bad","is_closed":"false"}]',
+            version="2027.1",
+            completeness_status="COMPLETE",
+            coverage_start_date=date(2027, 1, 1),
+            coverage_end_date=date(2027, 12, 31),
+        )
+
+    # HOLIDAY with open_local/close_local -> rejected
+    with pytest.raises(DomainValidationError, match="cannot specify open_local"):
+        cal_svc.upsert_override(
+            db_session,
+            MarketCalendarOverride(
+                calendar_code="NSE_CASH",
+                session_date=date(2027, 1, 26),
+                name="Republic Day",
+                override_type="HOLIDAY",
+                is_closed=True,
+                open_local=time(9, 15),
+                close_local=time(15, 30),
+                version="2027.1",
+            ),
+        )

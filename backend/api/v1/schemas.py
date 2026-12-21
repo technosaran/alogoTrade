@@ -149,6 +149,7 @@ class RiskPolicyResponse(BaseModel):
     max_open_orders: int
     enforce_market_hours: bool
     allow_short_selling: bool
+    daily_loss_scope: str = "ACCOUNT"
     is_active: bool
     updated_at: datetime
 
@@ -165,6 +166,7 @@ class CreateAccountRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     base_currency: str = Field(min_length=3, max_length=3)
     initial_cash: StrictDecimal
+    reporting_timezone: str = Field(default="UTC", min_length=1, max_length=64)
 
 
 class PositionValuationResponse(BaseModel):
@@ -186,6 +188,7 @@ class AccountSnapshotResponse(BaseModel):
     name: str
     environment: str
     base_currency: str
+    reporting_timezone: str = "UTC"
     cash_balance: StrictDecimal
     reserved_cash: StrictDecimal
     available_cash: StrictDecimal

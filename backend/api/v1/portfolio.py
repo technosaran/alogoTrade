@@ -29,6 +29,7 @@ def _to_snapshot_response(snap: AccountValuationSnapshot) -> AccountSnapshotResp
         name=snap.name,
         environment=snap.environment,
         base_currency=snap.base_currency,
+        reporting_timezone=snap.reporting_timezone,
         cash_balance=snap.cash_balance,
         reserved_cash=snap.reserved_cash,
         available_cash=snap.available_cash,
@@ -72,6 +73,7 @@ def create_account(
         name=body.name,
         base_currency=body.base_currency,
         initial_cash=body.initial_cash,
+        reporting_timezone=body.reporting_timezone,
     )
     AuditService().record(
         session,
@@ -79,7 +81,11 @@ def create_account(
         event_type="ACCOUNT_CREATED",
         entity_type="portfolio_account",
         entity_id=str(account.id),
-        payload={"name": account.name, "base_currency": account.base_currency},
+        payload={
+            "name": account.name,
+            "base_currency": account.base_currency,
+            "reporting_timezone": account.reporting_timezone,
+        },
     )
     snap = svc.get_account_snapshot(session, account.id)
     return build_success_response(

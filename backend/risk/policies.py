@@ -31,6 +31,7 @@ class RiskPolicyService:
             max_open_orders=20,
             enforce_market_hours=True,
             allow_short_selling=False,
+            daily_loss_scope="ACCOUNT",
             is_active=True,
             updated_at=datetime.now(UTC),
         )

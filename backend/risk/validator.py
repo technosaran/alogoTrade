@@ -2,7 +2,6 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -20,7 +19,7 @@ from backend.core.domain import (
 from backend.core.exceptions import LiveTradingDisabledError
 from backend.core.money import ZERO, is_exact_step_multiple, round_money
 from backend.execution.fees import FeeScheduleService
-from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.calendars import MarketCalendarService, validate_timezone_name
 from backend.market_data.ingestion import MarketDataIngestionService, validate_execution_bar
 from backend.market_data.instruments import InstrumentService
 from backend.monitoring.audit import AuditService
@@ -158,10 +157,13 @@ class PreTradeRiskValidator:
             )
         record_check("tick_size", tick_ok, tick_msg)
 
-        # 4. Market calendar session check
+        # 4. Market calendar session check (fail closed unless COMPLETE coverage verified)
         if policy.enforce_market_hours:
             cal_status = self._calendars.evaluate_session(
-                session, instrument.calendar_code, at_utc=now_utc
+                session,
+                instrument.calendar_code,
+                at_utc=now_utc,
+                require_complete_coverage=True,
             )
             record_check("market_hours", cal_status.is_open, cal_status.reason)
         else:
@@ -344,29 +346,34 @@ class PreTradeRiskValidator:
             )
             reserve_needed = ZERO
 
-        # 8. Daily realized loss circuit breaker from dated immutable accounting ledger entries
-        tz = ZoneInfo(instrument.timezone)
+        # 8. Account-level daily realized loss circuit breaker (canonical reporting_timezone)
+        acct_tz_name = getattr(account, "reporting_timezone", "UTC")
+        tz = validate_timezone_name(acct_tz_name)
         local_now = now_utc.astimezone(tz)
         local_day_start = datetime(local_now.year, local_now.month, local_now.day, tzinfo=tz)
         local_day_end = local_day_start + timedelta(days=1)
+        window_start_utc = local_day_start.astimezone(UTC)
+        window_end_utc = local_day_end.astimezone(UTC)
         today_total_realized, has_realized_activity = self._portfolio.calculate_daily_realized_pnl(
             session,
             account.id,
-            day_start_utc=local_day_start.astimezone(UTC),
-            day_end_utc=local_day_end.astimezone(UTC),
+            day_start_utc=window_start_utc,
+            day_end_utc=window_end_utc,
         )
         daily_loss_ok = True
         if has_realized_activity and today_total_realized <= -abs(policy.max_daily_loss):
             daily_loss_ok = order.side == OrderSide.SELL.value
+        scope = getattr(policy, "daily_loss_scope", "ACCOUNT")
         record_check(
             "daily_loss_circuit_breaker",
             daily_loss_ok,
             (
-                f"Daily realized P&L on {local_day_start.date().isoformat()} "
-                f"({instrument.timezone}): {today_total_realized} (limit -{policy.max_daily_loss})."
+                f"[{scope}] Daily realized P&L on {local_day_start.date().isoformat()} "
+                f"({acct_tz_name}): {today_total_realized} (limit -{policy.max_daily_loss})."
                 if daily_loss_ok
-                else f"Daily realized loss limit breached on {local_day_start.date().isoformat()} "
-                f"({instrument.timezone}): {today_total_realized} <= -{policy.max_daily_loss}."
+                else f"[{scope}] Daily realized loss limit breached on "
+                f"{local_day_start.date().isoformat()} ({acct_tz_name}): "
+                f"{today_total_realized} <= -{policy.max_daily_loss}."
             ),
         )
 

@@ -73,7 +73,19 @@ def _seed_reliance_with_bar(
     high_px: str = "2525.00",
     low_px: str = "2480.00",
     close_px: str = "2500.00",
+    complete_calendar: bool = True,
+    reporting_timezone: str = "Asia/Kolkata",
 ) -> tuple[object, object]:
+    if complete_calendar:
+        MarketCalendarService().import_calendar_schedule(
+            session,
+            calendar_code="NSE_CASH",
+            version="2026.complete",
+            completeness_status="COMPLETE",
+            coverage_start_date=date(2026, 1, 1),
+            coverage_end_date=date(2026, 12, 31),
+            overrides=[],
+        )
     inst_svc = InstrumentService()
     inst = inst_svc.register_instrument(
         session,
@@ -99,6 +111,7 @@ def _seed_reliance_with_bar(
         name="nse-paper-1",
         base_currency="INR",
         initial_cash=Decimal("500000"),
+        reporting_timezone=reporting_timezone,
     )
 
 
@@ -718,3 +731,448 @@ def test_fee_schedule_validation_checks_region_exchange_and_segment(db_session: 
         as_of_date=date(2026, 7, 6),
     )
     assert resolved_us.schedule_id == "US_GLOBAL_EQ_EST_2026"
+
+
+def test_sample_default_and_unknown_calendar_never_authorize_orders(
+    db_session: Session,
+) -> None:
+    """SAMPLE_DEFAULT and unknown calendar dates fail closed and never reach execution adapter."""
+    inst, account = _seed_reliance_with_bar(
+        db_session,
+        bar_dt="2026-07-06T05:25:00Z",
+        complete_calendar=False,
+    )
+    spy_adapter = MagicMock(wraps=PaperExecutionAdapter(_paper_settings()))
+    oms = OrderManagementService(settings=_paper_settings(), paper_adapter=spy_adapter)
+
+    # Even during open NSE hours (05:30 UTC = 11:00 IST), SAMPLE_DEFAULT must NOT authorize
+    sample_res = oms.submit_order(
+        db_session,
+        account_id=account.id,  # type: ignore[attr-defined]
+        instrument_id=inst.id,  # type: ignore[attr-defined]
+        idempotency_key="sample-default-rej-1",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("2"),
+        as_of_utc=datetime(2026, 7, 6, 5, 30, tzinfo=UTC),
+    )
+    assert sample_res.order.status == OrderStatus.RISK_REJECTED.value
+    assert "sample_default" in (sample_res.order.rejection_reason or "").lower()
+    spy_adapter.submit_order.assert_not_called()
+
+    # Unknown 2027 coverage also fails closed even after 2026 is marked COMPLETE
+    MarketCalendarService().import_calendar_schedule(
+        db_session,
+        calendar_code="NSE_CASH",
+        version="2026.complete",
+        completeness_status="COMPLETE",
+        coverage_start_date=date(2026, 1, 1),
+        coverage_end_date=date(2026, 12, 31),
+        overrides=[],
+    )
+    uncovered_res = oms.submit_order(
+        db_session,
+        account_id=account.id,  # type: ignore[attr-defined]
+        instrument_id=inst.id,  # type: ignore[attr-defined]
+        idempotency_key="uncovered-2027-rej-1",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("2"),
+        as_of_utc=datetime(2027, 1, 4, 5, 30, tzinfo=UTC),
+    )
+    assert uncovered_res.order.status == OrderStatus.RISK_REJECTED.value
+    assert "unknown" in (uncovered_res.order.rejection_reason or "").lower()
+    spy_adapter.submit_order.assert_not_called()
+
+
+def test_ambiguous_ohlc_intrabar_ordering_and_reproducible_fills(db_session: Session) -> None:
+    """Ambiguous OHLC paths stay unfilled; provable paths stay deterministic and reproducible."""
+    # Bar 1: open=2500, high=2540, low=2490, close=2535 -> BUY STOP_LIMIT(2530, 2520) ambiguous!
+    inst, account = _seed_reliance_with_bar(
+        db_session,
+        bar_dt="2026-07-06T05:25:00Z",
+        open_px="2500.00",
+        high_px="2540.00",
+        low_px="2490.00",
+        close_px="2535.00",
+        volume="10000",
+    )
+    RiskPolicyService().update_active_policy(
+        db_session,
+        max_order_notional=Decimal("200000"),
+        max_position_pct=Decimal("0.90"),
+        max_daily_loss=Decimal("25000"),
+        max_open_orders=20,
+        enforce_market_hours=True,
+    )
+    eval_ts = datetime(2026, 7, 6, 5, 30, tzinfo=UTC)
+    adapter = PaperExecutionAdapter(_paper_settings(PAPER_SLIPPAGE_BPS=Decimal("10")))
+    oms = OrderManagementService(settings=_paper_settings(PAPER_SLIPPAGE_BPS=Decimal("10")))
+
+    # Seed 10 shares held so SELL STOP_LIMIT can also be tested
+    PortfolioAccountingService().apply_fill_settlement(
+        db_session,
+        account_id=account.id,  # type: ignore[attr-defined]
+        instrument=inst,  # type: ignore[arg-type]
+        order_id=account.id,  # type: ignore[attr-defined]
+        fill_id=inst.id,  # type: ignore[attr-defined]
+        side=OrderSide.BUY,
+        fill_quantity=Decimal("10"),
+        fill_price=Decimal("2500.00"),
+        fees=FeeBreakdown(
+            Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), True, "Z"
+        ),
+        order_reserved_remaining=Decimal("0"),
+        occurred_at=datetime(2026, 7, 5, 5, 0, tzinfo=UTC),
+    )
+
+    ambig_buy = oms.submit_order(
+        db_session,
+        account_id=account.id,  # type: ignore[attr-defined]
+        instrument_id=inst.id,  # type: ignore[attr-defined]
+        idempotency_key="ambig-sl-buy-1",
+        side=OrderSide.BUY,
+        order_type=OrderType.STOP_LIMIT,
+        quantity=Decimal("2"),
+        stop_price=Decimal("2530.00"),
+        limit_price=Decimal("2520.00"),
+        as_of_utc=eval_ts,
+    )
+    assert ambig_buy.order.status == OrderStatus.ACKNOWLEDGED.value
+    assert ambig_buy.order.filled_quantity == Decimal("0")
+
+    # Provable SELL STOP_LIMIT on Bar 1: open=2500 > stop=2495, close=2535 >= limit=2520
+    provable_sell = oms.submit_order(
+        db_session,
+        account_id=account.id,  # type: ignore[attr-defined]
+        instrument_id=inst.id,  # type: ignore[attr-defined]
+        idempotency_key="provable-sl-sell-1",
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP_LIMIT,
+        quantity=Decimal("2"),
+        stop_price=Decimal("2495.00"),
+        limit_price=Decimal("2520.00"),
+        as_of_utc=eval_ts,
+    )
+    assert provable_sell.order.status == OrderStatus.FILLED.value
+    assert oms.get_order_details(db_session, provable_sell.order.id)[2][0].fill_price == Decimal(
+        "2520.00000000"
+    )
+
+    # Bar 2 at 05:32Z: open=2550, high=2560, low=2490, close=2500 -> ambiguous SELL STOP_LIMIT
+    bar2_csv = (
+        "timestamp,open,high,low,close,volume\n2026-07-06T05:32:00Z,2550,2560,2490,2500,10000\n"
+    )
+    inst_svc = InstrumentService()
+    batch2 = CsvMarketDataProvider().parse_csv_text(
+        bar2_csv,
+        inst_svc.to_spec(inst),  # type: ignore[arg-type]
+        timeframe="1m",
+    )
+    MarketDataIngestionService(inst_svc).ingest_batch(db_session, inst.id, batch2)  # type: ignore[attr-defined]
+    eval_ts2 = datetime(2026, 7, 6, 5, 35, tzinfo=UTC)
+
+    ambig_sell = oms.submit_order(
+        db_session,
+        account_id=account.id,  # type: ignore[attr-defined]
+        instrument_id=inst.id,  # type: ignore[attr-defined]
+        idempotency_key="ambig-sl-sell-2",
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP_LIMIT,
+        quantity=Decimal("2"),
+        stop_price=Decimal("2510.00"),
+        limit_price=Decimal("2520.00"),
+        as_of_utc=eval_ts2,
+    )
+    assert ambig_sell.order.status == OrderStatus.ACKNOWLEDGED.value
+    assert ambig_sell.order.filled_quantity == Decimal("0")
+
+    # Provable BUY STOP_LIMIT on Bar 2: open=2550 >= stop=2530 > limit=2520, low=2490 -> <= 2520
+    provable_buy = oms.submit_order(
+        db_session,
+        account_id=account.id,  # type: ignore[attr-defined]
+        instrument_id=inst.id,  # type: ignore[attr-defined]
+        idempotency_key="provable-sl-buy-2",
+        side=OrderSide.BUY,
+        order_type=OrderType.STOP_LIMIT,
+        quantity=Decimal("2"),
+        stop_price=Decimal("2530.00"),
+        limit_price=Decimal("2520.00"),
+        as_of_utc=eval_ts2,
+    )
+    assert provable_buy.order.status == OrderStatus.FILLED.value
+    assert oms.get_order_details(db_session, provable_buy.order.id)[2][0].fill_price == Decimal(
+        "2520.00000000"
+    )
+
+    # Reproducibility: calling simulate_fill twice yields identical outcomes and fill_id
+    bar2 = MarketDataIngestionService(inst_svc).get_latest_bar(
+        db_session,
+        inst.id,  # type: ignore[attr-defined]
+        timeframe="1m",
+    )
+    order_obj, _, _, evals = oms.get_order_details(db_session, provable_buy.order.id)
+    from backend.core.domain import ExecutionEnvironment, OrderIntent, TimeInForce, ValidatedOrder
+
+    val_order = ValidatedOrder(
+        intent=OrderIntent(
+            strategy_id=order_obj.strategy_id,
+            instrument=inst_svc.to_spec(inst).instrument_id,  # type: ignore[arg-type]
+            side=OrderSide.BUY,
+            quantity=Decimal("2"),
+            order_type=OrderType.STOP_LIMIT,
+            limit_price=Decimal("2520.00"),
+            stop_price=Decimal("2530.00"),
+            time_in_force=TimeInForce.DAY,
+            idempotency_key=order_obj.idempotency_key,
+        ),
+        validation_id=str(evals[0].id),
+        approved_at=eval_ts2,
+        environment=ExecutionEnvironment.PAPER,
+    )
+    out1 = adapter.simulate_fill(
+        order=val_order,
+        instrument=inst,  # type: ignore[arg-type]
+        remaining_quantity=Decimal("2"),
+        reference_bar=bar2,
+        fee_schedule=FeeScheduleService().resolve_for_instrument(
+            db_session,
+            schedule_code=None,
+            region=MarketRegion.INDIA,
+            exchange="NSE",
+            segment="CASH",
+            currency="INR",
+            as_of_date=date(2026, 7, 6),
+        ),
+        as_of_utc=eval_ts2,
+    )
+    out2 = adapter.simulate_fill(
+        order=val_order,
+        instrument=inst,  # type: ignore[arg-type]
+        remaining_quantity=Decimal("2"),
+        reference_bar=bar2,
+        fee_schedule=FeeScheduleService().resolve_for_instrument(
+            db_session,
+            schedule_code=None,
+            region=MarketRegion.INDIA,
+            exchange="NSE",
+            segment="CASH",
+            currency="INR",
+            as_of_date=date(2026, 7, 6),
+        ),
+        as_of_utc=eval_ts2,
+    )
+    assert out1 == out2
+
+
+def test_account_daily_loss_across_multi_timezone_instruments_and_exact_once_accounting(
+    db_session: Session,
+) -> None:
+    """Account daily loss uses reporting_timezone across instruments and counts fees once."""
+    import uuid
+
+    from backend.storage.models.calendars import TradingCalendarModel
+    from backend.storage.models.portfolio import JournalEntryModel, LedgerPostingModel
+
+    MarketCalendarService().seed_defaults(db_session)
+    db_session.add(
+        TradingCalendarModel(
+            code="LSE_USD",
+            exchange="LSE",
+            timezone="Europe/London",
+            session_open_local=datetime(2026, 1, 1, 8, 0).time(),
+            session_close_local=datetime(2026, 1, 1, 16, 30).time(),
+            trading_weekdays=[0, 1, 2, 3, 4],
+            version="2026.1",
+            coverage_start_date=date(2026, 1, 1),
+            coverage_end_date=date(2026, 12, 31),
+            completeness_status="COMPLETE",
+        )
+    )
+    db_session.flush()
+
+    inst_svc = InstrumentService()
+    lse_etf = inst_svc.register_instrument(
+        db_session,
+        symbol="CSPX",
+        exchange="LSE",
+        region=MarketRegion.GLOBAL,
+        asset_class=AssetClass.ETF,
+        currency="USD",
+        tick_size=Decimal("0.01"),
+        lot_size=Decimal("1"),
+        calendar_code="LSE_USD",
+    )
+    us_aapl = inst_svc.register_instrument(
+        db_session,
+        symbol="AAPL",
+        exchange="NASDAQ",
+        region=MarketRegion.GLOBAL,
+        asset_class=AssetClass.EQUITY,
+        currency="USD",
+        tick_size=Decimal("0.01"),
+        lot_size=Decimal("1"),
+        calendar_code="NASDAQ_CASH",
+    )
+    ledger = PortfolioAccountingService()
+    acct = ledger.create_account(
+        db_session,
+        name="global-usd-ny",
+        base_currency="USD",
+        initial_cash=Decimal("50000"),
+        reporting_timezone="America/New_York",
+    )
+    RiskPolicyService().update_active_policy(
+        db_session,
+        max_order_notional=Decimal("50000"),
+        max_position_pct=Decimal("0.90"),
+        max_daily_loss=Decimal("500"),
+        max_open_orders=20,
+        enforce_market_hours=False,
+    )
+
+    # Buy 10 LSE ETF @ $100 with $10 commission + $5 tax, then sell at $52 with $10 comm + $5 tax
+    # At 2026-07-07T01:00Z: London is already July 7 BST, Account NY is still July 6 EDT!
+    # Net realized = (520 - 1000) - (10+5) - (10+5) = -480 - 15 - 15 = -510 (<= -500!)
+    trade_ts = datetime(2026, 7, 7, 1, 0, tzinfo=UTC)
+    buy_fees = FeeBreakdown(
+        commission=Decimal("10"),
+        slippage_cost=Decimal("0"),
+        tax_cost=Decimal("5"),
+        exchange_fee=Decimal("0"),
+        other_charges=Decimal("0"),
+        is_estimate=True,
+        schedule_id="US_GLOBAL_EQ_EST_2026",
+    )
+    sell_fees = FeeBreakdown(
+        commission=Decimal("10"),
+        slippage_cost=Decimal("0"),
+        tax_cost=Decimal("5"),
+        exchange_fee=Decimal("0"),
+        other_charges=Decimal("0"),
+        is_estimate=True,
+        schedule_id="US_GLOBAL_EQ_EST_2026",
+    )
+    ledger.apply_fill_settlement(
+        db_session,
+        account_id=acct.id,
+        instrument=lse_etf,
+        order_id=uuid.uuid4(),
+        fill_id=uuid.uuid4(),
+        side=OrderSide.BUY,
+        fill_quantity=Decimal("10"),
+        fill_price=Decimal("100"),
+        fees=buy_fees,
+        order_reserved_remaining=Decimal("0"),
+        occurred_at=trade_ts - timedelta(minutes=2),
+    )
+    ledger.apply_fill_settlement(
+        db_session,
+        account_id=acct.id,
+        instrument=lse_etf,
+        order_id=uuid.uuid4(),
+        fill_id=uuid.uuid4(),
+        side=OrderSide.SELL,
+        fill_quantity=Decimal("10"),
+        fill_price=Decimal("52"),
+        fees=sell_fees,
+        order_reserved_remaining=Decimal("0"),
+        occurred_at=trade_ts,
+    )
+
+    # Ingest 1m bar for NASDAQ AAPL before 2026-07-07T03:30Z (still July 6 EDT in NY)
+    bar_ts1 = datetime(2026, 7, 7, 3, 25, tzinfo=UTC)
+    aapl_csv1 = (
+        f"timestamp,open,high,low,close,volume\n"
+        f"{bar_ts1.strftime('%Y-%m-%dT%H:%M:%SZ')},200,202,199,200,100000\n"
+    )
+    MarketDataIngestionService(inst_svc).ingest_batch(
+        db_session,
+        us_aapl.id,
+        CsvMarketDataProvider().parse_csv_text(
+            aapl_csv1, inst_svc.to_spec(us_aapl), timeframe="1m"
+        ),
+    )
+
+    oms = OrderManagementService(settings=_paper_settings())
+    # Submitting NASDAQ AAPL at 03:30Z (still July 6 in Account NY tz) is blocked by LSE loss
+    blocked_us = oms.submit_order(
+        db_session,
+        account_id=acct.id,
+        instrument_id=us_aapl.id,
+        idempotency_key="multi-tz-blocked-1",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("5"),
+        as_of_utc=datetime(2026, 7, 7, 3, 30, tzinfo=UTC),
+    )
+    assert blocked_us.order.status == OrderStatus.RISK_REJECTED.value
+    assert "america/new_york" in (blocked_us.order.rejection_reason or "").lower()
+
+    # After NY midnight (2026-07-07T04:05Z = 00:05 EDT July 7), daily limit resets for the account
+    bar_ts2 = datetime(2026, 7, 7, 4, 2, tzinfo=UTC)
+    aapl_csv2 = (
+        f"timestamp,open,high,low,close,volume\n"
+        f"{bar_ts2.strftime('%Y-%m-%dT%H:%M:%SZ')},200,202,199,200,100000\n"
+    )
+    MarketDataIngestionService(inst_svc).ingest_batch(
+        db_session,
+        us_aapl.id,
+        CsvMarketDataProvider().parse_csv_text(
+            aapl_csv2, inst_svc.to_spec(us_aapl), timeframe="1m"
+        ),
+    )
+    reset_us = oms.submit_order(
+        db_session,
+        account_id=acct.id,
+        instrument_id=us_aapl.id,
+        idempotency_key="multi-tz-reset-1",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("5"),
+        as_of_utc=datetime(2026, 7, 7, 4, 5, tzinfo=UTC),
+    )
+    assert reset_us.order.status == OrderStatus.FILLED.value
+
+    # Replaying apply_fill with same external_fill_id is strictly idempotent (no duplicate fee/P&L)
+    fills = oms.get_order_details(db_session, reset_us.order.id)[2]
+    assert len(fills) == 1
+    replayed_fill = oms.apply_fill(
+        db_session,
+        order_id=reset_us.order.id,
+        external_fill_id=fills[0].external_fill_id,
+        fill_quantity=fills[0].fill_quantity,
+        fill_price=fills[0].fill_price,
+        reference_price=fills[0].reference_price,
+        slippage_bps=fills[0].slippage_bps,
+        fees=sell_fees,
+    )
+    assert replayed_fill.id == fills[0].id
+
+    # Verify EVERY JournalEntry balances debits == credits individually and trial balance reconciles
+    entries = list(
+        db_session.execute(select(JournalEntryModel).where(JournalEntryModel.account_id == acct.id))
+        .scalars()
+        .all()
+    )
+    for je in entries:
+        postings = list(
+            db_session.execute(
+                select(LedgerPostingModel).where(LedgerPostingModel.journal_entry_id == je.id)
+            )
+            .scalars()
+            .all()
+        )
+        deb = sum((p.amount for p in postings if p.side == "DEBIT"), Decimal("0"))
+        cred = sum((p.amount for p in postings if p.side == "CREDIT"), Decimal("0"))
+        assert deb == cred
+
+    assert ledger.verify_trial_balance(db_session, acct.id).is_balanced is True
+    # Verify July 6 NY net P&L counted exact-once: -480 gross - 15 buy fees - 15 sell fees = -510.00
+    ny_pnl, _ = ledger.calculate_daily_realized_pnl(
+        db_session,
+        acct.id,
+        day_start_utc=datetime(2026, 7, 6, 4, 0, tzinfo=UTC),
+        day_end_utc=datetime(2026, 7, 7, 4, 0, tzinfo=UTC),
+    )
+    assert ny_pnl == Decimal("-510.00000000")

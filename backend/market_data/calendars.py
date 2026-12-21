@@ -2,7 +2,7 @@
 
 import csv
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 import io
 import json
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -256,6 +256,13 @@ class MarketCalendarService:
     ) -> CalendarOverrideModel:
         """Create or update a holiday, emergency closure, early close, or special session."""
         cal = self.get_calendar(session, override.calendar_code)
+        clean_name = override.name.strip()
+        clean_version = override.version.strip()
+        if not clean_name:
+            raise DomainValidationError("Calendar override name cannot be empty.")
+        if not clean_version:
+            raise DomainValidationError("Calendar override version cannot be empty.")
+
         raw_type = override.override_type or (
             "HOLIDAY" if override.is_closed else "SPECIAL_SESSION"
         )
@@ -273,24 +280,35 @@ class MarketCalendarService:
         if ov_type in {"HOLIDAY", "EMERGENCY_CLOSURE"}:
             if not is_closed:
                 raise DomainValidationError(f"{ov_type} override must have is_closed=True.")
-            open_local = None
-            close_local = None
+            if open_local is not None or close_local is not None:
+                raise DomainValidationError(
+                    f"{ov_type} closed override cannot specify open_local or close_local."
+                )
         else:
             if is_closed:
                 raise DomainValidationError(f"{ov_type} override must have is_closed=False.")
             if ov_type == "EARLY_CLOSE":
+                if close_local is None:
+                    raise DomainValidationError("EARLY_CLOSE override must specify close_local.")
                 open_local = open_local or cal.session_open_local
-            if open_local is None or close_local is None:
-                raise DomainValidationError(
-                    f"{ov_type} overrides must specify valid open_local and close_local."
-                )
-            if open_local >= close_local:
-                raise DomainValidationError("Session override open_local must precede close_local.")
-            if ov_type == "EARLY_CLOSE" and close_local >= cal.session_close_local:
-                raise DomainValidationError(
-                    f"EARLY_CLOSE close_local ({close_local}) must precede "
-                    f"regular close ({cal.session_close_local})."
-                )
+                if open_local >= close_local:
+                    raise DomainValidationError(
+                        "Session override open_local must precede close_local."
+                    )
+                if close_local >= cal.session_close_local:
+                    raise DomainValidationError(
+                        f"EARLY_CLOSE close_local ({close_local}) must precede "
+                        f"regular close ({cal.session_close_local})."
+                    )
+            else:
+                if open_local is None or close_local is None:
+                    raise DomainValidationError(
+                        "SPECIAL_SESSION override must specify both open_local and close_local."
+                    )
+                if open_local >= close_local:
+                    raise DomainValidationError(
+                        "Session override open_local must precede close_local."
+                    )
 
         stmt = select(CalendarOverrideModel).where(
             CalendarOverrideModel.calendar_code == cal.code,
@@ -298,24 +316,24 @@ class MarketCalendarService:
         )
         existing = session.execute(stmt).scalar_one_or_none()
         if existing is not None:
-            existing.name = override.name
+            existing.name = clean_name
             existing.override_type = ov_type
             existing.is_closed = is_closed
             existing.open_local = open_local
             existing.close_local = close_local
-            existing.version = override.version
+            existing.version = clean_version
             session.flush()
             return existing
 
         model = CalendarOverrideModel(
             calendar_code=cal.code,
             session_date=override.session_date,
-            name=override.name,
+            name=clean_name,
             override_type=ov_type,
             is_closed=is_closed,
             open_local=open_local,
             close_local=close_local,
-            version=override.version,
+            version=clean_version,
         )
         session.add(model)
         session.flush()
@@ -347,32 +365,50 @@ class MarketCalendarService:
         if not clean_version:
             raise DomainValidationError("Calendar version cannot be empty.")
 
-        cal.version = clean_version
-        cal.completeness_status = norm_status
-        cal.coverage_start_date = (
-            min(cal.coverage_start_date, coverage_start_date)
-            if cal.coverage_start_date is not None
-            else coverage_start_date
-        )
-        cal.coverage_end_date = (
-            max(cal.coverage_end_date, coverage_end_date)
-            if cal.coverage_end_date is not None
-            else coverage_end_date
-        )
-        cal.updated_at = datetime.now(UTC)
-
-        count = 0
+        seen_dates: set[date] = set()
         for ov in overrides:
             if ov.calendar_code.strip().upper() != cal.code:
                 raise DomainValidationError(
                     f"Override calendar_code '{ov.calendar_code}' "
                     f"does not match target '{cal.code}'."
                 )
+            if ov.session_date in seen_dates:
+                raise DomainValidationError(
+                    f"Duplicate override date {ov.session_date.isoformat()} in calendar import."
+                )
+            seen_dates.add(ov.session_date)
             if ov.session_date < coverage_start_date or ov.session_date > coverage_end_date:
                 raise DomainValidationError(
                     f"Override date {ov.session_date} lies outside declared coverage "
                     f"[{coverage_start_date}, {coverage_end_date}]."
                 )
+
+        if (
+            cal.completeness_status == "COMPLETE"
+            and norm_status == "COMPLETE"
+            and cal.coverage_start_date is not None
+            and cal.coverage_end_date is not None
+        ):
+            if coverage_start_date > cal.coverage_end_date + timedelta(
+                days=1
+            ) or coverage_end_date < cal.coverage_start_date - timedelta(days=1):
+                raise DomainValidationError(
+                    f"Non-contiguous COMPLETE coverage "
+                    f"[{coverage_start_date}, {coverage_end_date}] leaves an unverified gap "
+                    f"against existing [{cal.coverage_start_date}, {cal.coverage_end_date}]."
+                )
+            cal.coverage_start_date = min(cal.coverage_start_date, coverage_start_date)
+            cal.coverage_end_date = max(cal.coverage_end_date, coverage_end_date)
+        else:
+            cal.coverage_start_date = coverage_start_date
+            cal.coverage_end_date = coverage_end_date
+
+        cal.version = clean_version
+        cal.completeness_status = norm_status
+        cal.updated_at = datetime.now(UTC)
+
+        count = 0
+        for ov in overrides:
             self.upsert_override(
                 session,
                 MarketCalendarOverride(
@@ -415,31 +451,54 @@ class MarketCalendarService:
         overrides: list[MarketCalendarOverride] = []
 
         if norm_fmt == "json":
-            raw_items = json.loads(payload_text)
+            try:
+                raw_items = json.loads(payload_text)
+            except json.JSONDecodeError as exc:
+                raise DomainValidationError(f"Malformed calendar JSON payload: {exc.msg}.") from exc
             if not isinstance(raw_items, list):
                 raise DomainValidationError("Calendar JSON import must be an array of overrides.")
-            for item in raw_items:
+            for idx, item in enumerate(raw_items, start=1):
                 if not isinstance(item, dict):
                     raise DomainValidationError("Each JSON override item must be an object.")
-                ov_type = str(item.get("override_type", "HOLIDAY")).upper()
-                is_closed = bool(item.get("is_closed", ov_type in {"HOLIDAY", "EMERGENCY_CLOSURE"}))
+                if "session_date" not in item or "name" not in item:
+                    raise DomainValidationError(
+                        f"JSON item {idx} must contain 'session_date' and 'name'."
+                    )
+                ov_type = str(item.get("override_type", "HOLIDAY")).strip().upper()
+                if "is_closed" in item:
+                    if not isinstance(item["is_closed"], bool):
+                        raise DomainValidationError(
+                            f"JSON item {idx} 'is_closed' must be a JSON boolean."
+                        )
+                    is_closed = item["is_closed"]
+                else:
+                    is_closed = ov_type in {"HOLIDAY", "EMERGENCY_CLOSURE"}
+                try:
+                    parsed_date = date.fromisoformat(str(item["session_date"]))
+                    open_local = (
+                        time.fromisoformat(str(item["open_local"]))
+                        if item.get("open_local") is not None
+                        else None
+                    )
+                    close_local = (
+                        time.fromisoformat(str(item["close_local"]))
+                        if item.get("close_local") is not None
+                        else None
+                    )
+                except ValueError as exc:
+                    raise DomainValidationError(
+                        f"Invalid date or time format in JSON item {idx}: {exc}"
+                    ) from exc
+
                 overrides.append(
                     MarketCalendarOverride(
                         calendar_code=calendar_code.upper(),
-                        session_date=date.fromisoformat(str(item["session_date"])),
+                        session_date=parsed_date,
                         name=str(item["name"]),
                         override_type=ov_type,
                         is_closed=is_closed,
-                        open_local=(
-                            time.fromisoformat(str(item["open_local"]))
-                            if item.get("open_local")
-                            else None
-                        ),
-                        close_local=(
-                            time.fromisoformat(str(item["close_local"]))
-                            if item.get("close_local")
-                            else None
-                        ),
+                        open_local=open_local,
+                        close_local=close_local,
                         version=str(item.get("version") or version),
                     )
                 )
@@ -450,31 +509,54 @@ class MarketCalendarService:
                 raise DomainValidationError(
                     "Calendar CSV import requires 'session_date' and 'name' columns."
                 )
-            for row in reader:
+            for row_idx, row in enumerate(reader, start=1):
+                if None in row:
+                    raise DomainValidationError(f"Malformed CSV columns on calendar row {row_idx}.")
+                raw_date = (row.get("session_date") or "").strip()
+                raw_name = (row.get("name") or "").strip()
+                if not raw_date or not raw_name:
+                    raise DomainValidationError(
+                        f"Calendar CSV row {row_idx} missing session_date or name."
+                    )
                 ov_type = (row.get("override_type") or "HOLIDAY").strip().upper()
                 raw_closed = (row.get("is_closed") or "").strip().lower()
-                is_closed = (
-                    raw_closed in {"true", "1", "yes"}
-                    if raw_closed
-                    else ov_type in {"HOLIDAY", "EMERGENCY_CLOSURE"}
-                )
+                if raw_closed:
+                    if raw_closed in {"true", "1", "yes"}:
+                        is_closed = True
+                    elif raw_closed in {"false", "0", "no"}:
+                        is_closed = False
+                    else:
+                        raise DomainValidationError(
+                            f"Calendar CSV row {row_idx} invalid is_closed value '{raw_closed}'."
+                        )
+                else:
+                    is_closed = ov_type in {"HOLIDAY", "EMERGENCY_CLOSURE"}
+                try:
+                    parsed_date = date.fromisoformat(raw_date)
+                    open_local = (
+                        time.fromisoformat(row["open_local"].strip())
+                        if (row.get("open_local") or "").strip()
+                        else None
+                    )
+                    close_local = (
+                        time.fromisoformat(row["close_local"].strip())
+                        if (row.get("close_local") or "").strip()
+                        else None
+                    )
+                except ValueError as exc:
+                    raise DomainValidationError(
+                        f"Invalid date or time format on CSV row {row_idx}: {exc}"
+                    ) from exc
+
                 overrides.append(
                     MarketCalendarOverride(
                         calendar_code=calendar_code.upper(),
-                        session_date=date.fromisoformat(row["session_date"].strip()),
-                        name=row["name"].strip(),
+                        session_date=parsed_date,
+                        name=raw_name,
                         override_type=ov_type,
                         is_closed=is_closed,
-                        open_local=(
-                            time.fromisoformat(row["open_local"].strip())
-                            if (row.get("open_local") or "").strip()
-                            else None
-                        ),
-                        close_local=(
-                            time.fromisoformat(row["close_local"].strip())
-                            if (row.get("close_local") or "").strip()
-                            else None
-                        ),
+                        open_local=open_local,
+                        close_local=close_local,
                         version=(row.get("version") or version).strip(),
                     )
                 )

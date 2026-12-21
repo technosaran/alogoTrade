@@ -143,7 +143,17 @@ def test_live_postgresql_connectivity() -> None:
                 conn.commit()
             conn.rollback()
 
-        # Incremental migration 0002 -> 0001 -> 0002 preserves existing account/ledger data
+            with pytest.raises(IntegrityError):
+                conn.execute(
+                    text(
+                        "UPDATE risk_policies SET daily_loss_scope = 'EXCHANGE' "
+                        "WHERE is_active = true"
+                    )
+                )
+                conn.commit()
+            conn.rollback()
+
+        # Incremental migration 0003 -> 0002 -> 0001 -> head preserves existing account/ledger data
         command.downgrade(alembic_cfg, "0001_phase1_core_engine")
         command.upgrade(alembic_cfg, "head")
         with manager.get_session_factory()() as verify_session:
@@ -165,7 +175,9 @@ def test_live_postgresql_connectivity() -> None:
                 name=f"pg-race-{uuid.uuid4().hex[:8]}",
                 base_currency="INR",
                 initial_cash=Decimal("1000"),
+                reporting_timezone="Asia/Kolkata",
             )
+            assert race_acct.reporting_timezone == "Asia/Kolkata"
             race_acct_id = race_acct.id
             prep_session.commit()
 

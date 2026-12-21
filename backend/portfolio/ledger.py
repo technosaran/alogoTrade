@@ -20,6 +20,7 @@ from backend.core.domain import (
 )
 from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, assert_positive, assert_same_currency, round_money
+from backend.market_data.calendars import validate_timezone_name
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.portfolio import (
@@ -55,6 +56,7 @@ class AccountValuationSnapshot:
     name: str
     environment: str
     base_currency: str
+    reporting_timezone: str
     cash_balance: Decimal
     reserved_cash: Decimal
     available_cash: Decimal
@@ -159,6 +161,7 @@ class PortfolioAccountingService:
         name: str,
         base_currency: str,
         initial_cash: Decimal,
+        reporting_timezone: str = "UTC",
         environment: ExecutionEnvironment = ExecutionEnvironment.PAPER,
     ) -> PortfolioAccountModel:
         """Create a paper trading account and post balanced initial capital journal entry."""
@@ -166,6 +169,8 @@ class PortfolioAccountingService:
             raise DomainValidationError("LIVE portfolio accounts are forbidden in Phase 1.")
         clean_name = name.strip()
         clean_currency = base_currency.strip().upper()
+        clean_tz = reporting_timezone.strip()
+        validate_timezone_name(clean_tz)
         if not clean_name:
             raise DomainValidationError("Account name cannot be empty.")
         if len(clean_currency) != 3 or not clean_currency.isalpha():
@@ -184,6 +189,7 @@ class PortfolioAccountingService:
             name=clean_name,
             environment=environment.value,
             base_currency=clean_currency,
+            reporting_timezone=clean_tz,
             cash_balance=round_money(initial_cash),
             reserved_cash=ZERO,
             created_at=now,
@@ -671,6 +677,7 @@ class PortfolioAccountingService:
             name=account.name,
             environment=account.environment,
             base_currency=account.base_currency,
+            reporting_timezone=account.reporting_timezone,
             cash_balance=account.cash_balance,
             reserved_cash=account.reserved_cash,
             available_cash=available_cash,

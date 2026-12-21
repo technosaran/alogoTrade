@@ -97,6 +97,7 @@ class RiskPolicyModel(Base):
     max_open_orders: Mapped[int] = mapped_column(Integer(), nullable=False)
     enforce_market_hours: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
     allow_short_selling: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=False)
+    daily_loss_scope: Mapped[str] = mapped_column(String(24), nullable=False, default="ACCOUNT")
     is_active: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

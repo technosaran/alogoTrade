@@ -35,6 +35,7 @@ class PortfolioAccountModel(Base):
     name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     environment: Mapped[str] = mapped_column(String(16), nullable=False, default="PAPER")
     base_currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    reporting_timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
     cash_balance: Mapped[Decimal] = mapped_column(
         MONEY_NUMERIC, nullable=False, default=Decimal("0")
     )
