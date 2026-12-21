@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.core.money import MonetaryError
 from backend.core.responses import build_error_response
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,50 @@ class DependencyUnavailableError(AppError):
         )
 
 
+class DomainValidationError(AppError):
+    """Raised when a domain invariant or financial rule fails."""
+
+    def __init__(self, message: str, *, code: str = "DOMAIN_VALIDATION_ERROR") -> None:
+        super().__init__(
+            message,
+            code=code,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+
+class ResourceNotFoundError(AppError):
+    """Raised when a requested domain entity does not exist."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            code="RESOURCE_NOT_FOUND",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+
+class ConflictError(AppError):
+    """Raised on duplicate unique resource or idempotency payload mismatch."""
+
+    def __init__(self, message: str, *, code: str = "CONFLICT") -> None:
+        super().__init__(
+            message,
+            code=code,
+            status_code=status.HTTP_409_CONFLICT,
+        )
+
+
+class LiveTradingDisabledError(AppError):
+    """Raised whenever live execution or broker connectivity is attempted."""
+
+    def __init__(self, message: str = "Live trading is disabled in Phase 1.") -> None:
+        super().__init__(
+            message,
+            code="LIVE_TRADING_DISABLED",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+
 def _request_context(request: Request) -> tuple[str, str]:
     request_id = getattr(request.state, "request_id", "unknown")
     version = getattr(request.app.state, "app_version", "0.1.0")
@@ -79,6 +124,20 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
         return JSONResponse(status_code=exc.status_code, content=payload.model_dump(mode="json"))
 
+    @app.exception_handler(MonetaryError)
+    async def handle_monetary_error(request: Request, exc: MonetaryError) -> JSONResponse:
+        request_id, version = _request_context(request)
+        payload = build_error_response(
+            code="MONETARY_VALIDATION_ERROR",
+            message=str(exc),
+            request_id=request_id,
+            version=version,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content=payload.model_dump(mode="json"),
+        )
+
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(
         request: Request, exc: RequestValidationError
@@ -100,7 +159,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             version=version,
         )
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=payload.model_dump(mode="json"),
         )
 

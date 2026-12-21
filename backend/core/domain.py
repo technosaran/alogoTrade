@@ -1,13 +1,16 @@
 """Core trading domain types shared across architectural boundaries."""
 
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
+from typing import Any
+
+from backend.core.money import ZERO, assert_same_currency
 
 
 class MarketRegion(StrEnum):
-    """Supported market jurisdictions for future market data and execution."""
+    """Supported market jurisdictions for market data and execution."""
 
     INDIA = "INDIA"
     GLOBAL = "GLOBAL"
@@ -55,6 +58,50 @@ class ExecutionEnvironment(StrEnum):
     LIVE = "LIVE"
 
 
+class OrderStatus(StrEnum):
+    """Order Management System (OMS) lifecycle states."""
+
+    PENDING_RISK = "PENDING_RISK"
+    RISK_REJECTED = "RISK_REJECTED"
+    APPROVED = "APPROVED"
+    SUBMITTED = "SUBMITTED"
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    CANCEL_REQUESTED = "CANCEL_REQUESTED"
+    CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
+    FAILED = "FAILED"
+
+
+TERMINAL_ORDER_STATUSES: frozenset[OrderStatus] = frozenset(
+    {
+        OrderStatus.RISK_REJECTED,
+        OrderStatus.FILLED,
+        OrderStatus.CANCELLED,
+        OrderStatus.EXPIRED,
+        OrderStatus.FAILED,
+    }
+)
+
+
+class AccountCategory(StrEnum):
+    """Double-entry accounting account classification."""
+
+    ASSET = "ASSET"
+    LIABILITY = "LIABILITY"
+    EQUITY = "EQUITY"
+    INCOME = "INCOME"
+    EXPENSE = "EXPENSE"
+
+
+class EntrySide(StrEnum):
+    """Double-entry posting side."""
+
+    DEBIT = "DEBIT"
+    CREDIT = "CREDIT"
+
+
 @dataclass(frozen=True, slots=True)
 class InstrumentId:
     """Canonical exchange-qualified financial instrument identifier."""
@@ -64,6 +111,20 @@ class InstrumentId:
     region: MarketRegion
     asset_class: AssetClass
     currency: str
+
+
+@dataclass(frozen=True, slots=True)
+class InstrumentSpec:
+    """Full instrument master specification including tick/lot precision and calendar."""
+
+    instrument_id: InstrumentId
+    tick_size: Decimal
+    lot_size: Decimal
+    calendar_code: str
+    timezone: str
+    isin: str | None = None
+    segment: str = "CASH"
+    is_active: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,8 +141,46 @@ class MarketBar:
 
 
 @dataclass(frozen=True, slots=True)
+class MarketBarMetadata:
+    """Provenance, delay, and licensing metadata attached to stored OHLCV bars."""
+
+    timeframe: str
+    source: str
+    is_delayed: bool
+    delay_minutes: int
+    license_note: str
+    is_adjusted: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TradingCalendarSpec:
+    """Exchange trading calendar specification in an IANA timezone."""
+
+    code: str
+    exchange: str
+    timezone: str
+    session_open_local: time
+    session_close_local: time
+    trading_weekdays: tuple[int, ...] = (0, 1, 2, 3, 4)
+    version: str = "2026.1"
+
+
+@dataclass(frozen=True, slots=True)
+class MarketCalendarOverride:
+    """Maintainable holiday, exceptional closure, or special session override."""
+
+    calendar_code: str
+    session_date: date
+    name: str
+    is_closed: bool
+    open_local: time | None = None
+    close_local: time | None = None
+    version: str = "2026.1"
+
+
+@dataclass(frozen=True, slots=True)
 class OrderIntent:
-    """Strategy output representing desired exposure before risk validation."""
+    """Strategy or user output representing desired exposure before risk validation."""
 
     strategy_id: str
     instrument: InstrumentId
@@ -89,8 +188,10 @@ class OrderIntent:
     quantity: Decimal
     order_type: OrderType
     limit_price: Decimal | None = None
+    stop_price: Decimal | None = None
     time_in_force: TimeInForce = TimeInForce.DAY
     reason: str = ""
+    idempotency_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +211,51 @@ class RiskDecision:
     approved: bool
     reason: str
     validated_order: ValidatedOrder | None = None
+    rule_results: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class FeeSchedule:
+    """Configurable transaction fee, brokerage, and statutory tax estimate schedule."""
+
+    schedule_id: str
+    name: str
+    region: MarketRegion
+    exchange: str
+    segment: str
+    currency: str
+    effective_from: date
+    effective_to: date | None
+    is_estimate: bool
+    commission_bps: Decimal = ZERO
+    commission_flat: Decimal = ZERO
+    min_commission: Decimal = ZERO
+    stt_buy_bps: Decimal = ZERO
+    stt_sell_bps: Decimal = ZERO
+    exchange_txn_bps: Decimal = ZERO
+    sebi_turnover_bps: Decimal = ZERO
+    stamp_duty_buy_bps: Decimal = ZERO
+    gst_on_charges_bps: Decimal = ZERO
+    sec_sell_bps: Decimal = ZERO
+    notes: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FeeBreakdown:
+    """Itemized execution cost components in account/instrument currency."""
+
+    commission: Decimal
+    slippage_cost: Decimal
+    tax_cost: Decimal
+    exchange_fee: Decimal
+    other_charges: Decimal
+    is_estimate: bool
+    schedule_id: str
+
+    @property
+    def total_fees_and_taxes(self) -> Decimal:
+        """Total non-slippage cash fees and taxes debited at settlement."""
+        return self.commission + self.tax_cost + self.exchange_fee + self.other_charges
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +270,51 @@ class ExecutionReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class LedgerPostingLine:
+    """Single debit or credit line within a balanced double-entry journal entry."""
+
+    account_code: str
+    account_category: AccountCategory
+    side: EntrySide
+    currency: str
+    amount: Decimal
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if self.amount <= ZERO:
+            raise ValueError("Double-entry posting line amount must be strictly positive.")
+
+
+@dataclass(frozen=True, slots=True)
+class JournalEntry:
+    """Immutable balanced double-entry transaction (SUM(debits) == SUM(credits))."""
+
+    reference_type: str
+    reference_id: str
+    currency: str
+    lines: tuple[LedgerPostingLine, ...]
+    occurred_at: datetime
+    memo: str = ""
+
+    def __post_init__(self) -> None:
+        if len(self.lines) < 2:
+            raise ValueError("JournalEntry must contain at least two posting lines.")
+        debits = ZERO
+        credits = ZERO
+        for line in self.lines:
+            assert_same_currency(self.currency, line.currency, context="JournalEntry")
+            if line.side == EntrySide.DEBIT:
+                debits += line.amount
+            else:
+                credits += line.amount
+        if debits != credits:
+            raise ValueError(
+                f"Unbalanced JournalEntry ({self.reference_id}): "
+                f"debits={debits} != credits={credits}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class PortfolioSnapshot:
     """Point-in-time portfolio state used for strategy and risk evaluation."""
 
@@ -132,3 +323,6 @@ class PortfolioSnapshot:
     cash_balance: Decimal
     equity_value: Decimal
     positions: dict[InstrumentId, Decimal]
+    reserved_cash: Decimal = ZERO
+    realized_pnl: Decimal = ZERO
+    unrealized_pnl: Decimal | None = None

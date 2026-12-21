@@ -34,6 +34,79 @@ export interface ReadinessReport {
   dependencies: Record<string, DependencyStatus>;
 }
 
+export interface InstrumentItem {
+  id: string;
+  symbol: string;
+  exchange: string;
+  region: string;
+  asset_class: string;
+  currency: string;
+  tick_size: string;
+  lot_size: string;
+  calendar_code: string;
+  is_active: boolean;
+}
+
+export interface PositionValuationItem {
+  instrument_id: string;
+  symbol: string;
+  exchange: string;
+  currency: string;
+  quantity: string;
+  avg_entry_price: string;
+  realized_pnl: string;
+  latest_close: string | null;
+  unrealized_pnl: string | null;
+}
+
+export interface AccountSnapshotItem {
+  account_id: string;
+  name: string;
+  environment: string;
+  base_currency: string;
+  cash_balance: string;
+  reserved_cash: string;
+  available_cash: string;
+  realized_pnl: string;
+  unrealized_pnl: string | null;
+  equity_value: string | null;
+  positions: PositionValuationItem[];
+}
+
+export interface OrderItem {
+  id: string;
+  account_id: string;
+  instrument_id: string;
+  client_order_id: string;
+  side: string;
+  order_type: string;
+  quantity: string;
+  filled_quantity: string;
+  status: string;
+  rejection_reason: string | null;
+  created_at: string;
+}
+
+export interface RiskPolicyItem {
+  id: string;
+  name: string;
+  max_order_notional: string;
+  max_position_pct: string;
+  max_daily_loss: string;
+  max_open_orders: number;
+  enforce_market_hours: boolean;
+  allow_short_selling: boolean;
+}
+
+export interface AuditEventItem {
+  id: number;
+  event_type: string;
+  entity_type: string;
+  entity_id: string;
+  actor: string;
+  occurred_at: string;
+}
+
 export interface BackendCheckResult<T> {
   ok: boolean;
   httpStatus: number | null;
@@ -93,4 +166,24 @@ export function fetchSystemHealth(): Promise<BackendCheckResult<HealthReport>> {
 
 export function fetchSystemReadiness(): Promise<BackendCheckResult<ReadinessReport>> {
   return fetchEndpoint<ReadinessReport>("/api/v1/ready");
+}
+
+export function fetchInstruments(): Promise<BackendCheckResult<InstrumentItem[]>> {
+  return fetchEndpoint<InstrumentItem[]>("/api/v1/instruments");
+}
+
+export function fetchAccounts(): Promise<BackendCheckResult<AccountSnapshotItem[]>> {
+  return fetchEndpoint<AccountSnapshotItem[]>("/api/v1/portfolio/accounts");
+}
+
+export function fetchOrders(): Promise<BackendCheckResult<OrderItem[]>> {
+  return fetchEndpoint<OrderItem[]>("/api/v1/orders");
+}
+
+export function fetchRiskPolicy(): Promise<BackendCheckResult<RiskPolicyItem>> {
+  return fetchEndpoint<RiskPolicyItem>("/api/v1/risk/policy");
+}
+
+export function fetchAuditEvents(): Promise<BackendCheckResult<AuditEventItem[]>> {
+  return fetchEndpoint<AuditEventItem[]>("/api/v1/audit-events?limit=15");
 }

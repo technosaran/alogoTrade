@@ -1,0 +1,381 @@
+"""Auditable fail-closed pre-trade risk validator."""
+
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from backend.core.config import Settings
+from backend.core.domain import (
+    TERMINAL_ORDER_STATUSES,
+    ExecutionEnvironment,
+    FeeSchedule,
+    OrderSide,
+    OrderType,
+    RiskDecision,
+    ValidatedOrder,
+)
+from backend.core.exceptions import LiveTradingDisabledError
+from backend.core.money import ZERO, is_exact_step_multiple, round_money
+from backend.execution.fees import FeeScheduleService
+from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.ingestion import MarketDataIngestionService
+from backend.market_data.instruments import InstrumentService
+from backend.monitoring.audit import AuditService
+from backend.risk.policies import RiskPolicyService
+from backend.storage.models.instruments import InstrumentModel
+from backend.storage.models.orders_and_audit import (
+    OrderFillModel,
+    OrderModel,
+    RiskEvaluationModel,
+)
+from backend.storage.models.portfolio import PortfolioAccountModel, PositionModel
+
+
+class PreTradeRiskValidator:
+    """Evaluates and persists pre-trade risk decisions prior to any execution dispatch."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        calendar_service: MarketCalendarService | None = None,
+        ingestion_service: MarketDataIngestionService | None = None,
+        policy_service: RiskPolicyService | None = None,
+        audit_service: AuditService | None = None,
+    ) -> None:
+        self._settings = settings
+        self._calendars = calendar_service or MarketCalendarService()
+        self._ingestion = ingestion_service or MarketDataIngestionService()
+        self._policies = policy_service or RiskPolicyService()
+        self._audit = audit_service or AuditService()
+
+    def evaluate_order(
+        self,
+        session: Session,
+        *,
+        order: OrderModel,
+        account: PortfolioAccountModel,
+        instrument: InstrumentModel,
+        fee_schedule: FeeSchedule,
+        request_id: str,
+        evaluated_at: datetime | None = None,
+    ) -> tuple[RiskDecision, Decimal]:
+        """Run all pre-trade risk checks and persist RiskEvaluationModel.
+
+        Returns (RiskDecision, estimated_cash_reserve_needed).
+        """
+        now_utc = (evaluated_at or datetime.now(UTC)).astimezone(UTC)
+
+        if (
+            self._settings.LIVE_TRADING_ENABLED
+            or order.environment == ExecutionEnvironment.LIVE.value
+        ):
+            raise LiveTradingDisabledError("Live execution is strictly disabled in Phase 1.")
+
+        policy = self._policies.get_active_policy(session)
+        checks: dict[str, dict[str, object]] = {}
+        rejection_reason: str | None = None
+
+        def record_check(name: str, passed: bool, detail: str) -> None:
+            nonlocal rejection_reason
+            checks[name] = {"passed": passed, "detail": detail}
+            if not passed and rejection_reason is None:
+                rejection_reason = detail
+
+        # 1. Runtime trading mode kill-switch
+        record_check(
+            "trading_mode",
+            self._settings.TRADING_MODE == "paper",
+            f"TRADING_MODE is '{self._settings.TRADING_MODE}'; must be 'paper' to submit orders.",
+        )
+
+        # 2. Instrument tradability & currency alignment
+        record_check(
+            "instrument_active",
+            instrument.is_active,
+            f"Instrument {instrument.exchange}:{instrument.symbol} is inactive.",
+        )
+        record_check(
+            "currency_match",
+            account.base_currency.upper() == instrument.currency.upper(),
+            f"Account currency {account.base_currency} != instrument {instrument.currency}.",
+        )
+
+        # 3. Lot size & tick size precision
+        lot_ok = order.quantity > ZERO and is_exact_step_multiple(
+            order.quantity, instrument.lot_size
+        )
+        record_check(
+            "lot_size",
+            lot_ok,
+            f"Quantity {order.quantity} must be a positive multiple of {instrument.lot_size}.",
+        )
+
+        tick_ok = True
+        tick_msg = "Price tick alignment verified."
+        if order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
+            if order.limit_price is None or order.limit_price <= ZERO:
+                tick_ok = False
+                tick_msg = f"{order.order_type} order requires positive limit_price."
+            elif not is_exact_step_multiple(order.limit_price, instrument.tick_size):
+                tick_ok = False
+                tick_msg = (
+                    f"limit_price {order.limit_price} must align with tick_size "
+                    f"{instrument.tick_size}."
+                )
+        if order.stop_price is not None and (
+            order.stop_price <= ZERO
+            or not is_exact_step_multiple(order.stop_price, instrument.tick_size)
+        ):
+            tick_ok = False
+            tick_msg = (
+                f"stop_price {order.stop_price} must align with tick_size {instrument.tick_size}."
+            )
+        record_check("tick_size", tick_ok, tick_msg)
+
+        # 4. Market calendar session check
+        if policy.enforce_market_hours:
+            cal_status = self._calendars.evaluate_session(
+                session, instrument.calendar_code, at_utc=now_utc
+            )
+            record_check("market_hours", cal_status.is_open, cal_status.reason)
+        else:
+            record_check("market_hours", True, "Market hours check disabled by active policy.")
+
+        # 5. Reference price & notional valuation (never fabricate a price!)
+        latest_bar = self._ingestion.get_latest_bar(session, instrument.id)
+        ref_price: Decimal | None = None
+        if order.limit_price is not None and order.limit_price > ZERO:
+            ref_price = order.limit_price
+        elif latest_bar is not None:
+            ref_price = latest_bar.close
+
+        if ref_price is None:
+            record_check(
+                "price_availability",
+                False,
+                "No persisted market data bar or limit_price available for risk valuation.",
+            )
+            estimated_notional = ZERO
+            reserve_needed = ZERO
+        else:
+            record_check("price_availability", True, f"Valuation price={ref_price}")
+            estimated_notional = round_money(order.quantity * ref_price)
+            slip_buffer = round_money(
+                estimated_notional * self._settings.PAPER_SLIPPAGE_BPS / Decimal("10000")
+            )
+            side_enum = OrderSide(order.side)
+            fee_est = FeeScheduleService.calculate_fees(
+                fee_schedule,
+                side=side_enum,
+                notional=round_money(estimated_notional + slip_buffer),
+                slippage_cost=slip_buffer,
+            )
+            reserve_needed = round_money(
+                estimated_notional + slip_buffer + fee_est.total_fees_and_taxes
+            )
+
+        # 6. Order notional limit
+        notional_ok = ref_price is not None and estimated_notional <= policy.max_order_notional
+        record_check(
+            "max_order_notional",
+            notional_ok,
+            f"Order notional {estimated_notional} exceeds max {policy.max_order_notional}.",
+        )
+
+        # 7. Long-only buying power / position availability
+        pos = session.execute(
+            select(PositionModel).where(
+                PositionModel.account_id == account.id,
+                PositionModel.instrument_id == instrument.id,
+            )
+        ).scalar_one_or_none()
+        held_qty = pos.quantity if pos is not None else ZERO
+
+        terminal_values = [s.value for s in TERMINAL_ORDER_STATUSES]
+        open_orders_count = int(
+            session.execute(
+                select(func.count(OrderModel.id)).where(
+                    OrderModel.account_id == account.id,
+                    OrderModel.id != order.id,
+                    OrderModel.status.notin_(terminal_values),
+                )
+            ).scalar_one()
+        )
+        record_check(
+            "max_open_orders",
+            open_orders_count < policy.max_open_orders,
+            f"Open orders ({open_orders_count}) reached max ({policy.max_open_orders}).",
+        )
+
+        if order.side == OrderSide.BUY.value:
+            available_cash = round_money(account.cash_balance - account.reserved_cash)
+            cash_ok = ref_price is not None and available_cash >= reserve_needed
+            record_check(
+                "buying_power",
+                cash_ok,
+                f"Insufficient cash: available={available_cash}, required={reserve_needed}.",
+            )
+
+            # Position concentration check against total cash + existing inventory
+            if ref_price is not None:
+                open_buy_qty = Decimal(
+                    session.execute(
+                        select(
+                            func.coalesce(
+                                func.sum(OrderModel.quantity - OrderModel.filled_quantity), 0
+                            )
+                        ).where(
+                            OrderModel.account_id == account.id,
+                            OrderModel.instrument_id == instrument.id,
+                            OrderModel.side == OrderSide.BUY.value,
+                            OrderModel.id != order.id,
+                            OrderModel.status.notin_(terminal_values),
+                        )
+                    ).scalar_one()
+                )
+                projected_qty = held_qty + open_buy_qty + order.quantity
+                projected_value = round_money(projected_qty * ref_price)
+                all_positions = list(
+                    session.execute(
+                        select(PositionModel).where(
+                            PositionModel.account_id == account.id,
+                            PositionModel.quantity > ZERO,
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                inventory_value = ZERO
+                for open_pos in all_positions:
+                    if open_pos.instrument_id == instrument.id:
+                        inventory_value += round_money(open_pos.quantity * ref_price)
+                    else:
+                        pos_bar = self._ingestion.get_latest_bar(session, open_pos.instrument_id)
+                        mark = pos_bar.close if pos_bar is not None else open_pos.avg_entry_price
+                        inventory_value += round_money(open_pos.quantity * mark)
+                account_equity_base = max(
+                    round_money(account.cash_balance + inventory_value),
+                    Decimal("1"),
+                )
+                max_allowed_value = round_money(account_equity_base * policy.max_position_pct)
+                record_check(
+                    "max_position_pct",
+                    projected_value <= max_allowed_value,
+                    (
+                        f"Projected position {projected_value} exceeds "
+                        f"{policy.max_position_pct} concentration cap ({max_allowed_value})."
+                    ),
+                )
+            else:
+                record_check(
+                    "max_position_pct", False, "Cannot evaluate concentration without price."
+                )
+        else:
+            # SELL: reserve check against unexecuted open SELL orders
+            open_sell_qty = Decimal(
+                session.execute(
+                    select(
+                        func.coalesce(func.sum(OrderModel.quantity - OrderModel.filled_quantity), 0)
+                    ).where(
+                        OrderModel.account_id == account.id,
+                        OrderModel.instrument_id == instrument.id,
+                        OrderModel.side == OrderSide.SELL.value,
+                        OrderModel.id != order.id,
+                        OrderModel.status.notin_(terminal_values),
+                    )
+                ).scalar_one()
+            )
+            sellable_qty = held_qty - open_sell_qty
+            record_check(
+                "long_only_sell_inventory",
+                sellable_qty >= order.quantity,
+                f"Insufficient position: sellable={sellable_qty}, requested={order.quantity}.",
+            )
+            reserve_needed = ZERO
+
+        # 8. Daily realized loss circuit breaker (conservative fee-adjusted fill check)
+        day_start = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=UTC)
+        today_total_realized = Decimal(
+            session.execute(
+                select(func.coalesce(func.sum(PositionModel.realized_pnl), 0)).where(
+                    PositionModel.account_id == account.id,
+                    PositionModel.updated_at >= day_start,
+                )
+            ).scalar_one()
+        )
+        # Also verify today's closed fills exist if negative
+        has_fills_today = (
+            session.execute(
+                select(OrderFillModel.id)
+                .join(OrderModel, OrderFillModel.order_id == OrderModel.id)
+                .where(OrderModel.account_id == account.id, OrderFillModel.filled_at >= day_start)
+                .limit(1)
+            ).scalar_one_or_none()
+            is not None
+        )
+        daily_loss_ok = True
+        if has_fills_today and today_total_realized <= -abs(policy.max_daily_loss):
+            daily_loss_ok = order.side == OrderSide.SELL.value
+        record_check(
+            "daily_loss_circuit_breaker",
+            daily_loss_ok,
+            f"Daily loss limit breached ({today_total_realized} <= -{policy.max_daily_loss}).",
+        )
+
+        approved = rejection_reason is None
+        summary_reason = "All pre-trade risk checks passed." if approved else str(rejection_reason)
+
+        eval_model = RiskEvaluationModel(
+            order_id=order.id,
+            policy_id=policy.id,
+            approved=approved,
+            reason=summary_reason,
+            rule_results=checks,
+            evaluated_at=now_utc,
+        )
+        session.add(eval_model)
+        session.flush()
+
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="RISK_APPROVED" if approved else "RISK_REJECTED",
+            entity_type="order",
+            entity_id=str(order.id),
+            actor="risk_validator",
+            payload={"approved": approved, "reason": summary_reason, "policy_id": str(policy.id)},
+            occurred_at=now_utc,
+        )
+
+        validated_order: ValidatedOrder | None = None
+        if approved:
+            spec = InstrumentService.to_spec(instrument)
+            from backend.core.domain import OrderIntent, TimeInForce
+
+            validated_order = ValidatedOrder(
+                intent=OrderIntent(
+                    strategy_id=order.strategy_id,
+                    instrument=spec.instrument_id,
+                    side=OrderSide(order.side),
+                    quantity=order.quantity,
+                    order_type=OrderType(order.order_type),
+                    limit_price=order.limit_price,
+                    stop_price=order.stop_price,
+                    time_in_force=TimeInForce(order.time_in_force),
+                    idempotency_key=order.idempotency_key,
+                ),
+                validation_id=str(eval_model.id),
+                approved_at=now_utc,
+                environment=ExecutionEnvironment.PAPER,
+            )
+
+        decision = RiskDecision(
+            approved=approved,
+            reason=summary_reason,
+            validated_order=validated_order,
+            rule_results=checks,
+        )
+        return decision, reserve_needed

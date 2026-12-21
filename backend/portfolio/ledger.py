@@ -1,0 +1,777 @@
+"""Genuine double-entry portfolio accounting, cash reservation, and P&L ledger."""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from backend.core.domain import (
+    AccountCategory,
+    EntrySide,
+    ExecutionEnvironment,
+    FeeBreakdown,
+    JournalEntry,
+    LedgerPostingLine,
+    OrderSide,
+)
+from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
+from backend.core.money import ZERO, assert_positive, assert_same_currency, round_money
+from backend.market_data.ingestion import MarketDataIngestionService
+from backend.storage.models.instruments import InstrumentModel
+from backend.storage.models.portfolio import (
+    JournalEntryModel,
+    LedgerPostingModel,
+    PortfolioAccountModel,
+    PositionModel,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PositionValuation:
+    """Position state paired with optional mark-to-market valuation from real stored bars."""
+
+    instrument_id: uuid.UUID
+    symbol: str
+    exchange: str
+    currency: str
+    quantity: Decimal
+    avg_entry_price: Decimal
+    realized_pnl: Decimal
+    latest_close: Decimal | None
+    latest_bar_timestamp: datetime | None
+    market_value: Decimal | None
+    unrealized_pnl: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class AccountValuationSnapshot:
+    """Complete account valuation snapshot without fabricated market prices."""
+
+    account_id: uuid.UUID
+    name: str
+    environment: str
+    base_currency: str
+    cash_balance: Decimal
+    reserved_cash: Decimal
+    available_cash: Decimal
+    realized_pnl: Decimal
+    unrealized_pnl: Decimal | None
+    equity_value: Decimal | None
+    positions: tuple[PositionValuation, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TrialBalanceReport:
+    """Double-entry accounting reconciliation report for an account."""
+
+    account_id: uuid.UUID
+    currency: str
+    total_debits: Decimal
+    total_credits: Decimal
+    ledger_available_cash: Decimal
+    ledger_reserved_cash: Decimal
+    account_cash_balance: Decimal
+    account_reserved_cash: Decimal
+    is_balanced: bool
+
+
+class PortfolioAccountingService:
+    """Double-entry cash, position inventory, and P&L service."""
+
+    def __init__(self, ingestion_service: MarketDataIngestionService | None = None) -> None:
+        self._ingestion = ingestion_service or MarketDataIngestionService()
+
+    def _lock_account(self, session: Session, account_id: uuid.UUID) -> PortfolioAccountModel:
+        stmt = select(PortfolioAccountModel).where(PortfolioAccountModel.id == account_id)
+        if session.get_bind().dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        account = session.execute(stmt).scalar_one_or_none()
+        if account is None:
+            raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
+        return account
+
+    def _get_or_create_position(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        instrument_id: uuid.UUID,
+    ) -> PositionModel:
+        stmt = select(PositionModel).where(
+            PositionModel.account_id == account_id,
+            PositionModel.instrument_id == instrument_id,
+        )
+        if session.get_bind().dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        pos = session.execute(stmt).scalar_one_or_none()
+        if pos is None:
+            pos = PositionModel(
+                account_id=account_id,
+                instrument_id=instrument_id,
+                quantity=ZERO,
+                avg_entry_price=ZERO,
+                realized_pnl=ZERO,
+            )
+            session.add(pos)
+            session.flush()
+        return pos
+
+    def _record_journal_entry(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        entry: JournalEntry,
+    ) -> JournalEntryModel:
+        header = JournalEntryModel(
+            account_id=account_id,
+            reference_type=entry.reference_type,
+            reference_id=entry.reference_id,
+            currency=entry.currency,
+            memo=entry.memo,
+            occurred_at=entry.occurred_at.astimezone(UTC),
+        )
+        session.add(header)
+        session.flush()
+
+        for line in entry.lines:
+            session.add(
+                LedgerPostingModel(
+                    journal_entry_id=header.id,
+                    account_id=account_id,
+                    account_code=line.account_code,
+                    account_category=line.account_category.value,
+                    side=line.side.value,
+                    currency=line.currency,
+                    amount=line.amount,
+                    description=line.description,
+                )
+            )
+        session.flush()
+        return header
+
+    def create_account(
+        self,
+        session: Session,
+        *,
+        name: str,
+        base_currency: str,
+        initial_cash: Decimal,
+        environment: ExecutionEnvironment = ExecutionEnvironment.PAPER,
+    ) -> PortfolioAccountModel:
+        """Create a paper trading account and post balanced initial capital journal entry."""
+        if environment == ExecutionEnvironment.LIVE:
+            raise DomainValidationError("LIVE portfolio accounts are forbidden in Phase 1.")
+        clean_name = name.strip()
+        clean_currency = base_currency.strip().upper()
+        if not clean_name:
+            raise DomainValidationError("Account name cannot be empty.")
+        if len(clean_currency) != 3 or not clean_currency.isalpha():
+            raise DomainValidationError("base_currency must be a 3-letter ISO-4217 code.")
+        if initial_cash < ZERO:
+            raise DomainValidationError("initial_cash cannot be negative.")
+
+        existing = session.execute(
+            select(PortfolioAccountModel).where(PortfolioAccountModel.name == clean_name)
+        ).scalar_one_or_none()
+        if existing is not None:
+            raise ConflictError(f"Portfolio account '{clean_name}' already exists.")
+
+        now = datetime.now(UTC)
+        account = PortfolioAccountModel(
+            name=clean_name,
+            environment=environment.value,
+            base_currency=clean_currency,
+            cash_balance=round_money(initial_cash),
+            reserved_cash=ZERO,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(account)
+        try:
+            session.flush()
+        except IntegrityError as exc:
+            raise ConflictError(f"Portfolio account '{clean_name}' already exists.") from exc
+
+        if initial_cash > ZERO:
+            self._post_deposit(session, account, round_money(initial_cash), now, "Initial capital")
+        return account
+
+    def deposit_cash(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        amount: Decimal,
+        *,
+        memo: str = "Cash deposit",
+    ) -> PortfolioAccountModel:
+        """Deposit cash into an account with a balanced ASSET:CASH / EQUITY:CAPITAL entry."""
+        rounded = round_money(assert_positive(amount, "deposit amount"))
+        account = self._lock_account(session, account_id)
+        now = datetime.now(UTC)
+        account.cash_balance = round_money(account.cash_balance + rounded)
+        account.updated_at = now
+        self._post_deposit(session, account, rounded, now, memo)
+        return account
+
+    def _post_deposit(
+        self,
+        session: Session,
+        account: PortfolioAccountModel,
+        amount: Decimal,
+        occurred_at: datetime,
+        memo: str,
+    ) -> None:
+        entry = JournalEntry(
+            reference_type="DEPOSIT",
+            reference_id=str(uuid.uuid4()),
+            currency=account.base_currency,
+            occurred_at=occurred_at,
+            memo=memo,
+            lines=(
+                LedgerPostingLine(
+                    account_code="ASSET:CASH",
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.DEBIT,
+                    currency=account.base_currency,
+                    amount=amount,
+                    description=memo,
+                ),
+                LedgerPostingLine(
+                    account_code="EQUITY:CAPITAL",
+                    account_category=AccountCategory.EQUITY,
+                    side=EntrySide.CREDIT,
+                    currency=account.base_currency,
+                    amount=amount,
+                    description=memo,
+                ),
+            ),
+        )
+        self._record_journal_entry(session, account.id, entry)
+
+    def reserve_cash(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        order_id: uuid.UUID,
+        amount: Decimal,
+    ) -> Decimal:
+        """Lock available cash into ASSET:RESERVED_CASH for an approved BUY order."""
+        rounded = round_money(assert_positive(amount, "reserve amount"))
+        account = self._lock_account(session, account_id)
+        available = round_money(account.cash_balance - account.reserved_cash)
+        if available < rounded:
+            raise DomainValidationError(
+                f"Insufficient available cash: available={available}, required={rounded}.",
+                code="INSUFFICIENT_FUNDS",
+            )
+
+        now = datetime.now(UTC)
+        account.reserved_cash = round_money(account.reserved_cash + rounded)
+        account.updated_at = now
+
+        entry = JournalEntry(
+            reference_type="ORDER_RESERVE",
+            reference_id=str(order_id),
+            currency=account.base_currency,
+            occurred_at=now,
+            memo="Reserve buying power for BUY order",
+            lines=(
+                LedgerPostingLine(
+                    account_code="ASSET:RESERVED_CASH",
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.DEBIT,
+                    currency=account.base_currency,
+                    amount=rounded,
+                    description=f"Reserve for order {order_id}",
+                ),
+                LedgerPostingLine(
+                    account_code="ASSET:CASH",
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.CREDIT,
+                    currency=account.base_currency,
+                    amount=rounded,
+                    description=f"Reserve for order {order_id}",
+                ),
+            ),
+        )
+        self._record_journal_entry(session, account.id, entry)
+        return rounded
+
+    def release_reserved_cash(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        order_id: uuid.UUID,
+        amount: Decimal,
+        *,
+        reason: str = "Release unused cash reservation",
+    ) -> Decimal:
+        """Return unused reserved cash back to available ASSET:CASH."""
+        rounded = round_money(amount)
+        if rounded <= ZERO:
+            return ZERO
+        account = self._lock_account(session, account_id)
+        release_amt = min(rounded, account.reserved_cash)
+        if release_amt <= ZERO:
+            return ZERO
+
+        now = datetime.now(UTC)
+        account.reserved_cash = round_money(account.reserved_cash - release_amt)
+        account.updated_at = now
+
+        entry = JournalEntry(
+            reference_type="ORDER_RELEASE",
+            reference_id=str(order_id),
+            currency=account.base_currency,
+            occurred_at=now,
+            memo=reason,
+            lines=(
+                LedgerPostingLine(
+                    account_code="ASSET:CASH",
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.DEBIT,
+                    currency=account.base_currency,
+                    amount=release_amt,
+                    description=reason,
+                ),
+                LedgerPostingLine(
+                    account_code="ASSET:RESERVED_CASH",
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.CREDIT,
+                    currency=account.base_currency,
+                    amount=release_amt,
+                    description=reason,
+                ),
+            ),
+        )
+        self._record_journal_entry(session, account.id, entry)
+        return release_amt
+
+    def apply_fill_settlement(
+        self,
+        session: Session,
+        *,
+        account_id: uuid.UUID,
+        instrument: InstrumentModel,
+        order_id: uuid.UUID,
+        fill_id: uuid.UUID,
+        side: OrderSide,
+        fill_quantity: Decimal,
+        fill_price: Decimal,
+        fees: FeeBreakdown,
+        order_reserved_remaining: Decimal,
+        occurred_at: datetime,
+    ) -> tuple[Decimal, Decimal]:
+        """Settle a fill using balanced double-entry postings.
+
+        Returns (net_cash_delta, reserved_consumed).
+        """
+        account = self._lock_account(session, account_id)
+        assert_same_currency(account.base_currency, instrument.currency, context="fill settlement")
+        position = self._get_or_create_position(session, account_id, instrument.id)
+
+        qty = assert_positive(fill_quantity, "fill_quantity")
+        price = assert_positive(fill_price, "fill_price")
+        gross_notional = round_money(qty * price)
+        total_fees = round_money(fees.total_fees_and_taxes)
+        inventory_code = f"ASSET:INVENTORY:{instrument.exchange}:{instrument.symbol}"
+
+        lines: list[LedgerPostingLine] = []
+        if side == OrderSide.BUY:
+            total_outflow = round_money(gross_notional + total_fees)
+            reserved_consumed = min(round_money(order_reserved_remaining), total_outflow)
+            reserved_consumed = min(reserved_consumed, account.reserved_cash)
+            cash_shortfall = round_money(total_outflow - reserved_consumed)
+
+            available_unreserved = round_money(account.cash_balance - account.reserved_cash)
+            if cash_shortfall > available_unreserved:
+                raise DomainValidationError(
+                    "Insufficient cash to settle BUY fill including fees and slippage.",
+                    code="INSUFFICIENT_FUNDS",
+                )
+
+            lines.append(
+                LedgerPostingLine(
+                    account_code=inventory_code,
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.DEBIT,
+                    currency=account.base_currency,
+                    amount=gross_notional,
+                    description=f"BUY {qty} {instrument.symbol} @ {price}",
+                )
+            )
+            self._append_fee_debits(lines, account.base_currency, fees)
+            if reserved_consumed > ZERO:
+                lines.append(
+                    LedgerPostingLine(
+                        account_code="ASSET:RESERVED_CASH",
+                        account_category=AccountCategory.ASSET,
+                        side=EntrySide.CREDIT,
+                        currency=account.base_currency,
+                        amount=reserved_consumed,
+                        description=f"Consume reservation for fill {fill_id}",
+                    )
+                )
+            if cash_shortfall > ZERO:
+                lines.append(
+                    LedgerPostingLine(
+                        account_code="ASSET:CASH",
+                        account_category=AccountCategory.ASSET,
+                        side=EntrySide.CREDIT,
+                        currency=account.base_currency,
+                        amount=cash_shortfall,
+                        description=f"Settle cash delta for fill {fill_id}",
+                    )
+                )
+
+            old_qty = position.quantity
+            new_qty = old_qty + qty
+            old_cost = round_money(old_qty * position.avg_entry_price)
+            position.avg_entry_price = round_money((old_cost + gross_notional) / new_qty)
+            position.quantity = new_qty
+            position.updated_at = occurred_at
+
+            account.cash_balance = round_money(account.cash_balance - total_outflow)
+            account.reserved_cash = round_money(account.reserved_cash - reserved_consumed)
+            account.updated_at = occurred_at
+
+            self._record_journal_entry(
+                session,
+                account.id,
+                JournalEntry(
+                    reference_type="FILL_BUY",
+                    reference_id=str(fill_id),
+                    currency=account.base_currency,
+                    occurred_at=occurred_at,
+                    memo=f"Settle BUY fill for order {order_id}",
+                    lines=tuple(lines),
+                ),
+            )
+            return (-total_outflow, reserved_consumed)
+
+        # SELL settlement (long-only)
+        if position.quantity < qty:
+            raise DomainValidationError(
+                f"Cannot sell {qty} {instrument.symbol}; held quantity is {position.quantity}."
+            )
+
+        basis_relieved = round_money(qty * position.avg_entry_price)
+        gross_pnl = round_money(gross_notional - basis_relieved)
+        net_proceeds = round_money(gross_notional - total_fees)
+        if net_proceeds < ZERO:
+            raise DomainValidationError(
+                "Sell fill fees exceed gross proceeds; negative net cash settlement rejected."
+            )
+
+        if net_proceeds > ZERO:
+            lines.append(
+                LedgerPostingLine(
+                    account_code="ASSET:CASH",
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.DEBIT,
+                    currency=account.base_currency,
+                    amount=net_proceeds,
+                    description=f"SELL {qty} {instrument.symbol} @ {price}",
+                )
+            )
+        self._append_fee_debits(lines, account.base_currency, fees)
+        if basis_relieved > ZERO:
+            lines.append(
+                LedgerPostingLine(
+                    account_code=inventory_code,
+                    account_category=AccountCategory.ASSET,
+                    side=EntrySide.CREDIT,
+                    currency=account.base_currency,
+                    amount=basis_relieved,
+                    description=f"Relieve cost basis for {qty} {instrument.symbol}",
+                )
+            )
+        if gross_pnl > ZERO:
+            lines.append(
+                LedgerPostingLine(
+                    account_code="INCOME:REALIZED_PNL",
+                    account_category=AccountCategory.INCOME,
+                    side=EntrySide.CREDIT,
+                    currency=account.base_currency,
+                    amount=gross_pnl,
+                    description=f"Realized gross gain on {instrument.symbol}",
+                )
+            )
+        elif gross_pnl < ZERO:
+            lines.append(
+                LedgerPostingLine(
+                    account_code="EXPENSE:REALIZED_LOSS",
+                    account_category=AccountCategory.EXPENSE,
+                    side=EntrySide.DEBIT,
+                    currency=account.base_currency,
+                    amount=abs(gross_pnl),
+                    description=f"Realized gross loss on {instrument.symbol}",
+                )
+            )
+
+        position.quantity = position.quantity - qty
+        if position.quantity == ZERO:
+            position.avg_entry_price = ZERO
+        position.realized_pnl = round_money(position.realized_pnl + (gross_pnl - total_fees))
+        position.updated_at = occurred_at
+
+        account.cash_balance = round_money(account.cash_balance + net_proceeds)
+        account.updated_at = occurred_at
+
+        self._record_journal_entry(
+            session,
+            account.id,
+            JournalEntry(
+                reference_type="FILL_SELL",
+                reference_id=str(fill_id),
+                currency=account.base_currency,
+                occurred_at=occurred_at,
+                memo=f"Settle SELL fill for order {order_id}",
+                lines=tuple(lines),
+            ),
+        )
+        return (net_proceeds, ZERO)
+
+    @staticmethod
+    def _append_fee_debits(
+        lines: list[LedgerPostingLine],
+        currency: str,
+        fees: FeeBreakdown,
+    ) -> None:
+        if fees.commission > ZERO:
+            lines.append(
+                LedgerPostingLine(
+                    account_code="EXPENSE:COMMISSION",
+                    account_category=AccountCategory.EXPENSE,
+                    side=EntrySide.DEBIT,
+                    currency=currency,
+                    amount=fees.commission,
+                    description=f"Commission ({fees.schedule_id})",
+                )
+            )
+        if fees.tax_cost > ZERO:
+            lines.append(
+                LedgerPostingLine(
+                    account_code="EXPENSE:TAX",
+                    account_category=AccountCategory.EXPENSE,
+                    side=EntrySide.DEBIT,
+                    currency=currency,
+                    amount=fees.tax_cost,
+                    description=f"Statutory tax estimate ({fees.schedule_id})",
+                )
+            )
+        other_exchange = round_money(fees.exchange_fee + fees.other_charges)
+        if other_exchange > ZERO:
+            lines.append(
+                LedgerPostingLine(
+                    account_code="EXPENSE:EXCHANGE_FEE",
+                    account_category=AccountCategory.EXPENSE,
+                    side=EntrySide.DEBIT,
+                    currency=currency,
+                    amount=other_exchange,
+                    description=f"Exchange/regulatory charges ({fees.schedule_id})",
+                )
+            )
+
+    def get_account_snapshot(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+    ) -> AccountValuationSnapshot:
+        """Compute account snapshot using only persisted bars (never fake prices)."""
+        account = session.get(PortfolioAccountModel, account_id)
+        if account is None:
+            raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
+
+        rows = session.execute(
+            select(PositionModel, InstrumentModel)
+            .join(InstrumentModel, PositionModel.instrument_id == InstrumentModel.id)
+            .where(PositionModel.account_id == account_id)
+            .order_by(InstrumentModel.exchange, InstrumentModel.symbol)
+        ).all()
+
+        valuations: list[PositionValuation] = []
+        total_realized = ZERO
+        total_unrealized: Decimal | None = ZERO
+        total_market_value: Decimal | None = ZERO
+
+        for pos, inst in rows:
+            total_realized = round_money(total_realized + pos.realized_pnl)
+            if pos.quantity == ZERO:
+                valuations.append(
+                    PositionValuation(
+                        instrument_id=inst.id,
+                        symbol=inst.symbol,
+                        exchange=inst.exchange,
+                        currency=inst.currency,
+                        quantity=ZERO,
+                        avg_entry_price=ZERO,
+                        realized_pnl=pos.realized_pnl,
+                        latest_close=None,
+                        latest_bar_timestamp=None,
+                        market_value=ZERO,
+                        unrealized_pnl=ZERO,
+                    )
+                )
+                continue
+
+            latest_bar = self._ingestion.get_latest_bar(session, inst.id)
+            if latest_bar is None:
+                total_unrealized = None
+                total_market_value = None
+                valuations.append(
+                    PositionValuation(
+                        instrument_id=inst.id,
+                        symbol=inst.symbol,
+                        exchange=inst.exchange,
+                        currency=inst.currency,
+                        quantity=pos.quantity,
+                        avg_entry_price=pos.avg_entry_price,
+                        realized_pnl=pos.realized_pnl,
+                        latest_close=None,
+                        latest_bar_timestamp=None,
+                        market_value=None,
+                        unrealized_pnl=None,
+                    )
+                )
+            else:
+                mkt_val = round_money(pos.quantity * latest_bar.close)
+                cost_basis = round_money(pos.quantity * pos.avg_entry_price)
+                unrealized = round_money(mkt_val - cost_basis)
+                if total_unrealized is not None and total_market_value is not None:
+                    total_unrealized = round_money(total_unrealized + unrealized)
+                    total_market_value = round_money(total_market_value + mkt_val)
+                valuations.append(
+                    PositionValuation(
+                        instrument_id=inst.id,
+                        symbol=inst.symbol,
+                        exchange=inst.exchange,
+                        currency=inst.currency,
+                        quantity=pos.quantity,
+                        avg_entry_price=pos.avg_entry_price,
+                        realized_pnl=pos.realized_pnl,
+                        latest_close=latest_bar.close,
+                        latest_bar_timestamp=latest_bar.bar_timestamp,
+                        market_value=mkt_val,
+                        unrealized_pnl=unrealized,
+                    )
+                )
+
+        available_cash = round_money(account.cash_balance - account.reserved_cash)
+        equity_value = (
+            round_money(account.cash_balance + total_market_value)
+            if total_market_value is not None
+            else None
+        )
+        return AccountValuationSnapshot(
+            account_id=account.id,
+            name=account.name,
+            environment=account.environment,
+            base_currency=account.base_currency,
+            cash_balance=account.cash_balance,
+            reserved_cash=account.reserved_cash,
+            available_cash=available_cash,
+            realized_pnl=total_realized,
+            unrealized_pnl=total_unrealized,
+            equity_value=equity_value,
+            positions=tuple(valuations),
+        )
+
+    def list_journal_entries(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[tuple[JournalEntryModel, list[LedgerPostingModel]]]:
+        """Return immutable double-entry journal headers and postings."""
+        headers = list(
+            session.execute(
+                select(JournalEntryModel)
+                .where(JournalEntryModel.account_id == account_id)
+                .order_by(JournalEntryModel.occurred_at.desc(), JournalEntryModel.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+        if not headers:
+            return []
+        header_ids = [h.id for h in headers]
+        postings = list(
+            session.execute(
+                select(LedgerPostingModel)
+                .where(LedgerPostingModel.journal_entry_id.in_(header_ids))
+                .order_by(LedgerPostingModel.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        by_header: dict[uuid.UUID, list[LedgerPostingModel]] = {h.id: [] for h in headers}
+        for p in postings:
+            by_header[p.journal_entry_id].append(p)
+        return [(h, by_header[h.id]) for h in headers]
+
+    def verify_trial_balance(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+    ) -> TrialBalanceReport:
+        """Verify debits == credits across all postings and reconcile cash balances."""
+        account = session.get(PortfolioAccountModel, account_id)
+        if account is None:
+            raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
+
+        postings = list(
+            session.execute(
+                select(LedgerPostingModel).where(LedgerPostingModel.account_id == account_id)
+            )
+            .scalars()
+            .all()
+        )
+        total_debits = ZERO
+        total_credits = ZERO
+        avail_cash_net = ZERO
+        reserved_cash_net = ZERO
+
+        for p in postings:
+            if p.side == EntrySide.DEBIT.value:
+                total_debits += p.amount
+                if p.account_code == "ASSET:CASH":
+                    avail_cash_net += p.amount
+                elif p.account_code == "ASSET:RESERVED_CASH":
+                    reserved_cash_net += p.amount
+            else:
+                total_credits += p.amount
+                if p.account_code == "ASSET:CASH":
+                    avail_cash_net -= p.amount
+                elif p.account_code == "ASSET:RESERVED_CASH":
+                    reserved_cash_net -= p.amount
+
+        total_debits = round_money(total_debits)
+        total_credits = round_money(total_credits)
+        avail_cash_net = round_money(avail_cash_net)
+        reserved_cash_net = round_money(reserved_cash_net)
+
+        expected_avail = round_money(account.cash_balance - account.reserved_cash)
+        is_balanced = (
+            total_debits == total_credits
+            and avail_cash_net == expected_avail
+            and reserved_cash_net == account.reserved_cash
+        )
+        return TrialBalanceReport(
+            account_id=account.id,
+            currency=account.base_currency,
+            total_debits=total_debits,
+            total_credits=total_credits,
+            ledger_available_cash=avail_cash_net,
+            ledger_reserved_cash=reserved_cash_net,
+            account_cash_balance=account.cash_balance,
+            account_reserved_cash=account.reserved_cash,
+            is_balanced=is_balanced,
+        )

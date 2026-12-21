@@ -1,5 +1,6 @@
 """Application configuration and environment variable validation."""
 
+from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlparse
@@ -9,7 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppEnvironment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-TradingMode = Literal["disabled"]
+TradingMode = Literal["disabled", "paper"]
 
 
 class Settings(BaseSettings):
@@ -43,6 +44,13 @@ class Settings(BaseSettings):
 
     TRADING_MODE: TradingMode = "disabled"
     LIVE_TRADING_ENABLED: bool = False
+
+    DEFAULT_BASE_CURRENCY: str = Field(default="INR", min_length=3, max_length=3)
+    PAPER_SLIPPAGE_BPS: Decimal = Field(default=Decimal("5"), ge=Decimal("0"), le=Decimal("500"))
+    PAPER_MAX_PARTICIPATION_RATE: Decimal = Field(
+        default=Decimal("0.10"), gt=Decimal("0"), le=Decimal("1")
+    )
+    PAPER_MAX_BAR_AGE_HOURS: int = Field(default=72, ge=1, le=8760)
 
     @field_validator("API_V1_PREFIX")
     @classmethod
@@ -108,8 +116,16 @@ class Settings(BaseSettings):
     @classmethod
     def validate_live_trading_disabled(cls, value: bool) -> bool:
         if value:
-            raise ValueError("LIVE_TRADING_ENABLED must remain false during Phase 0.")
+            raise ValueError("LIVE_TRADING_ENABLED must remain false.")
         return value
+
+    @field_validator("DEFAULT_BASE_CURRENCY")
+    @classmethod
+    def validate_currency_code(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if len(cleaned) != 3 or not cleaned.isalpha():
+            raise ValueError("DEFAULT_BASE_CURRENCY must be a 3-letter ISO-4217 code.")
+        return cleaned
 
     @property
     def is_database_configured(self) -> bool:
