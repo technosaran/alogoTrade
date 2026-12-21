@@ -163,6 +163,9 @@ class TradingCalendarSpec:
     session_close_local: time
     trading_weekdays: tuple[int, ...] = (0, 1, 2, 3, 4)
     version: str = "2026.1"
+    coverage_start_date: date | None = None
+    coverage_end_date: date | None = None
+    completeness_status: str = "SAMPLE_DEFAULT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +179,7 @@ class MarketCalendarOverride:
     open_local: time | None = None
     close_local: time | None = None
     version: str = "2026.1"
+    override_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

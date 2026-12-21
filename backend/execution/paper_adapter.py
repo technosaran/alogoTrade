@@ -1,7 +1,7 @@
 """Deterministic paper execution adapter using persisted market bars (never fake prices)."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 import uuid
 
@@ -18,6 +18,7 @@ from backend.core.domain import (
 from backend.core.exceptions import LiveTradingDisabledError
 from backend.core.money import ZERO, quantize_to_step, round_money
 from backend.execution.fees import FeeScheduleService
+from backend.market_data.ingestion import validate_execution_bar
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.market_data import OhlcvBarModel
 
@@ -27,7 +28,7 @@ class PaperFillOutcome:
     """Deterministic simulation result for a risk-approved paper order."""
 
     filled: bool
-    status: str  # FILLED | PARTIALLY_FILLED | RESTING | NO_DATA | NO_LIQUIDITY
+    status: str  # FILLED | PARTIALLY_FILLED | RESTING | NO_DATA | STALE_DATA | NO_LIQUIDITY
     reason: str
     fill_quantity: Decimal = ZERO
     fill_price: Decimal = ZERO
@@ -66,34 +67,56 @@ class PaperExecutionAdapter:
         reference_bar: OhlcvBarModel | None,
         fee_schedule: FeeSchedule,
         as_of_utc: datetime | None = None,
+        expected_timeframe: str | None = None,
     ) -> PaperFillOutcome:
-        """Deterministically compute fill quantity and price from a real stored bar."""
+        """Deterministically compute fill quantity and price from a real stored bar.
+
+        OHLC deterministic fill rules:
+        - MARKET: reference_price = bar.close; fills with adverse slippage.
+        - LIMIT:
+          - BUY: triggers when bar.low <= limit_price. If bar.open <= limit_price (gap-down),
+            reference_price = bar.open with favorable price improvement capped at limit_price.
+            Otherwise reference_price = limit_price and fill_price = limit_price.
+          - SELL: triggers when bar.high >= limit_price. If bar.open >= limit_price (gap-up),
+            reference_price = bar.open with favorable price improvement floored at limit_price.
+            Otherwise reference_price = limit_price and fill_price = limit_price.
+        - STOP:
+          - BUY: triggers when bar.high >= stop_price. Gap-through-stop uses bar.open if
+            bar.open >= stop_price else stop_price, then adds adverse BUY slippage.
+          - SELL: triggers when bar.low <= stop_price. Gap-through-stop uses bar.open if
+            bar.open <= stop_price else stop_price, then subtracts adverse SELL slippage.
+        - STOP_LIMIT:
+          - BUY: requires stop trigger (bar.high >= stop_price). Effective trigger price is
+            bar.open if bar.open >= stop_price else stop_price. If trigger > limit_price and
+            bar.low > limit_price, gap exceeded limit and order stays RESTING; if bar.low <=
+            limit_price <= trigger, fills at limit_price; otherwise fills at min(limit_price,
+            slipped trigger). Never exceeds limit_price.
+          - SELL: requires stop trigger (bar.low <= stop_price). Effective trigger price is
+            bar.open if bar.open <= stop_price else stop_price. If trigger < limit_price and
+            bar.high < limit_price, gap fell below limit and order stays RESTING; if bar.high >=
+            limit_price >= trigger, fills at limit_price; otherwise fills at max(limit_price,
+            slipped trigger). Never falls below limit_price.
+        """
         if order.environment != ExecutionEnvironment.PAPER or self._settings.LIVE_TRADING_ENABLED:
             raise LiveTradingDisabledError("Live execution is forbidden in Phase 1.")
 
-        now_utc = (as_of_utc or datetime.now(UTC)).astimezone(UTC)
-        if reference_bar is None:
+        if remaining_quantity <= ZERO:
             return PaperFillOutcome(
                 filled=False,
-                status="NO_DATA",
-                reason="No persisted market bar available; order remains ACKNOWLEDGED.",
+                status="INVALID_DATA",
+                reason="Remaining order quantity must be positive.",
             )
 
-        bar_ts = (
-            reference_bar.bar_timestamp.replace(tzinfo=UTC)
-            if reference_bar.bar_timestamp.tzinfo is None
-            else reference_bar.bar_timestamp.astimezone(UTC)
+        now_utc = (as_of_utc or datetime.now(UTC)).astimezone(UTC)
+        bar_ok, bar_status, bar_reason = validate_execution_bar(
+            reference_bar,
+            instrument_timezone=instrument.timezone,
+            as_of_utc=now_utc,
+            settings=self._settings,
+            expected_timeframe=expected_timeframe,
         )
-        max_age = timedelta(hours=self._settings.PAPER_MAX_BAR_AGE_HOURS)
-        if now_utc - bar_ts > max_age:
-            return PaperFillOutcome(
-                filled=False,
-                status="NO_DATA",
-                reason=(
-                    f"Latest market bar ({bar_ts.isoformat()}) exceeds max staleness "
-                    f"({self._settings.PAPER_MAX_BAR_AGE_HOURS}h); cannot fabricate fill."
-                ),
-            )
+        if not bar_ok or reference_bar is None:
+            return PaperFillOutcome(filled=False, status=bar_status, reason=bar_reason)
 
         if reference_bar.volume <= ZERO:
             return PaperFillOutcome(
@@ -126,45 +149,203 @@ class PaperExecutionAdapter:
         side = order.intent.side
         order_type = order.intent.order_type
         limit_price = order.intent.limit_price
-        ref_price = reference_bar.close
+        stop_price = order.intent.stop_price
         slip_bps = self._settings.PAPER_SLIPPAGE_BPS
         slip_factor = slip_bps / Decimal("10000")
 
-        if order_type == OrderType.LIMIT:
-            if limit_price is None:
-                return PaperFillOutcome(
-                    filled=False, status="RESTING", reason="Limit order missing limit_price."
-                )
-            if side == OrderSide.BUY and reference_bar.low > limit_price:
+        ref_price: Decimal
+        fill_price: Decimal
+
+        if order_type == OrderType.MARKET:
+            ref_price = reference_bar.close
+            fill_price = self._apply_adverse_slippage(
+                ref_price=ref_price,
+                side=side,
+                slip_factor=slip_factor,
+                tick_size=instrument.tick_size,
+            )
+        elif order_type == OrderType.LIMIT:
+            if limit_price is None or limit_price <= ZERO:
                 return PaperFillOutcome(
                     filled=False,
-                    status="RESTING",
-                    reason=f"Bar low {reference_bar.low} did not cross BUY limit {limit_price}.",
+                    status="INVALID_DATA",
+                    reason="LIMIT order missing positive limit_price.",
                 )
-            if side == OrderSide.SELL and reference_bar.high < limit_price:
+            if side == OrderSide.BUY:
+                if reference_bar.low > limit_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="RESTING",
+                        reason=(
+                            f"Bar low {reference_bar.low} did not cross BUY limit {limit_price}."
+                        ),
+                    )
+                ref_price = reference_bar.open if reference_bar.open <= limit_price else limit_price
+                slipped = self._apply_adverse_slippage(
+                    ref_price=ref_price,
+                    side=side,
+                    slip_factor=slip_factor,
+                    tick_size=instrument.tick_size,
+                )
+                fill_price = min(limit_price, slipped)
+            else:
+                if reference_bar.high < limit_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="RESTING",
+                        reason=(
+                            f"Bar high {reference_bar.high} did not cross SELL limit {limit_price}."
+                        ),
+                    )
+                ref_price = reference_bar.open if reference_bar.open >= limit_price else limit_price
+                slipped = self._apply_adverse_slippage(
+                    ref_price=ref_price,
+                    side=side,
+                    slip_factor=slip_factor,
+                    tick_size=instrument.tick_size,
+                )
+                fill_price = max(limit_price, slipped)
+        elif order_type == OrderType.STOP:
+            if stop_price is None or stop_price <= ZERO:
                 return PaperFillOutcome(
                     filled=False,
-                    status="RESTING",
-                    reason=f"Bar high {reference_bar.high} did not cross SELL limit {limit_price}.",
+                    status="INVALID_DATA",
+                    reason="STOP order missing positive stop_price.",
                 )
+            if side == OrderSide.BUY:
+                if reference_bar.high < stop_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="RESTING",
+                        reason=(
+                            f"Bar high {reference_bar.high} did not trigger BUY STOP {stop_price}."
+                        ),
+                    )
+                ref_price = reference_bar.open if reference_bar.open >= stop_price else stop_price
+            else:
+                if reference_bar.low > stop_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="RESTING",
+                        reason=(
+                            f"Bar low {reference_bar.low} did not trigger SELL STOP {stop_price}."
+                        ),
+                    )
+                ref_price = reference_bar.open if reference_bar.open <= stop_price else stop_price
+            fill_price = self._apply_adverse_slippage(
+                ref_price=ref_price,
+                side=side,
+                slip_factor=slip_factor,
+                tick_size=instrument.tick_size,
+            )
+        elif order_type == OrderType.STOP_LIMIT:
+            if stop_price is None or stop_price <= ZERO:
+                return PaperFillOutcome(
+                    filled=False,
+                    status="INVALID_DATA",
+                    reason="STOP_LIMIT order missing positive stop_price.",
+                )
+            if limit_price is None or limit_price <= ZERO:
+                return PaperFillOutcome(
+                    filled=False,
+                    status="INVALID_DATA",
+                    reason="STOP_LIMIT order missing positive limit_price.",
+                )
+            if side == OrderSide.BUY:
+                if reference_bar.high < stop_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="RESTING",
+                        reason=(
+                            f"Bar high {reference_bar.high} did not trigger BUY STOP_LIMIT "
+                            f"stop={stop_price}."
+                        ),
+                    )
+                trigger_px = reference_bar.open if reference_bar.open >= stop_price else stop_price
+                if trigger_px > limit_price:
+                    if reference_bar.low > limit_price:
+                        return PaperFillOutcome(
+                            filled=False,
+                            status="RESTING",
+                            reason=(
+                                f"BUY STOP_LIMIT triggered at {trigger_px} above limit "
+                                f"{limit_price} and bar low {reference_bar.low} stayed above limit."
+                            ),
+                        )
+                    ref_price = limit_price
+                    fill_price = limit_price
+                else:
+                    ref_price = trigger_px
+                    slipped = self._apply_adverse_slippage(
+                        ref_price=ref_price,
+                        side=side,
+                        slip_factor=slip_factor,
+                        tick_size=instrument.tick_size,
+                    )
+                    fill_price = min(limit_price, slipped)
+            else:
+                if reference_bar.low > stop_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="RESTING",
+                        reason=(
+                            f"Bar low {reference_bar.low} did not trigger SELL STOP_LIMIT "
+                            f"stop={stop_price}."
+                        ),
+                    )
+                trigger_px = reference_bar.open if reference_bar.open <= stop_price else stop_price
+                if trigger_px < limit_price:
+                    if reference_bar.high < limit_price:
+                        return PaperFillOutcome(
+                            filled=False,
+                            status="RESTING",
+                            reason=(
+                                f"SELL STOP_LIMIT triggered at {trigger_px} below limit "
+                                f"{limit_price}; bar high {reference_bar.high} stayed below limit."
+                            ),
+                        )
+                    ref_price = limit_price
+                    fill_price = limit_price
+                else:
+                    ref_price = trigger_px
+                    slipped = self._apply_adverse_slippage(
+                        ref_price=ref_price,
+                        side=side,
+                        slip_factor=slip_factor,
+                        tick_size=instrument.tick_size,
+                    )
+                    fill_price = max(limit_price, slipped)
+        else:
+            return PaperFillOutcome(
+                filled=False,
+                status="INVALID_DATA",
+                reason=f"Unsupported order type '{order_type}'.",
+            )
+
+        if fill_price <= ZERO:
+            return PaperFillOutcome(
+                filled=False,
+                status="INVALID_DATA",
+                reason=f"Computed non-positive fill price ({fill_price}); fill rejected.",
+            )
 
         if side == OrderSide.BUY:
-            raw_slipped = ref_price * (Decimal("1") + slip_factor)
-            slipped_tick = quantize_to_step(raw_slipped, instrument.tick_size, rounding=ROUND_UP)
-            fill_price = (
-                min(limit_price, slipped_tick)
-                if order_type == OrderType.LIMIT and limit_price is not None
-                else slipped_tick
-            )
+            if order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and limit_price is not None:
+                if fill_price > limit_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="INVALID_DATA",
+                        reason="Simulated BUY fill price violated limit_price cap.",
+                    )
             slippage_cost = round_money(max(ZERO, fill_price - ref_price) * exec_qty)
         else:
-            raw_slipped = ref_price * (Decimal("1") - slip_factor)
-            slipped_tick = quantize_to_step(raw_slipped, instrument.tick_size, rounding=ROUND_DOWN)
-            fill_price = (
-                max(limit_price, slipped_tick)
-                if order_type == OrderType.LIMIT and limit_price is not None
-                else slipped_tick
-            )
+            if order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and limit_price is not None:
+                if fill_price < limit_price:
+                    return PaperFillOutcome(
+                        filled=False,
+                        status="INVALID_DATA",
+                        reason="Simulated SELL fill price violated limit_price floor.",
+                    )
             slippage_cost = round_money(max(ZERO, ref_price - fill_price) * exec_qty)
 
         notional = round_money(exec_qty * fill_price)
@@ -178,7 +359,10 @@ class PaperExecutionAdapter:
         return PaperFillOutcome(
             filled=True,
             status=outcome_status,
-            reason=f"Paper fill simulated against {reference_bar.source} bar.",
+            reason=(
+                f"Paper fill simulated against {reference_bar.source} "
+                f"({reference_bar.timeframe}) bar."
+            ),
             fill_quantity=exec_qty,
             fill_price=fill_price,
             reference_price=ref_price,
@@ -186,3 +370,17 @@ class PaperExecutionAdapter:
             fees=fees,
             external_fill_id=f"PFILL-{uuid.uuid4().hex[:16]}",
         )
+
+    @staticmethod
+    def _apply_adverse_slippage(
+        *,
+        ref_price: Decimal,
+        side: OrderSide,
+        slip_factor: Decimal,
+        tick_size: Decimal,
+    ) -> Decimal:
+        if side == OrderSide.BUY:
+            raw = ref_price * (Decimal("1") + slip_factor)
+            return quantize_to_step(raw, tick_size, rounding=ROUND_UP)
+        raw = ref_price * (Decimal("1") - slip_factor)
+        return quantize_to_step(raw, tick_size, rounding=ROUND_DOWN)

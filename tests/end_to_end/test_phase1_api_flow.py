@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import tempfile
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -71,15 +72,23 @@ def test_phase1_full_http_flow_uses_string_decimals_and_balances_ledger() -> Non
                 assert inst_data["tick_size"] == "0.05"
                 inst_id = inst_data["id"]
 
-                # 3. Ingest fresh CSV market bar (within 72h of now)
-                recent_ts = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                # 3. Ingest fresh intraday 1m CSV market bar on today's IST date
+                now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+                midnight_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+                recent_dt = max(now_ist - timedelta(minutes=5), midnight_ist).astimezone(UTC)
+                recent_ts = recent_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
                 csv_body = (
                     "timestamp,open,high,low,close,volume\n"
                     f"{recent_ts},3900.00,3950.00,3880.00,3920.00,50000\n"
                 )
                 ingest_1 = client.post(
                     "/api/v1/market-data/ingest",
-                    json={"instrument_id": inst_id, "provider": "csv", "csv_text": csv_body},
+                    json={
+                        "instrument_id": inst_id,
+                        "provider": "csv",
+                        "timeframe": "1m",
+                        "csv_text": csv_body,
+                    },
                 )
                 assert ingest_1.status_code == 200
                 assert ingest_1.json()["data"]["bars_inserted"] == 1
@@ -87,7 +96,12 @@ def test_phase1_full_http_flow_uses_string_decimals_and_balances_ledger() -> Non
                 # Duplicate ingestion skips existing timestamp
                 ingest_2 = client.post(
                     "/api/v1/market-data/ingest",
-                    json={"instrument_id": inst_id, "provider": "csv", "csv_text": csv_body},
+                    json={
+                        "instrument_id": inst_id,
+                        "provider": "csv",
+                        "timeframe": "1m",
+                        "csv_text": csv_body,
+                    },
                 )
                 assert ingest_2.status_code == 200
                 assert ingest_2.json()["data"]["bars_inserted"] == 0
@@ -183,5 +197,34 @@ def test_phase1_full_http_flow_uses_string_decimals_and_balances_ledger() -> Non
                 audit_resp = client.get("/api/v1/audit-events")
                 assert audit_resp.status_code == 200
                 assert len(audit_resp.json()["data"]) >= 4
+
+                # 2027 calendar status fails closed until verified schedule is imported
+                cal_2027_before = client.get(
+                    "/api/v1/calendars/NSE_CASH/status?at=2027-01-04T04:00:00Z"
+                )
+                assert cal_2027_before.status_code == 200
+                assert cal_2027_before.json()["data"]["is_open"] is False
+                assert cal_2027_before.json()["data"]["coverage_known"] is False
+
+                imp_resp = client.post(
+                    "/api/v1/calendars/NSE_CASH/import",
+                    json={
+                        "format": "json",
+                        "payload_text": (
+                            '[{"session_date":"2027-01-26","name":"Republic Day",'
+                            '"override_type":"HOLIDAY"}]'
+                        ),
+                        "version": "2027.1",
+                        "completeness_status": "COMPLETE",
+                        "coverage_start_date": "2027-01-01",
+                        "coverage_end_date": "2027-12-31",
+                    },
+                )
+                assert imp_resp.status_code == 200
+                cal_2027_after = client.get(
+                    "/api/v1/calendars/NSE_CASH/status?at=2027-01-04T04:00:00Z&require_complete=true"
+                )
+                assert cal_2027_after.status_code == 200
+                assert cal_2027_after.json()["data"]["is_open"] is True
         finally:
             engine.dispose()

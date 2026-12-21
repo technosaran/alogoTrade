@@ -80,6 +80,7 @@ def submit_order(
         time_in_force=body.time_in_force,
         strategy_id=body.strategy_id,
         fee_schedule_code=body.fee_schedule_code,
+        reference_timeframe=body.reference_timeframe,
         environment=body.environment,
         simulate_fill=body.simulate_fill,
         request_id=request_id,

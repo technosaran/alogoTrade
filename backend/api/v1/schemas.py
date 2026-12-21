@@ -67,15 +67,39 @@ class CalendarStatusResponse(BaseModel):
     session_open_local: time | None
     session_close_local: time | None
     override_name: str | None = None
+    completeness_status: str = "SAMPLE_DEFAULT"
+    coverage_known: bool = True
+    override_type: str | None = None
 
 
 class CalendarOverrideRequest(BaseModel):
     session_date: date
     name: str = Field(min_length=1, max_length=128)
+    override_type: Literal["HOLIDAY", "EMERGENCY_CLOSURE", "EARLY_CLOSE", "SPECIAL_SESSION"] = (
+        "HOLIDAY"
+    )
     is_closed: bool = True
     open_local: time | None = None
     close_local: time | None = None
     version: str = Field(default="2026.1", min_length=1, max_length=32)
+
+
+class CalendarImportRequest(BaseModel):
+    format: Literal["json", "csv"] = "json"
+    payload_text: str = Field(min_length=2)
+    version: str = Field(min_length=1, max_length=32)
+    completeness_status: Literal["COMPLETE", "SAMPLE_DEFAULT"] = "COMPLETE"
+    coverage_start_date: date
+    coverage_end_date: date
+
+
+class CalendarImportResponse(BaseModel):
+    calendar_code: str
+    version: str
+    completeness_status: str
+    coverage_start_date: date | None
+    coverage_end_date: date | None
+    overrides_upserted: int
 
 
 class IngestMarketDataRequest(BaseModel):
@@ -214,6 +238,7 @@ class SubmitOrderRequest(BaseModel):
     time_in_force: TimeInForce = TimeInForce.DAY
     strategy_id: str = Field(default="manual-paper", min_length=1, max_length=64)
     fee_schedule_code: str | None = None
+    reference_timeframe: Literal["1m", "5m", "15m", "1h", "1d"] | None = None
     environment: ExecutionEnvironment = ExecutionEnvironment.PAPER
     simulate_fill: bool = True
 

@@ -22,6 +22,11 @@ class TradingCalendarModel(Base):
     session_close_local: Mapped[time] = mapped_column(Time(), nullable=False)
     trading_weekdays: Mapped[list[int]] = mapped_column(JSON_VARIANT_TYPE, nullable=False)
     version: Mapped[str] = mapped_column(String(32), nullable=False)
+    coverage_start_date: Mapped[date | None] = mapped_column(Date(), nullable=True)
+    coverage_end_date: Mapped[date | None] = mapped_column(Date(), nullable=True)
+    completeness_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="SAMPLE_DEFAULT"
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -43,6 +48,7 @@ class CalendarOverrideModel(Base):
     )
     session_date: Mapped[date] = mapped_column(Date(), nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    override_type: Mapped[str] = mapped_column(String(24), nullable=False, default="HOLIDAY")
     is_closed: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
     open_local: Mapped[time | None] = mapped_column(Time(), nullable=True)
     close_local: Mapped[time | None] = mapped_column(Time(), nullable=True)

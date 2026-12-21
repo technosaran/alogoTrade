@@ -1,14 +1,17 @@
 """Integration tests for PostgreSQL connectivity, Alembic migrations, and locking."""
 
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import os
 import uuid
+from zoneinfo import ZoneInfo
 
 from alembic import command
 from alembic.config import Config
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, InternalError, ProgrammingError
 
 from backend.core.config import Settings
 from backend.core.domain import AssetClass, MarketRegion, OrderSide, OrderStatus, OrderType
@@ -34,7 +37,7 @@ def test_alembic_offline_sql_generation() -> None:
 
 
 def test_live_postgresql_connectivity() -> None:
-    """Verify live PostgreSQL, UTC timezone, Alembic upgrade/downgrade, and Phase 1 flow."""
+    """Verify PostgreSQL UTC, 0002<->0001<->base migrations, triggers, constraints, and locking."""
     db_url = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
     if not db_url:
         pytest.skip("PostgreSQL integration check skipped: DATABASE_URL/TEST_DATABASE_URL not set.")
@@ -79,10 +82,14 @@ def test_live_postgresql_connectivity() -> None:
                 lot_size=Decimal("1"),
                 calendar_code="NSE_CASH",
             )
-            now_str = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+            midnight_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+            bar_utc = max(now_ist - timedelta(minutes=5), midnight_ist).astimezone(UTC)
+            now_str = bar_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
             batch = CsvMarketDataProvider().parse_csv_text(
                 f"timestamp,open,high,low,close,volume\n{now_str},100,105,99,102,50000\n",
                 inst_svc.to_spec(inst),
+                timeframe="1m",
             )
             ingestion = MarketDataIngestionService(inst_svc)
             first = ingestion.ingest_batch(session, inst.id, batch)
@@ -109,6 +116,78 @@ def test_live_postgresql_connectivity() -> None:
             )
             assert res.order.status == OrderStatus.FILLED.value
             assert ledger.verify_trial_balance(session, acct.id).is_balanced is True
+            acct_id = acct.id
+            inst_id = inst.id
             session.commit()
+
+        # Verify PostgreSQL triggers block raw SQL UPDATE/DELETE on posted ledger tables
+        with manager.get_engine().connect() as conn:
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn.execute(text("UPDATE journal_entries SET memo = 'tampered'"))
+                conn.commit()
+            conn.rollback()
+
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn.execute(text("DELETE FROM ledger_postings"))
+                conn.commit()
+            conn.rollback()
+
+            # Verify PostgreSQL CHECK constraint blocks invalid calendar completeness_status
+            with pytest.raises(IntegrityError):
+                conn.execute(
+                    text(
+                        "UPDATE trading_calendars SET completeness_status = 'INVALID' "
+                        "WHERE code = 'NSE_CASH'"
+                    )
+                )
+                conn.commit()
+            conn.rollback()
+
+        # Incremental migration 0002 -> 0001 -> 0002 preserves existing account/ledger data
+        command.downgrade(alembic_cfg, "0001_phase1_core_engine")
+        command.upgrade(alembic_cfg, "head")
+        with manager.get_session_factory()() as verify_session:
+            preserved = PortfolioAccountingService().verify_trial_balance(verify_session, acct_id)
+            assert preserved.is_balanced is True
+
+        # Verify real PostgreSQL SELECT ... FOR UPDATE row locking across concurrent BUY orders
+        with manager.get_session_factory()() as prep_session:
+            RiskPolicyService().update_active_policy(
+                prep_session,
+                max_order_notional=Decimal("50000"),
+                max_position_pct=Decimal("1.0"),
+                max_daily_loss=Decimal("25000"),
+                max_open_orders=20,
+                enforce_market_hours=False,
+            )
+            race_acct = PortfolioAccountingService().create_account(
+                prep_session,
+                name=f"pg-race-{uuid.uuid4().hex[:8]}",
+                base_currency="INR",
+                initial_cash=Decimal("1000"),
+            )
+            race_acct_id = race_acct.id
+            prep_session.commit()
+
+        def submit_pg_worker(idx: int) -> str:
+            with manager.get_session_factory()() as worker_session:
+                worker_oms = OrderManagementService(settings=settings)
+                outcome = worker_oms.submit_order(
+                    worker_session,
+                    account_id=race_acct_id,
+                    instrument_id=inst_id,
+                    idempotency_key=f"pg-race-{race_acct_id}-{idx}",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.MARKET,
+                    quantity=Decimal("4"),
+                )
+                worker_session.commit()
+                return outcome.order.status
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            race_statuses = list(pool.map(submit_pg_worker, range(4)))
+        # 1000 INR / ~409 INR per 4-share BUY -> at most 2 filled, 2 risk rejected!
+        assert race_statuses.count(OrderStatus.FILLED.value) == 2
+        assert race_statuses.count(OrderStatus.RISK_REJECTED.value) == 2
     finally:
         manager.dispose()

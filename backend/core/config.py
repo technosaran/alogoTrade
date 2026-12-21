@@ -51,6 +51,8 @@ class Settings(BaseSettings):
         default=Decimal("0.10"), gt=Decimal("0"), le=Decimal("1")
     )
     PAPER_MAX_BAR_AGE_HOURS: int = Field(default=72, ge=1, le=8760)
+    PAPER_MAX_INTRADAY_BAR_AGE_MINUTES: int = Field(default=60, ge=1, le=1440)
+    PAPER_ALLOW_EOD_FILLS: bool = False
 
     @field_validator("API_V1_PREFIX")
     @classmethod

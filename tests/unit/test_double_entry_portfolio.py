@@ -6,11 +6,11 @@ from decimal import Decimal
 import uuid
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.core.domain import AssetClass, FeeBreakdown, MarketRegion, OrderSide
-from backend.core.exceptions import DomainValidationError
+from backend.core.exceptions import ConflictError, DomainValidationError
 from backend.core.money import CurrencyMismatchError
 from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.ingestion import MarketDataIngestionService
@@ -18,6 +18,7 @@ from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers.csv_provider import CsvMarketDataProvider
 from backend.portfolio.ledger import PortfolioAccountingService
 from backend.storage.base import Base
+from backend.storage.models.portfolio import JournalEntryModel, LedgerPostingModel
 
 
 @pytest.fixture()
@@ -206,3 +207,49 @@ def test_short_selling_and_cross_currency_settlement_are_rejected(db_session: Se
             order_reserved_remaining=Decimal("0"),
             occurred_at=datetime.now(UTC),
         )
+
+
+def test_posted_ledger_records_are_immutable_and_rollback_cleanly(
+    db_session: Session,
+) -> None:
+    """Posted JournalEntry/LedgerPosting records block UPDATE/DELETE and roll back failures."""
+    ledger = PortfolioAccountingService()
+    account = ledger.create_account(
+        db_session,
+        name="immut-acct",
+        base_currency="INR",
+        initial_cash=Decimal("25000"),
+    )
+    db_session.commit()
+
+    entry = db_session.execute(
+        select(JournalEntryModel).where(JournalEntryModel.account_id == account.id)
+    ).scalar_one()
+    posting = (
+        db_session.execute(
+            select(LedgerPostingModel).where(LedgerPostingModel.journal_entry_id == entry.id)
+        )
+        .scalars()
+        .first()
+    )
+    assert posting is not None
+
+    with pytest.raises(ConflictError, match="immutable"):
+        entry.memo = "tampered"
+        db_session.flush()
+    db_session.rollback()
+
+    with pytest.raises(ConflictError, match="immutable"):
+        db_session.delete(posting)
+        db_session.flush()
+    db_session.rollback()
+
+    # Trial balance remains clean after rolled-back deposit failure
+    with pytest.raises(ValueError, match="simulated mid-posting crash"):
+        with db_session.begin_nested():
+            ledger.deposit_cash(db_session, account.id, Decimal("5000"))
+            raise ValueError("simulated mid-posting crash")
+
+    trial = ledger.verify_trial_balance(db_session, account.id)
+    assert trial.is_balanced is True
+    assert trial.account_cash_balance == Decimal("25000.00000000")

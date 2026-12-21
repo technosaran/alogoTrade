@@ -72,9 +72,11 @@ def test_concurrent_buy_submissions_cannot_overspend_cash() -> None:
                 )
                 csv_text = (
                     "timestamp,open,high,low,close,volume\n"
-                    "2026-07-06T09:50:00Z,1000,1010,995,1000,100000\n"
+                    "2026-07-06T05:55:00Z,1000,1010,995,1000,100000\n"
                 )
-                batch = CsvMarketDataProvider().parse_csv_text(csv_text, inst_svc.to_spec(inst))
+                batch = CsvMarketDataProvider().parse_csv_text(
+                    csv_text, inst_svc.to_spec(inst), timeframe="1m"
+                )
                 MarketDataIngestionService(inst_svc).ingest_batch(setup_session, inst.id, batch)
                 # Cash = 100,000; each 40-share order costs ~40,000 -> at most 2 can succeed!
                 account = PortfolioAccountingService().create_account(
@@ -152,9 +154,11 @@ def test_transaction_rollback_leaves_clean_ledger_on_adapter_crash() -> None:
                 )
                 csv_text = (
                     "timestamp,open,high,low,close,volume\n"
-                    "2026-07-06T09:50:00Z,800,810,795,800,100000\n"
+                    "2026-07-06T05:55:00Z,800,810,795,800,100000\n"
                 )
-                batch = CsvMarketDataProvider().parse_csv_text(csv_text, inst_svc.to_spec(inst))
+                batch = CsvMarketDataProvider().parse_csv_text(
+                    csv_text, inst_svc.to_spec(inst), timeframe="1m"
+                )
                 MarketDataIngestionService(inst_svc).ingest_batch(setup_session, inst.id, batch)
                 account = PortfolioAccountingService().create_account(
                     setup_session,

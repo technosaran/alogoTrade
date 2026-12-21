@@ -1,7 +1,8 @@
 """Auditable fail-closed pre-trade risk validator."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -20,13 +21,13 @@ from backend.core.exceptions import LiveTradingDisabledError
 from backend.core.money import ZERO, is_exact_step_multiple, round_money
 from backend.execution.fees import FeeScheduleService
 from backend.market_data.calendars import MarketCalendarService
-from backend.market_data.ingestion import MarketDataIngestionService
+from backend.market_data.ingestion import MarketDataIngestionService, validate_execution_bar
 from backend.market_data.instruments import InstrumentService
 from backend.monitoring.audit import AuditService
+from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.orders_and_audit import (
-    OrderFillModel,
     OrderModel,
     RiskEvaluationModel,
 )
@@ -44,12 +45,14 @@ class PreTradeRiskValidator:
         ingestion_service: MarketDataIngestionService | None = None,
         policy_service: RiskPolicyService | None = None,
         audit_service: AuditService | None = None,
+        portfolio_service: PortfolioAccountingService | None = None,
     ) -> None:
         self._settings = settings
         self._calendars = calendar_service or MarketCalendarService()
         self._ingestion = ingestion_service or MarketDataIngestionService()
         self._policies = policy_service or RiskPolicyService()
         self._audit = audit_service or AuditService()
+        self._portfolio = portfolio_service or PortfolioAccountingService(self._ingestion)
 
     def evaluate_order(
         self,
@@ -61,6 +64,7 @@ class PreTradeRiskValidator:
         fee_schedule: FeeSchedule,
         request_id: str,
         evaluated_at: datetime | None = None,
+        reference_timeframe: str | None = None,
     ) -> tuple[RiskDecision, Decimal]:
         """Run all pre-trade risk checks and persist RiskEvaluationModel.
 
@@ -125,7 +129,26 @@ class PreTradeRiskValidator:
                     f"limit_price {order.limit_price} must align with tick_size "
                     f"{instrument.tick_size}."
                 )
-        if order.stop_price is not None and (
+        elif order.limit_price is not None and (
+            order.limit_price <= ZERO
+            or not is_exact_step_multiple(order.limit_price, instrument.tick_size)
+        ):
+            tick_ok = False
+            tick_msg = (
+                f"limit_price {order.limit_price} must align with tick_size {instrument.tick_size}."
+            )
+
+        if order.order_type in {OrderType.STOP.value, OrderType.STOP_LIMIT.value}:
+            if order.stop_price is None or order.stop_price <= ZERO:
+                tick_ok = False
+                tick_msg = f"{order.order_type} order requires positive stop_price."
+            elif not is_exact_step_multiple(order.stop_price, instrument.tick_size):
+                tick_ok = False
+                tick_msg = (
+                    f"stop_price {order.stop_price} must align with tick_size "
+                    f"{instrument.tick_size}."
+                )
+        elif order.stop_price is not None and (
             order.stop_price <= ZERO
             or not is_exact_step_multiple(order.stop_price, instrument.tick_size)
         ):
@@ -144,20 +167,43 @@ class PreTradeRiskValidator:
         else:
             record_check("market_hours", True, "Market hours check disabled by active policy.")
 
-        # 5. Reference price & notional valuation (never fabricate a price!)
-        latest_bar = self._ingestion.get_latest_bar(session, instrument.id)
+        # 5. Reference price & notional valuation (reject future or bad bars)
+        latest_bar = self._ingestion.get_latest_execution_bar(
+            session,
+            instrument.id,
+            timeframe=reference_timeframe,
+        )
+        bar_ok, bar_status, bar_reason = validate_execution_bar(
+            latest_bar,
+            instrument_timezone=instrument.timezone,
+            as_of_utc=now_utc,
+            settings=self._settings,
+            expected_timeframe=reference_timeframe,
+        )
         ref_price: Decimal | None = None
-        if order.limit_price is not None and order.limit_price > ZERO:
-            ref_price = order.limit_price
-        elif latest_bar is not None:
+        price_error_detail = (
+            "No persisted market data bar or limit/stop price available for risk valuation."
+        )
+
+        if bar_status in {"FUTURE_DATA", "INVALID_DATA"}:
+            price_error_detail = bar_reason
+        elif order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
+            if order.limit_price is not None and order.limit_price > ZERO:
+                ref_price = order.limit_price
+        elif order.order_type == OrderType.STOP.value:
+            if order.stop_price is not None and order.stop_price > ZERO:
+                ref_price = (
+                    max(order.stop_price, latest_bar.close)
+                    if bar_ok and latest_bar is not None
+                    else order.stop_price
+                )
+        elif bar_ok and latest_bar is not None:
             ref_price = latest_bar.close
+        else:
+            price_error_detail = bar_reason
 
         if ref_price is None:
-            record_check(
-                "price_availability",
-                False,
-                "No persisted market data bar or limit_price available for risk valuation.",
-            )
+            record_check("price_availability", False, price_error_detail)
             estimated_notional = ZERO
             reserve_needed = ZERO
         else:
@@ -253,7 +299,9 @@ class PreTradeRiskValidator:
                     if open_pos.instrument_id == instrument.id:
                         inventory_value += round_money(open_pos.quantity * ref_price)
                     else:
-                        pos_bar = self._ingestion.get_latest_bar(session, open_pos.instrument_id)
+                        pos_bar = self._ingestion.get_latest_execution_bar(
+                            session, open_pos.instrument_id
+                        )
                         mark = pos_bar.close if pos_bar is not None else open_pos.avg_entry_price
                         inventory_value += round_money(open_pos.quantity * mark)
                 account_equity_base = max(
@@ -296,33 +344,30 @@ class PreTradeRiskValidator:
             )
             reserve_needed = ZERO
 
-        # 8. Daily realized loss circuit breaker (conservative fee-adjusted fill check)
-        day_start = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=UTC)
-        today_total_realized = Decimal(
-            session.execute(
-                select(func.coalesce(func.sum(PositionModel.realized_pnl), 0)).where(
-                    PositionModel.account_id == account.id,
-                    PositionModel.updated_at >= day_start,
-                )
-            ).scalar_one()
-        )
-        # Also verify today's closed fills exist if negative
-        has_fills_today = (
-            session.execute(
-                select(OrderFillModel.id)
-                .join(OrderModel, OrderFillModel.order_id == OrderModel.id)
-                .where(OrderModel.account_id == account.id, OrderFillModel.filled_at >= day_start)
-                .limit(1)
-            ).scalar_one_or_none()
-            is not None
+        # 8. Daily realized loss circuit breaker from dated immutable accounting ledger entries
+        tz = ZoneInfo(instrument.timezone)
+        local_now = now_utc.astimezone(tz)
+        local_day_start = datetime(local_now.year, local_now.month, local_now.day, tzinfo=tz)
+        local_day_end = local_day_start + timedelta(days=1)
+        today_total_realized, has_realized_activity = self._portfolio.calculate_daily_realized_pnl(
+            session,
+            account.id,
+            day_start_utc=local_day_start.astimezone(UTC),
+            day_end_utc=local_day_end.astimezone(UTC),
         )
         daily_loss_ok = True
-        if has_fills_today and today_total_realized <= -abs(policy.max_daily_loss):
+        if has_realized_activity and today_total_realized <= -abs(policy.max_daily_loss):
             daily_loss_ok = order.side == OrderSide.SELL.value
         record_check(
             "daily_loss_circuit_breaker",
             daily_loss_ok,
-            f"Daily loss limit breached ({today_total_realized} <= -{policy.max_daily_loss}).",
+            (
+                f"Daily realized P&L on {local_day_start.date().isoformat()} "
+                f"({instrument.timezone}): {today_total_realized} (limit -{policy.max_daily_loss})."
+                if daily_loss_ok
+                else f"Daily realized loss limit breached on {local_day_start.date().isoformat()} "
+                f"({instrument.timezone}): {today_total_realized} <= -{policy.max_daily_loss}."
+            ),
         )
 
         approved = rejection_reason is None

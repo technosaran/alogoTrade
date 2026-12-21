@@ -12,9 +12,11 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     Uuid,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from backend.core.exceptions import ConflictError
 from backend.storage.base import Base
 from backend.storage.models.types import BIGINT_PK_TYPE, MONEY_NUMERIC
 
@@ -142,3 +144,20 @@ class LedgerPostingModel(Base):
         nullable=False,
         default=lambda: datetime.now(UTC),
     )
+
+
+def _reject_ledger_mutation(
+    _mapper: object,
+    _connection: object,
+    target: object,
+) -> None:
+    raise ConflictError(
+        f"Posted ledger record {type(target).__name__} is immutable "
+        "and cannot be modified or deleted.",
+        code="LEDGER_IMMUTABLE",
+    )
+
+
+for _immutable_model in (JournalEntryModel, LedgerPostingModel):
+    event.listen(_immutable_model, "before_update", _reject_ledger_mutation)
+    event.listen(_immutable_model, "before_delete", _reject_ledger_mutation)

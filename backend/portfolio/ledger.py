@@ -775,3 +775,45 @@ class PortfolioAccountingService:
             account_reserved_cash=account.reserved_cash,
             is_balanced=is_balanced,
         )
+
+    def calculate_daily_realized_pnl(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        *,
+        day_start_utc: datetime,
+        day_end_utc: datetime,
+    ) -> tuple[Decimal, bool]:
+        """Compute net realized P&L from dated immutable INCOME/EXPENSE ledger postings."""
+        start_utc = day_start_utc.astimezone(UTC)
+        end_utc = day_end_utc.astimezone(UTC)
+
+        rows = session.execute(
+            select(
+                LedgerPostingModel.account_category,
+                LedgerPostingModel.side,
+                LedgerPostingModel.amount,
+            )
+            .join(JournalEntryModel, LedgerPostingModel.journal_entry_id == JournalEntryModel.id)
+            .where(
+                JournalEntryModel.account_id == account_id,
+                JournalEntryModel.occurred_at >= start_utc,
+                JournalEntryModel.occurred_at < end_utc,
+                LedgerPostingModel.account_category.in_(
+                    [AccountCategory.INCOME.value, AccountCategory.EXPENSE.value]
+                ),
+            )
+        ).all()
+
+        if not rows:
+            return ZERO, False
+
+        net_pnl = ZERO
+        for category, side, amount in rows:
+            amt = Decimal(amount)
+            if category == AccountCategory.INCOME.value:
+                net_pnl += amt if side == EntrySide.CREDIT.value else -amt
+            elif category == AccountCategory.EXPENSE.value:
+                net_pnl -= amt if side == EntrySide.DEBIT.value else -amt
+
+        return round_money(net_pnl), True

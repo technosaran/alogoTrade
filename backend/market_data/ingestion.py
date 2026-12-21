@@ -1,18 +1,129 @@
 """Idempotent PostgreSQL market data ingestion and query service."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import uuid
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from backend.core.config import Settings
 from backend.core.exceptions import DomainValidationError
+from backend.core.money import ZERO
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers import ProviderIngestionBatch
 from backend.market_data.providers.csv_provider import validate_ohlcv_bar
 from backend.storage.models.market_data import IngestionRunModel, OhlcvBarModel
+
+SUPPORTED_BAR_TIMEFRAMES: frozenset[str] = frozenset({"1m", "5m", "15m", "1h", "1d"})
+INTRADAY_BAR_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "1h")
+
+
+def validate_execution_bar(
+    bar: OhlcvBarModel | None,
+    *,
+    instrument_timezone: str,
+    as_of_utc: datetime,
+    settings: Settings,
+    expected_timeframe: str | None = None,
+) -> tuple[bool, str, str]:
+    """Validate market bar availability, OHLC integrity, future-date, timeframe, and staleness."""
+    if bar is None:
+        return False, "NO_DATA", "No persisted market bar available; cannot fabricate fill."
+
+    if bar.timeframe not in SUPPORTED_BAR_TIMEFRAMES:
+        return False, "INVALID_DATA", f"Unsupported market bar timeframe '{bar.timeframe}'."
+
+    if expected_timeframe is not None and bar.timeframe != expected_timeframe:
+        return (
+            False,
+            "INVALID_DATA",
+            f"Reference bar timeframe '{bar.timeframe}' does not match '{expected_timeframe}'.",
+        )
+
+    if (
+        bar.open <= ZERO
+        or bar.low <= ZERO
+        or bar.high < bar.low
+        or bar.volume < ZERO
+        or bar.high < max(bar.open, bar.close)
+        or bar.low > min(bar.open, bar.close)
+    ):
+        return False, "INVALID_DATA", "Market bar OHLCV values failed structural validation."
+
+    now_utc = as_of_utc.astimezone(UTC)
+    bar_ts = (
+        bar.bar_timestamp.replace(tzinfo=UTC)
+        if bar.bar_timestamp.tzinfo is None
+        else bar.bar_timestamp.astimezone(UTC)
+    )
+    if bar_ts > now_utc:
+        return (
+            False,
+            "FUTURE_DATA",
+            (
+                f"Future-dated market bar ({bar_ts.isoformat()}) > evaluation time "
+                f"({now_utc.isoformat()}) is rejected."
+            ),
+        )
+
+    tz = ZoneInfo(instrument_timezone)
+    bar_local_date = bar_ts.astimezone(tz).date()
+    now_local_date = now_utc.astimezone(tz).date()
+
+    if bar.timeframe == "1d":
+        if bar_local_date != now_local_date:
+            return (
+                False,
+                "STALE_DATA",
+                (
+                    f"Prior-session EOD (1d) bar ({bar_local_date}) cannot be used as an "
+                    f"artificial intraday execution price on {now_local_date}."
+                ),
+            )
+        if not settings.PAPER_ALLOW_EOD_FILLS:
+            return (
+                False,
+                "EOD_DISALLOWED",
+                "EOD (1d) bars are disallowed for intraday paper fills "
+                "unless PAPER_ALLOW_EOD_FILLS=true.",
+            )
+        max_age = timedelta(hours=settings.PAPER_MAX_BAR_AGE_HOURS)
+        if now_utc - bar_ts > max_age:
+            return (
+                False,
+                "STALE_DATA",
+                (
+                    f"Latest EOD market bar ({bar_ts.isoformat()}) exceeds max staleness "
+                    f"({settings.PAPER_MAX_BAR_AGE_HOURS}h); cannot fabricate fill."
+                ),
+            )
+        return True, "OK", "EOD market bar validated."
+
+    if bar_local_date != now_local_date:
+        return (
+            False,
+            "STALE_DATA",
+            (
+                f"Intraday ({bar.timeframe}) bar from prior session {bar_local_date} "
+                f"cannot execute on {now_local_date}."
+            ),
+        )
+
+    intraday_max_age = timedelta(minutes=settings.PAPER_MAX_INTRADAY_BAR_AGE_MINUTES)
+    if now_utc - bar_ts > intraday_max_age:
+        return (
+            False,
+            "STALE_DATA",
+            (
+                f"Latest intraday ({bar.timeframe}) bar ({bar_ts.isoformat()}) exceeds max age "
+                f"({settings.PAPER_MAX_INTRADAY_BAR_AGE_MINUTES}m); cannot fabricate fill."
+            ),
+        )
+
+    return True, "OK", "Intraday market bar validated."
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,3 +313,33 @@ class MarketDataIngestionService:
             .limit(1)
         )
         return session.execute(stmt).scalar_one_or_none()
+
+    def get_latest_execution_bar(
+        self,
+        session: Session,
+        instrument_id: uuid.UUID,
+        *,
+        timeframe: str | None = None,
+    ) -> OhlcvBarModel | None:
+        """Return explicit timeframe bar, or prefer freshest intraday bar before 1d fallback."""
+        if timeframe is not None:
+            clean_tf = timeframe.strip()
+            if clean_tf not in SUPPORTED_BAR_TIMEFRAMES:
+                raise DomainValidationError(f"Unsupported timeframe '{timeframe}'.")
+            return self.get_latest_bar(session, instrument_id, timeframe=clean_tf)
+
+        intraday_candidates: list[OhlcvBarModel] = []
+        for tf in INTRADAY_BAR_TIMEFRAMES:
+            candidate = self.get_latest_bar(session, instrument_id, timeframe=tf)
+            if candidate is not None:
+                intraday_candidates.append(candidate)
+        if intraday_candidates:
+            return max(
+                intraday_candidates,
+                key=lambda b: (
+                    b.bar_timestamp.replace(tzinfo=UTC)
+                    if b.bar_timestamp.tzinfo is None
+                    else b.bar_timestamp.astimezone(UTC)
+                ),
+            )
+        return self.get_latest_bar(session, instrument_id, timeframe="1d")

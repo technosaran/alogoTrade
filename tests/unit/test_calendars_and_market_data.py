@@ -210,3 +210,83 @@ def test_csv_rejects_invalid_ohlcv_and_stooq_sets_delay_metadata(db_session: Ses
     assert batch.metadata.is_delayed is True
     assert batch.metadata.delay_minutes == 1440
     assert "not suitable for live execution" in batch.metadata.license_note
+
+
+def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> None:
+    """2027+ dates fail closed until imported; SAMPLE_DEFAULT fails when completeness required."""
+    cal_svc = MarketCalendarService()
+    cal_svc.seed_defaults(db_session)
+
+    # 2026 baseline is SAMPLE_DEFAULT and fails when require_complete_coverage=True
+    incomplete = cal_svc.evaluate_session(
+        db_session,
+        "NSE_CASH",
+        datetime(2026, 7, 6, 4, 0, tzinfo=UTC),
+        require_complete_coverage=True,
+    )
+    assert incomplete.is_open is False
+    assert incomplete.completeness_status == "SAMPLE_DEFAULT"
+
+    # 2027-01-04 (Monday) has no verified holiday coverage -> fails closed
+    unknown_2027 = cal_svc.evaluate_session(
+        db_session,
+        "NSE_CASH",
+        datetime(2027, 1, 4, 4, 0, tzinfo=UTC),
+    )
+    assert unknown_2027.is_open is False
+    assert unknown_2027.coverage_known is False
+
+    # Import verified 2027 calendar with HOLIDAY, EMERGENCY_CLOSURE, and EARLY_CLOSE
+    summary = cal_svc.import_overrides_from_payload(
+        db_session,
+        calendar_code="NSE_CASH",
+        fmt="json",
+        payload_text=(
+            "["
+            '{"session_date": "2027-01-26", "name": "Republic Day", "override_type": "HOLIDAY"},'
+            '{"session_date": "2027-02-10", "name": "Grid Emergency",'
+            ' "override_type": "EMERGENCY_CLOSURE"},'
+            '{"session_date": "2027-10-29", "name": "Diwali Early Close",'
+            ' "override_type": "EARLY_CLOSE", "close_local": "13:30:00"}'
+            "]"
+        ),
+        version="2027.1",
+        completeness_status="COMPLETE",
+        coverage_start_date=date(2027, 1, 1),
+        coverage_end_date=date(2027, 12, 31),
+    )
+    assert summary.overrides_upserted == 3
+    assert summary.completeness_status == "COMPLETE"
+
+    # Now 2027-01-04 open & require_complete_coverage=True passes
+    open_2027 = cal_svc.evaluate_session(
+        db_session,
+        "NSE_CASH",
+        datetime(2027, 1, 4, 4, 0, tzinfo=UTC),
+        require_complete_coverage=True,
+    )
+    assert open_2027.is_open is True
+    assert open_2027.coverage_known is True
+
+    # Emergency closure blocks trading
+    emerg = cal_svc.evaluate_session(
+        db_session,
+        "NSE_CASH",
+        datetime(2027, 2, 10, 4, 0, tzinfo=UTC),
+    )
+    assert emerg.is_open is False
+    assert emerg.override_type == "EMERGENCY_CLOSURE"
+
+    # Early close open at 13:00 IST (07:30 UTC), closed at 14:00 IST (08:30 UTC)
+    assert (
+        cal_svc.evaluate_session(
+            db_session, "NSE_CASH", datetime(2027, 10, 29, 7, 30, tzinfo=UTC)
+        ).is_open
+        is True
+    )
+    assert (
+        cal_svc.evaluate_session(
+            db_session, "NSE_CASH", datetime(2027, 10, 29, 8, 30, tzinfo=UTC)
+        ).is_open
+        is False
+    )

@@ -139,6 +139,7 @@ class OrderManagementService:
         time_in_force: TimeInForce = TimeInForce.DAY,
         strategy_id: str = "manual-paper",
         fee_schedule_code: str | None = None,
+        reference_timeframe: str | None = None,
         environment: ExecutionEnvironment = ExecutionEnvironment.PAPER,
         simulate_fill: bool = True,
         request_id: str = "system",
@@ -189,6 +190,7 @@ class OrderManagementService:
             session,
             schedule_code=fee_schedule_code,
             region=spec.instrument_id.region,
+            exchange=spec.instrument_id.exchange,
             segment=spec.segment,
             currency=spec.instrument_id.currency,
             as_of_date=now_utc.date(),
@@ -227,6 +229,7 @@ class OrderManagementService:
             fee_schedule=fee_schedule,
             request_id=request_id,
             evaluated_at=now_utc,
+            reference_timeframe=reference_timeframe,
         )
         if not decision.approved or decision.validated_order is None:
             OrderStateMachine.transition(
@@ -268,7 +271,11 @@ class OrderManagementService:
         )
 
         if simulate_fill:
-            latest_bar = self._ingestion.get_latest_bar(session, instrument.id)
+            latest_bar = self._ingestion.get_latest_execution_bar(
+                session,
+                instrument.id,
+                timeframe=reference_timeframe,
+            )
             outcome = self._adapter.simulate_fill(
                 order=decision.validated_order,
                 instrument=instrument,
@@ -276,6 +283,7 @@ class OrderManagementService:
                 reference_bar=latest_bar,
                 fee_schedule=fee_schedule,
                 as_of_utc=now_utc,
+                expected_timeframe=reference_timeframe,
             )
             if outcome.filled and outcome.fees is not None and outcome.external_fill_id:
                 self.apply_fill(

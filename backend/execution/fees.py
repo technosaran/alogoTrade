@@ -136,8 +136,13 @@ class FeeScheduleService:
         segment: str,
         currency: str,
         as_of_date: date,
+        exchange: str | None = None,
     ) -> FeeSchedule:
-        """Resolve an applicable FeeSchedule checking effective dates and currency."""
+        """Resolve a FeeSchedule verifying region, exchange, segment, currency, and dates."""
+        norm_segment = segment.strip().upper()
+        norm_currency = currency.strip().upper()
+        norm_exchange = exchange.strip().upper() if exchange is not None else None
+
         if schedule_code:
             model = session.execute(
                 select(FeeScheduleModel).where(FeeScheduleModel.schedule_code == schedule_code)
@@ -149,22 +154,59 @@ class FeeScheduleService:
                 select(FeeScheduleModel)
                 .where(
                     FeeScheduleModel.region == region.value,
-                    FeeScheduleModel.currency == currency.upper(),
+                    FeeScheduleModel.segment == norm_segment,
+                    FeeScheduleModel.currency == norm_currency,
                     FeeScheduleModel.effective_from <= as_of_date,
+                    (
+                        FeeScheduleModel.effective_to.is_(None)
+                        | (FeeScheduleModel.effective_to >= as_of_date)
+                    ),
                 )
                 .order_by(FeeScheduleModel.effective_from.desc())
             )
             candidates = list(session.execute(stmt).scalars().all())
-            model = next(
-                (c for c in candidates if c.segment == segment.upper()),
-                candidates[0] if candidates else None,
-            )
+            model = None
+            if norm_exchange is not None:
+                model = next(
+                    (c for c in candidates if c.exchange.strip().upper() == norm_exchange),
+                    None,
+                )
+                if model is None and region == MarketRegion.GLOBAL:
+                    model = next(
+                        (c for c in candidates if c.exchange.strip().upper() in {"GLOBAL", "*"}),
+                        None,
+                    )
+            elif candidates:
+                model = candidates[0]
+
             if model is None:
+                exch_label = norm_exchange or "*"
                 raise DomainValidationError(
-                    f"No applicable fee schedule for {region.value}/{currency} on {as_of_date}."
+                    f"No applicable fee schedule for {region.value}/{exch_label}/"
+                    f"{norm_segment}/{norm_currency} on {as_of_date}."
                 )
 
-        if model.currency.upper() != currency.upper():
+        if model.region.strip().upper() != region.value.upper():
+            raise DomainValidationError(
+                f"Fee schedule '{model.schedule_code}' region {model.region} "
+                f"does not match {region.value}."
+            )
+        if norm_exchange is not None:
+            sched_exchange = model.exchange.strip().upper()
+            wildcard_ok = model.region.strip().upper() == MarketRegion.GLOBAL.value and (
+                sched_exchange in {"GLOBAL", "*"}
+            )
+            if sched_exchange != norm_exchange and not wildcard_ok:
+                raise DomainValidationError(
+                    f"Fee schedule '{model.schedule_code}' exchange {model.exchange} "
+                    f"does not match {exchange}."
+                )
+        if model.segment.strip().upper() != norm_segment:
+            raise DomainValidationError(
+                f"Fee schedule '{model.schedule_code}' segment {model.segment} "
+                f"does not match {segment}."
+            )
+        if model.currency.strip().upper() != norm_currency:
             raise DomainValidationError(
                 f"Fee schedule '{model.schedule_code}' currency {model.currency} "
                 f"does not match {currency}."
