@@ -239,6 +239,43 @@ def test_live_postgresql_connectivity() -> None:
             assert bt_repro.final_equity == bt_run.final_equity
             p2_session.commit()
 
+        # Concurrent PostgreSQL dataset imports (distinct CSVs -> unique v2/v3 without collision)
+        def import_pg_worker(offset: int) -> int:
+            with manager.get_session_factory()() as w_sess:
+                worker_csv = "\n".join(
+                    [
+                        "timestamp,open,high,low,close,volume",
+                        f"2026-01-02,{100 + offset},103,99,{101 + offset},10000",
+                        f"2026-01-05,{101 + offset},104,100,{102 + offset},10000",
+                    ]
+                )
+                res = HistoricalDatasetService().import_csv_dataset(
+                    w_sess, instrument_id=inst_id, timeframe="1d", csv_text=worker_csv
+                )
+                w_sess.commit()
+                return res.dataset.version
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pg_versions = sorted(pool.map(import_pg_worker, [1, 2]))
+        assert pg_versions == [2, 3]
+
+        # Concurrent PostgreSQL backtests on the same dataset
+        def backtest_pg_worker(fast_p: int) -> Decimal:
+            with manager.get_session_factory()() as b_sess:
+                run = BacktestingEngine(settings=settings).run_backtest(
+                    b_sess,
+                    dataset_id=ds_res.dataset.id,
+                    strategy_id="sma_crossover",
+                    strategy_params={"fast_period": fast_p, "slow_period": 4},
+                    initial_capital=Decimal("50000"),
+                )
+                b_sess.commit()
+                return run.final_equity
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bt_equities = list(pool.map(backtest_pg_worker, [2, 3]))
+        assert len(bt_equities) == 2
+
         with manager.get_engine().connect() as conn2:
             with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                 conn2.execute(text("UPDATE backtest_runs SET status = 'FAILED'"))
@@ -248,8 +285,16 @@ def test_live_postgresql_connectivity() -> None:
                 conn2.execute(text("UPDATE historical_datasets SET status = 'BAD'"))
                 conn2.commit()
             conn2.rollback()
+            with pytest.raises(IntegrityError):
+                conn2.execute(
+                    text("UPDATE backtest_runs SET gap_policy = 'BAD_POLICY' WHERE id IS NOT NULL")
+                )
+                conn2.commit()
+            conn2.rollback()
 
-        # Verify 0004 downgrade to Phase 1 0003 preserves Phase 1 accounts, then re-upgrade
+        # Verify 0006 -> 0005 -> 0004 -> 0003 downgrade preserves Phase 1 accounts, then upgrade
+        command.downgrade(alembic_cfg, "0005_phase2_remediation")
+        command.downgrade(alembic_cfg, "0004_phase2_research_engine")
         command.downgrade(alembic_cfg, "0003_phase1_final_safety")
         command.upgrade(alembic_cfg, "head")
         with manager.get_session_factory()() as p1_check:

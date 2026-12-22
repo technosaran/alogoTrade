@@ -38,12 +38,19 @@ import {
   type FeeScheduleItem,
   type HistoricalDatasetItem,
   type HistoricalDatasetReport,
+  importCalendarSchedule,
   importHistoricalDataset,
   reproduceBacktest,
   runBacktest,
   type StrategyDefinitionItem,
   validateStrategyParams,
 } from "@/lib/research-api";
+
+function datasetStatusBadgeVariant(status: string): "success" | "warning" | "destructive" {
+  if (status === "VALID") return "success";
+  if (status === "INCOMPLETE_GAPS" || status === "INSUFFICIENT_COVERAGE") return "warning";
+  return "destructive";
+}
 
 function displayMetric(val: string | number | null | undefined, suffix = ""): string {
   if (val === null || val === undefined || val === "") {
@@ -85,6 +92,17 @@ export function ResearchWorkspace() {
   const [maxOrderNotional, setMaxOrderNotional] = React.useState("1000000");
   const [maxDailyLoss, setMaxDailyLoss] = React.useState("20000");
   const [maxDrawdownPct, setMaxDrawdownPct] = React.useState("0.50");
+  const [volumeImpactBps, setVolumeImpactBps] = React.useState("0");
+  const [executionDatasetId, setExecutionDatasetId] = React.useState("");
+  const [requireCompleteCalendar, setRequireCompleteCalendar] = React.useState(false);
+  const [calCode, setCalCode] = React.useState("NASDAQ_CASH");
+  const [calStart, setCalStart] = React.useState("2026-01-01");
+  const [calEnd, setCalEnd] = React.useState("2027-12-31");
+  const [calPayload, setCalPayload] = React.useState("[]");
+  const [gapPolicy, setGapPolicy] = React.useState<"REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT">(
+    "REJECT_INCOMPLETE",
+  );
+  const [riskFreeRate, setRiskFreeRate] = React.useState("0");
   const [runningBacktest, setRunningBacktest] = React.useState(false);
 
   // Active run inspection
@@ -166,6 +184,11 @@ export function ResearchWorkspace() {
     [selectedStrategyId, strategies],
   );
 
+  const selectedDataset = React.useMemo(
+    () => datasets.find((d) => d.id === selectedDatasetId) ?? null,
+    [selectedDatasetId, datasets],
+  );
+
   function handleStrategySelect(strategyId: string) {
     setSelectedStrategyId(strategyId);
     setValidationMessage(null);
@@ -176,6 +199,27 @@ export function ResearchWorkspace() {
         next[p.name] = String(p.default);
       });
       setStrategyParams(next);
+    }
+  }
+
+  async function handleImportCalendar(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorBanner(null);
+    setStatusBanner(null);
+    const res = await importCalendarSchedule(calCode, {
+      format: "json",
+      payload_text: calPayload,
+      version: `${calStart.slice(0, 4)}.1`,
+      completeness_status: "COMPLETE",
+      coverage_start_date: calStart,
+      coverage_end_date: calEnd,
+    });
+    if (res.ok && res.payload?.data) {
+      setStatusBanner(
+        `Upgraded ${res.payload.data.calendar_code} to ${res.payload.data.completeness_status} (${res.payload.data.coverage_start_date}..${res.payload.data.coverage_end_date}, ${res.payload.data.overrides_upserted} overrides).`,
+      );
+    } else {
+      setErrorBanner(res.payload?.error?.message ?? res.networkError ?? "Calendar import failed.");
     }
   }
 
@@ -204,6 +248,7 @@ export function ResearchWorkspace() {
       csv_text: importCsvText,
       source: "local_csv",
       fail_on_invalid_rows: false,
+      require_complete_calendar: requireCompleteCalendar,
     });
     setImportingCsv(false);
     if (res.ok && res.payload?.data) {
@@ -256,7 +301,11 @@ export function ResearchWorkspace() {
       initial_capital: initialCapital,
       fee_schedule_code: feeScheduleCode || undefined,
       slippage_bps: slippageBps,
+      volume_impact_bps: volumeImpactBps || "0",
       max_participation_rate: participationRate,
+      execution_dataset_id: executionDatasetId || undefined,
+      gap_policy: gapPolicy,
+      risk_free_rate: riskFreeRate,
       risk_config: {
         max_position_pct: maxPositionPct,
         max_capital_allocation_pct: maxAllocPct,
@@ -413,10 +462,60 @@ export function ResearchWorkspace() {
                 className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs"
               />
             </label>
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={requireCompleteCalendar}
+                onChange={(e) => setRequireCompleteCalendar(e.target.checked)}
+              />
+              <span>Require COMPLETE exchange calendar coverage</span>
+            </label>
             <Button type="submit" size="sm" disabled={importingCsv || instruments.length === 0}>
               {importingCsv ? "Validating & Importing..." : "Import Versioned CSV Dataset"}
             </Button>
           </form>
+
+          <details className="rounded-md border border-border p-3 text-xs lg:col-span-2">
+            <summary className="cursor-pointer font-medium">
+              Upgrade Exchange Calendar to COMPLETE Coverage (2026 / 2027+)
+            </summary>
+            <form onSubmit={handleImportCalendar} className="mt-3 grid gap-2 sm:grid-cols-4">
+              <select
+                aria-label="Calendar Code"
+                value={calCode}
+                onChange={(e) => setCalCode(e.target.value)}
+                className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+              >
+                {["NASDAQ_CASH", "NYSE_CASH", "NSE_CASH", "BSE_CASH"].map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              <input
+                aria-label="Coverage Start Date"
+                value={calStart}
+                onChange={(e) => setCalStart(e.target.value)}
+                className="rounded-md border border-border bg-background px-2 py-1 font-mono text-xs"
+              />
+              <input
+                aria-label="Coverage End Date"
+                value={calEnd}
+                onChange={(e) => setCalEnd(e.target.value)}
+                className="rounded-md border border-border bg-background px-2 py-1 font-mono text-xs"
+              />
+              <Button type="submit" size="sm" variant="outline">
+                Import Verified Calendar JSON
+              </Button>
+              <textarea
+                aria-label="Calendar Overrides JSON"
+                rows={2}
+                value={calPayload}
+                onChange={(e) => setCalPayload(e.target.value)}
+                className="rounded-md border border-border bg-background p-2 font-mono text-xs sm:col-span-4"
+              />
+            </form>
+          </details>
 
           <div className="space-y-3">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -441,9 +540,7 @@ export function ResearchWorkspace() {
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <Badge variant={ds.status === "VALID" ? "success" : "warning"}>
-                        {ds.status}
-                      </Badge>
+                      <Badge variant={datasetStatusBadgeVariant(ds.status)}>{ds.status}</Badge>
                       <Button
                         type="button"
                         variant="outline"
@@ -459,15 +556,32 @@ export function ResearchWorkspace() {
             )}
 
             {selectedDatasetReport ? (
-              <div className="rounded-md border border-border bg-muted/20 p-3 text-xs">
+              <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-3 text-xs">
                 <p className="font-medium">
-                  Validation Report: {selectedDatasetReport.dataset.dataset_tag}
+                  Validation Report: {selectedDatasetReport.dataset.dataset_tag} (
+                  {selectedDatasetReport.dataset.status})
                 </p>
                 <p className="text-muted-foreground">
                   Accepted: {selectedDatasetReport.dataset.accepted_count} · Rejected:{" "}
                   {selectedDatasetReport.dataset.rejected_count} · Missing Gaps:{" "}
-                  {selectedDatasetReport.dataset.missing_bars_count}
+                  {selectedDatasetReport.dataset.missing_bars_count} · TZ:{" "}
+                  {selectedDatasetReport.dataset.source_timezone ?? "UTC"} → UTC
                 </p>
+                {selectedDatasetReport.dataset.status !== "VALID" ||
+                selectedDatasetReport.dataset.missing_bars_count > 0 ? (
+                  <p className="text-amber-600 dark:text-amber-300">
+                    Incomplete data warning: status={selectedDatasetReport.dataset.status},
+                    missing_bars={selectedDatasetReport.dataset.missing_bars_count}. Backtesting is
+                    blocked by default under REJECT_INCOMPLETE.
+                  </p>
+                ) : null}
+                {Array.isArray(selectedDatasetReport.validation_report.warnings) &&
+                selectedDatasetReport.validation_report.warnings.length > 0 ? (
+                  <p className="text-amber-600 dark:text-amber-300">
+                    Calendar notice:{" "}
+                    {selectedDatasetReport.validation_report.warnings.map(String).join(" ")}
+                  </p>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -691,7 +805,73 @@ export function ResearchWorkspace() {
                     />
                   </div>
                 </label>
+                <label className="space-y-1 text-xs">
+                  <span className="font-medium">Volume Impact (bps) / Sub-Bar Replay Dataset</span>
+                  <div className="flex gap-2">
+                    <input
+                      aria-label="Volume Impact bps"
+                      value={volumeImpactBps}
+                      onChange={(e) => setVolumeImpactBps(e.target.value)}
+                      className="w-1/3 rounded-md border border-border bg-background px-2 py-1.5 font-mono text-xs"
+                    />
+                    <select
+                      aria-label="Execution Sub-Bar Dataset"
+                      value={executionDatasetId}
+                      onChange={(e) => setExecutionDatasetId(e.target.value)}
+                      className="w-2/3 rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                    >
+                      <option value="">None (Primary OHLC only)</option>
+                      {datasets
+                        .filter(
+                          (d) =>
+                            d.id !== selectedDatasetId &&
+                            (!selectedDataset || d.instrument_id === selectedDataset.instrument_id),
+                        )
+                        .map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.dataset_tag} ({d.timeframe})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </label>
+                <label className="space-y-1 text-xs">
+                  <span className="font-medium">Gap Policy</span>
+                  <select
+                    aria-label="Gap Policy"
+                    value={gapPolicy}
+                    onChange={(e) =>
+                      setGapPolicy(
+                        e.target.value as "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT",
+                      )
+                    }
+                    className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  >
+                    <option value="REJECT_INCOMPLETE">REJECT_INCOMPLETE (Strict Default)</option>
+                    <option value="ALLOW_GAPS_EXPLICIT">ALLOW_GAPS_EXPLICIT (Audited Override)</option>
+                  </select>
+                </label>
+                <label className="space-y-1 text-xs">
+                  <span className="font-medium">Annual Risk-Free Rate (0.04 = 4%)</span>
+                  <input
+                    aria-label="Risk Free Rate"
+                    value={riskFreeRate}
+                    onChange={(e) => setRiskFreeRate(e.target.value)}
+                    className="w-full rounded-md border border-border bg-background px-2 py-1.5 font-mono text-xs"
+                  />
+                </label>
               </div>
+              {selectedDataset && selectedDataset.status !== "VALID" ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  Selected dataset status is {selectedDataset.status} (missing bars:{" "}
+                  {selectedDataset.missing_bars_count}, rejected:{" "}
+                  {selectedDataset.rejected_count}). Backtest will reject unless valid or explicitly
+                  overridden where allowed.
+                </div>
+              ) : null}
               <Button type="submit" disabled={runningBacktest || datasets.length === 0}>
                 <Play className="h-3.5 w-3.5" />
                 {runningBacktest ? "Simulating Backtest..." : "Run Deterministic Backtest"}
@@ -786,7 +966,9 @@ export function ResearchWorkspace() {
 
               <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
                 {[
-                  ["Total Return", displayMetric(selectedRun.metrics.total_return_pct, "%")],
+                  ["Net Return", displayMetric(selectedRun.metrics.total_return_pct, "%")],
+                  ["Gross Return", displayMetric(selectedRun.metrics.gross_total_return_pct, "%")],
+                  ["Ann. Return", displayMetric(selectedRun.metrics.annualized_return_pct, "%")],
                   ["CAGR", displayMetric(selectedRun.metrics.cagr_pct, "%")],
                   [
                     "Ann. Volatility",
@@ -794,19 +976,17 @@ export function ResearchWorkspace() {
                   ],
                   ["Sharpe Ratio", displayMetric(selectedRun.metrics.sharpe_ratio)],
                   ["Sortino Ratio", displayMetric(selectedRun.metrics.sortino_ratio)],
+                  ["Calmar Ratio", displayMetric(selectedRun.metrics.calmar_ratio)],
                   ["Max Drawdown", `${selectedRun.metrics.max_drawdown_pct}%`],
-                  ["DD Duration Bars", String(selectedRun.metrics.max_drawdown_duration_bars)],
-                  ["Win Rate", displayMetric(selectedRun.metrics.win_rate_pct, "%")],
-                  ["Loss Rate", displayMetric(selectedRun.metrics.loss_rate_pct, "%")],
+                  ["Realized Net P&L", displayMetric(selectedRun.metrics.realized_net_pnl)],
+                  ["Unrealized Net P&L", displayMetric(selectedRun.metrics.unrealized_net_pnl)],
+                  ["Win Rate (Closed)", displayMetric(selectedRun.metrics.win_rate_pct, "%")],
                   ["Profit Factor", displayMetric(selectedRun.metrics.profit_factor)],
                   ["Avg Win", displayMetric(selectedRun.metrics.average_win)],
                   ["Avg Loss", displayMetric(selectedRun.metrics.average_loss)],
                   ["Expectancy", displayMetric(selectedRun.metrics.expectancy)],
-                  ["Trades", String(selectedRun.metrics.number_of_trades)],
-                  ["Avg Hold Bars", displayMetric(selectedRun.metrics.average_holding_bars)],
-                  ["Exposure", displayMetric(selectedRun.metrics.exposure_pct, "%")],
-                  ["Tx Costs", selectedRun.metrics.total_transaction_costs],
-                  ["Max Consec Losses", String(selectedRun.metrics.max_consecutive_losses)],
+                  ["Closed Trades", String(selectedRun.metrics.number_of_trades)],
+                  ["Tx Costs / Slip", `${selectedRun.metrics.total_transaction_costs} / ${selectedRun.metrics.total_slippage_cost}`],
                 ].map(([label, val]) => (
                   <div key={label} className="rounded-md border border-border p-2.5 text-xs">
                     <p className="text-muted-foreground">{label}</p>
@@ -814,6 +994,27 @@ export function ResearchWorkspace() {
                   </div>
                 ))}
               </div>
+
+              {selectedRun.open_position ? (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                  <p className="font-semibold text-amber-800 dark:text-amber-200">
+                    Ending Open Position (Mark-to-Market, Excluded from Closed Trades)
+                  </p>
+                  <p className="mt-1 font-mono">
+                    Qty {selectedRun.open_position.quantity} · Avg Entry{" "}
+                    {selectedRun.open_position.average_entry_price} · Final Mark{" "}
+                    {selectedRun.open_position.final_mark_price} · Market Value{" "}
+                    {selectedRun.open_position.market_value} · Unrealized Net P&amp;L{" "}
+                    {selectedRun.open_position.unrealized_net_pnl} (
+                    {selectedRun.open_position.unrealized_return_pct}%) · Exposure{" "}
+                    {selectedRun.open_position.exposure_pct_of_equity}%
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Ending Open Position: Flat (0 shares held at horizon end; 100% cash).
+                </p>
+              )}
 
               <div className="rounded-md border border-border bg-muted/20 p-3 text-xs">
                 <p className="flex items-center gap-1.5 font-semibold">
@@ -823,7 +1024,12 @@ export function ResearchWorkspace() {
                 <p className="mt-1 text-muted-foreground">
                   {String(selectedRun.assumptions.signal_timing ?? "")}{" "}
                   {String(selectedRun.assumptions.execution_timing ?? "")}{" "}
-                  {String(selectedRun.assumptions.market_order_fill_price ?? "")} Risk rejections:{" "}
+                  Gap Policy: {selectedRun.gap_policy ?? "REJECT_INCOMPLETE"} · Rf:{" "}
+                  {selectedRun.risk_free_rate ?? "0"} · Session Mins:{" "}
+                  {selectedRun.session_minutes_per_day ?? 390} · Impact:{" "}
+                  {selectedRun.volume_impact_bps ?? "0"} bps · Dividends:{" "}
+                  {selectedRun.metrics.dividends_received ?? "0"} · Reconciliation Diff:{" "}
+                  {selectedRun.metrics.reconciliation_diff ?? "0"} · Risk rejections:{" "}
                   {selectedRun.metrics.risk_rejections_count} · Ambiguous OHLC skips:{" "}
                   {selectedRun.metrics.ambiguous_ohlc_count}.
                 </p>

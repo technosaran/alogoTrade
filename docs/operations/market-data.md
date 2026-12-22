@@ -24,7 +24,15 @@
 
 ## Phase 2 Historical Dataset Import & Validation (`POST /api/v1/research/datasets/import`)
 
-- **Immutable Versioning:** Each CSV import creates a new version (`v1`, `v2`, ...) keyed by `(instrument_id, timeframe, version)` with SHA-256 checksum, `start_timestamp`/`end_timestamp`, and UTC normalization. Earlier dataset versions are never overwritten.
-- **Row-Level Validation Report:** Duplicate timestamps, negative/zero OHLC prices, negative volumes, invalid `high`/`low` relationships, invalid timezones, and optional future-dated bars are flagged in `validation_report["rejected_rows"]`. With `fail_on_invalid_rows=true` (default), invalid rows reject the batch cleanly.
-- **Missing Candle Detection:** Daily datasets (`1d`) detect missing expected exchange sessions using `TradingCalendarModel` & holiday overrides; intraday datasets detect step gaps exceeding the candle interval.
+- **Immutable Versioning & Duplicate Guard:** Each distinct CSV import creates a new version (`v1`, `v2`, ...) keyed by `(instrument_id, timeframe, version)` with canonical SHA-256 checksum, `start_timestamp`/`end_timestamp`, `source_timezone`, and `normalized_timezone="UTC"`. Concurrent imports serialize per instrument (`FOR UPDATE`), and identical `(instrument_id, timeframe, checksum_sha256)` re-imports are rejected (`409 Conflict`, `DUPLICATE_DATASET_IMPORT`) without overwriting prior versions.
+- **Explicit Dataset Quality States:**
+  - `VALID` — Zero rejected rows, zero timestamp errors, zero missing intervals, `>= 2` bars, within calendar coverage bounds.
+  - `PARTIAL_REJECTED` — Valid timestamps, but one or more OHLCV/row errors rejected (persisted only when `fail_on_invalid_rows=false`).
+  - `INVALID_TIMESTAMPS` — Duplicate, unparseable, future-dated, closed-exchange-day, or mixed naive/tz-aware timestamp errors encountered (when `fail_on_invalid_rows=false`).
+  - `INCOMPLETE_GAPS` — Zero rejected rows, but missing expected daily sessions or intraday intervals (`missing_bars_count > 0`).
+  - `INSUFFICIENT_COVERAGE` — Fewer than 2 bars, bar dates outside calendar `[coverage_start_date, coverage_end_date]`, uncovered `expected_start_date`/`expected_end_date`, or `require_complete_calendar=true` on a `SAMPLE_DEFAULT` calendar.
+  - **Upgrading Calendars to `COMPLETE`:** Default seeded calendars remain `SAMPLE_DEFAULT` for 2026 so statutory holiday guesses are never fabricated. Use `POST /api/v1/calendars/{code}/import` (or `PUT /api/v1/calendars/{code}/overrides`) to load verified exchange holidays and declare `COMPLETE` multi-year coverage.
+  - `REJECTED` — Dataset marked unusable.
+- **Gap Policies at Backtesting Boundary:** `BacktestingEngine` strictly rejects `REJECTED`, `PARTIAL_REJECTED`, and `INVALID_TIMESTAMPS` datasets unconditionally. Under default `gap_policy="REJECT_INCOMPLETE"`, `INCOMPLETE_GAPS` and `INSUFFICIENT_COVERAGE` are also blocked. Gaps/coverage warnings may run only when `gap_policy="ALLOW_GAPS_EXPLICIT"` is explicitly configured and recorded on the `BacktestRunModel`. Missing candles are **never** fabricated or interpolated.
+- **Row-Level Validation Report:** All duplicate timestamps, negative/zero OHLC prices, negative volumes, invalid `high`/`low` relationships, closed-session dates, coverage issues, and missing gaps are persisted in `validation_report` for auditability.
 

@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
-from typing import Any
+from typing import Any, Literal
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -30,6 +30,10 @@ from backend.core.exceptions import (
 )
 from backend.core.money import ZERO, format_decimal, quantize_to_step, round_money
 from backend.execution.fees import FeeScheduleService
+from backend.market_data.calendars import (
+    MarketCalendarService,
+    compute_calendar_session_minutes,
+)
 from backend.market_data.datasets import HistoricalDatasetService
 from backend.market_data.instruments import InstrumentService
 from backend.monitoring.audit import AuditService
@@ -42,7 +46,40 @@ from backend.storage.models.research import (
 from backend.strategies.base import StrategyContext
 from backend.strategies.registry import StrategyRegistry
 
-ENGINE_VERSION = "backtest-engine-2.0.0"
+ENGINE_VERSION = "backtest-engine-2.2.0"
+EXECUTION_MODEL_VERSION = "deterministic-ohlc-v2.0"
+GAP_POLICIES: frozenset[str] = frozenset({"REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"})
+_TIMEFRAME_MINUTES: dict[str, int] = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "1h": 60,
+    "1d": 1440,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateActionSpec:
+    """Verified corporate action event applied on ex_date for unadjusted backtests."""
+
+    ex_date: date
+    action_type: Literal["SPLIT", "DIVIDEND"]
+    ratio: Decimal
+
+    def validate(self) -> None:
+        if self.action_type not in {"SPLIT", "DIVIDEND"}:
+            raise DomainValidationError(f"Unsupported corporate action type '{self.action_type}'.")
+        if self.ratio <= ZERO:
+            raise DomainValidationError(
+                f"Corporate action ratio/amount must be positive; got {self.ratio}."
+            )
+
+    def to_json_dict(self) -> dict[str, str]:
+        return {
+            "ex_date": self.ex_date.isoformat(),
+            "action_type": self.action_type,
+            "ratio": format_decimal(self.ratio),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +126,7 @@ class BacktestRiskConfig:
 @dataclass
 class _PendingBacktestOrder:
     order_id: uuid.UUID
+    logical_order_id: uuid.UUID
     signal_bar_index: int
     signal_timestamp: datetime
     min_exec_bar_index: int
@@ -99,12 +137,54 @@ class _PendingBacktestOrder:
     limit_price: Decimal | None
     stop_price: Decimal | None
     reason: str
+    event_sequence: int = 0
+    stop_triggered: bool = False
+    max_pending_bars: int | None = None
+
+    def next_event(
+        self,
+        *,
+        run_id: uuid.UUID,
+        execution_bar_index: int | None,
+        execution_timestamp: datetime | None,
+        event_fill_quantity: Decimal,
+        fill_price: Decimal | None,
+        status: str,
+        reason: str,
+    ) -> BacktestOrderModel:
+        """Emit an immutable audit event linked by logical_order_id."""
+        self.event_sequence += 1
+        remaining = round_money(max(ZERO, self.quantity - self.filled_quantity))
+        return BacktestOrderModel(
+            id=uuid.uuid4(),
+            logical_order_id=self.logical_order_id,
+            event_sequence=self.event_sequence,
+            backtest_run_id=run_id,
+            signal_bar_index=self.signal_bar_index,
+            signal_timestamp=self.signal_timestamp,
+            execution_bar_index=execution_bar_index,
+            execution_timestamp=execution_timestamp,
+            side=self.side.value,
+            order_type=self.order_type.value,
+            quantity=self.quantity,
+            event_fill_quantity=round_money(event_fill_quantity),
+            filled_quantity=round_money(self.filled_quantity),
+            remaining_quantity=remaining,
+            limit_price=self.limit_price,
+            stop_price=self.stop_price,
+            fill_price=fill_price,
+            status=status,
+            reason=reason[:500],
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class BacktestComparisonReport:
     """Validated apples-to-apples multi-strategy backtest comparison."""
 
+    dataset_id: uuid.UUID
+    dataset_version: int
+    dataset_checksum_sha256: str
     instrument_id: uuid.UUID
     timeframe: str
     start_timestamp: datetime
@@ -112,7 +192,13 @@ class BacktestComparisonReport:
     initial_capital: Decimal
     fee_schedule_code: str
     slippage_bps: Decimal
+    volume_impact_bps: Decimal
     max_participation_rate: Decimal
+    execution_dataset_id: uuid.UUID | None
+    session_minutes_per_day: int
+    gap_policy: str
+    execution_model: str
+    risk_free_rate: Decimal
     runs: tuple[BacktestRunModel, ...]
     equity_series_by_run: dict[uuid.UUID, list[BacktestEquityPointModel]]
 
@@ -127,6 +213,7 @@ class BacktestingEngine:
         dataset_service: HistoricalDatasetService | None = None,
         fee_service: FeeScheduleService | None = None,
         instrument_service: InstrumentService | None = None,
+        calendar_service: MarketCalendarService | None = None,
         audit_service: AuditService | None = None,
     ) -> None:
         self._settings = settings or Settings(_env_file=None)
@@ -135,6 +222,7 @@ class BacktestingEngine:
         self._datasets = dataset_service or HistoricalDatasetService()
         self._fees = fee_service or FeeScheduleService()
         self._instruments = instrument_service or InstrumentService()
+        self._calendars = calendar_service or MarketCalendarService()
         self._audit = audit_service or AuditService()
 
     def run_backtest(
@@ -147,8 +235,13 @@ class BacktestingEngine:
         initial_capital: Decimal,
         fee_schedule_code: str | None = None,
         slippage_bps: Decimal = Decimal("5"),
+        volume_impact_bps: Decimal = ZERO,
         max_participation_rate: Decimal = Decimal("0.10"),
         risk_config: BacktestRiskConfig | None = None,
+        gap_policy: str = "REJECT_INCOMPLETE",
+        risk_free_rate: Decimal = ZERO,
+        execution_dataset_id: uuid.UUID | None = None,
+        corporate_actions: Sequence[CorporateActionSpec] = (),
         start_timestamp: datetime | None = None,
         end_timestamp: datetime | None = None,
         reproduced_from_run_id: uuid.UUID | None = None,
@@ -161,8 +254,21 @@ class BacktestingEngine:
             raise DomainValidationError("initial_capital must be strictly positive.")
         if slippage_bps < ZERO or slippage_bps > Decimal("500"):
             raise DomainValidationError("slippage_bps must be in [0, 500].")
+        if volume_impact_bps < ZERO or volume_impact_bps > Decimal("500"):
+            raise DomainValidationError("volume_impact_bps must be in [0, 500].")
         if max_participation_rate <= ZERO or max_participation_rate > Decimal("1"):
             raise DomainValidationError("max_participation_rate must be in (0, 1].")
+        clean_gap_policy = gap_policy.strip().upper()
+        if clean_gap_policy not in GAP_POLICIES:
+            raise DomainValidationError(
+                f"Invalid gap_policy '{gap_policy}'; expected one of {sorted(GAP_POLICIES)}."
+            )
+        if risk_free_rate < ZERO or risk_free_rate > Decimal("1"):
+            raise DomainValidationError("risk_free_rate must be in [0, 1].")
+
+        ca_list = list(corporate_actions)
+        for ca in ca_list:
+            ca.validate()
 
         effective_risk = risk_config or BacktestRiskConfig()
         effective_daily_loss = effective_risk.validate(initial_capital)
@@ -173,15 +279,87 @@ class BacktestingEngine:
             start=start_timestamp,
             end=end_timestamp,
         )
-        if dataset.status == "REJECTED":
+
+        # Reject corrupted/invalid-timestamp/partial datasets unconditionally.
+        if dataset.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
+            dataset.rejected_count > 0
+        ):
             raise DomainValidationError(
-                f"Historical dataset '{dataset.id}' has status=REJECTED and cannot be backtested."
+                f"Historical dataset '{dataset.dataset_tag}' has status={dataset.status} "
+                f"(rejected_count={dataset.rejected_count}) and cannot be backtested. "
+                "Clean the source CSV and import a valid dataset version."
             )
+
+        extra_notes: list[str] = []
+        has_gaps_or_coverage_issue = (
+            dataset.status in {"INCOMPLETE_GAPS", "INSUFFICIENT_COVERAGE"}
+            or dataset.missing_bars_count > 0
+        )
+        if has_gaps_or_coverage_issue:
+            if clean_gap_policy == "REJECT_INCOMPLETE":
+                raise DomainValidationError(
+                    f"Historical dataset '{dataset.dataset_tag}' has status={dataset.status} "
+                    f"(missing_bars={dataset.missing_bars_count}) and cannot be backtested "
+                    "under gap_policy='REJECT_INCOMPLETE'. Fix gaps or explicitly configure "
+                    "gap_policy='ALLOW_GAPS_EXPLICIT'."
+                )
+            extra_notes.append(
+                f"Incomplete dataset explicitly permitted via gap_policy='ALLOW_GAPS_EXPLICIT' "
+                f"(status={dataset.status}, missing_bars={dataset.missing_bars_count})."
+            )
+
         if len(bars) < 2:
             raise DomainValidationError(
                 "At least 2 chronological market bars are required to simulate next-bar execution."
             )
+        if ca_list and dataset.is_adjusted:
+            raise DomainValidationError(
+                "Cannot apply corporate_actions to a dataset with is_adjusted=True."
+            )
 
+        exec_bars: list[MarketBar] = []
+        exec_timeframe: str | None = None
+        if execution_dataset_id is not None:
+            exec_ds, _, exec_bars = self._datasets.load_market_bars(
+                session,
+                execution_dataset_id,
+                start=bars[0].timestamp,
+                end=bars[-1].timestamp,
+            )
+            if exec_ds.instrument_id != dataset.instrument_id:
+                raise DomainValidationError(
+                    "execution_dataset_id must reference the same instrument as dataset_id."
+                )
+            if _TIMEFRAME_MINUTES.get(exec_ds.timeframe, 999999) >= _TIMEFRAME_MINUTES.get(
+                dataset.timeframe, 0
+            ):
+                raise DomainValidationError(
+                    f"execution_dataset_id timeframe ({exec_ds.timeframe}) must be strictly "
+                    f"finer than primary dataset timeframe ({dataset.timeframe})."
+                )
+            if exec_ds.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
+                exec_ds.rejected_count > 0
+            ):
+                raise DomainValidationError(
+                    f"Execution dataset '{exec_ds.dataset_tag}' has status={exec_ds.status} "
+                    "and cannot be used for sub-bar replay."
+                )
+            if (
+                exec_ds.status in {"INCOMPLETE_GAPS", "INSUFFICIENT_COVERAGE"}
+                or exec_ds.missing_bars_count > 0
+            ) and clean_gap_policy == "REJECT_INCOMPLETE":
+                raise DomainValidationError(
+                    f"Execution dataset '{exec_ds.dataset_tag}' has missing gaps/coverage "
+                    "under gap_policy='REJECT_INCOMPLETE'."
+                )
+            exec_timeframe = exec_ds.timeframe
+            extra_notes.append(
+                f"Sub-bar execution replay enabled via {exec_ds.dataset_tag} "
+                f"({len(exec_bars)} sub-bars)."
+            )
+
+        cal = self._calendars.get_calendar(session, instrument.calendar_code)
+        session_minutes = compute_calendar_session_minutes(cal)
         spec = self._instruments.to_spec(instrument)
         strategy = StrategyRegistry.create(strategy_id, params=strategy_params)
         strategy.validate_compatibility(spec, dataset.timeframe)
@@ -200,12 +378,23 @@ class BacktestingEngine:
         # Pure in-memory deterministic simulation loop
         cash_balance = round_money(initial_capital)
         position_qty = ZERO
+        open_cost_basis = ZERO
         avg_entry_price = ZERO
         entry_bar_idx = 0
         entry_ts = bars[0].timestamp
         entry_reason = ""
         accum_entry_fees = ZERO
         accum_entry_slip = ZERO
+        realized_gross_pnl = ZERO
+        realized_net_pnl = ZERO
+        dividends_received = ZERO
+        splits_applied_count = 0
+
+        ca_by_date: dict[date, list[CorporateActionSpec]] = {}
+        for ca in ca_list:
+            ca_by_date.setdefault(ca.ex_date, []).append(ca)
+        applied_ca_dates: set[date] = set()
+        sub_ptr = 0
 
         peak_equity = cash_balance
         tz = ZoneInfo(spec.timezone)
@@ -233,156 +422,242 @@ class BacktestingEngine:
             local_day = bar.timestamp.astimezone(tz).date()
             daily_pnl_map.setdefault(local_day, ZERO)
 
+            if local_day not in applied_ca_dates and local_day in ca_by_date:
+                applied_ca_dates.add(local_day)
+                for ca in ca_by_date[local_day]:
+                    if ca.action_type == "SPLIT":
+                        splits_applied_count += 1
+                        if position_qty > ZERO:
+                            position_qty = round_money(position_qty * ca.ratio)
+                            avg_entry_price = round_money(open_cost_basis / position_qty)
+                        if pending_order is not None:
+                            pending_order.quantity = round_money(pending_order.quantity * ca.ratio)
+                            pending_order.filled_quantity = round_money(
+                                pending_order.filled_quantity * ca.ratio
+                            )
+                            if pending_order.limit_price is not None:
+                                pending_order.limit_price = round_money(
+                                    pending_order.limit_price / ca.ratio
+                                )
+                            if pending_order.stop_price is not None:
+                                pending_order.stop_price = round_money(
+                                    pending_order.stop_price / ca.ratio
+                                )
+                    elif ca.action_type == "DIVIDEND" and position_qty > ZERO:
+                        cash_div = round_money(position_qty * ca.ratio)
+                        cash_balance = round_money(cash_balance + cash_div)
+                        dividends_received = round_money(dividends_received + cash_div)
+                        realized_gross_pnl = round_money(realized_gross_pnl + cash_div)
+                        realized_net_pnl = round_money(realized_net_pnl + cash_div)
+                        daily_pnl_map[local_day] = round_money(daily_pnl_map[local_day] + cash_div)
+
             # ------------------------------------------------------------------
             # STEP A: Execute pending orders eligible from prior bar (t - 1)
             # ------------------------------------------------------------------
             if pending_order is not None and idx >= pending_order.min_exec_bar_index:
-                exec_outcome = self._simulate_bar_execution(
-                    pending=pending_order,
-                    bar=bar,
-                    tick_size=instrument.tick_size,
-                    lot_size=instrument.lot_size,
-                    slippage_bps=slippage_bps,
-                    max_participation_rate=max_participation_rate,
-                    fee_schedule=fee_schedule,
-                    available_cash=cash_balance,
-                    held_qty=position_qty,
-                )
-                status = exec_outcome["status"]
-                if status == "AMBIGUOUS_PATH":
-                    ambiguous_ohlc_count += 1
-
-                if exec_outcome["filled"]:
-                    exec_qty: Decimal = exec_outcome["fill_qty"]
-                    fill_px: Decimal = exec_outcome["fill_price"]
-                    fees = exec_outcome["fees"]
-                    slip_cost: Decimal = exec_outcome["slippage_cost"]
-                    tx_cost = fees.total_fees_and_taxes
-                    total_tx_costs = round_money(total_tx_costs + tx_cost)
-                    total_slip_cost = round_money(total_slip_cost + slip_cost)
-
-                    if pending_order.side == OrderSide.BUY:
-                        total_outflow = round_money(exec_qty * fill_px + tx_cost)
-                        cash_balance = round_money(cash_balance - total_outflow)
-                        new_qty = position_qty + exec_qty
-                        old_cost = round_money(position_qty * avg_entry_price)
-                        new_cost = round_money(exec_qty * fill_px)
-                        if position_qty == ZERO:
-                            entry_bar_idx = idx
-                            entry_ts = bar.timestamp
-                            entry_reason = pending_order.reason
-                        avg_entry_price = round_money((old_cost + new_cost) / new_qty)
-                        position_qty = new_qty
-                        accum_entry_fees = round_money(accum_entry_fees + tx_cost)
-                        accum_entry_slip = round_money(accum_entry_slip + slip_cost)
-                        daily_pnl_map[local_day] = round_money(daily_pnl_map[local_day] - tx_cost)
-                    else:
-                        sell_qty = min(exec_qty, position_qty)
-                        frac = sell_qty / position_qty
-                        entry_fee_share = round_money(accum_entry_fees * frac)
-                        entry_slip_share = round_money(accum_entry_slip * frac)
-                        accum_entry_fees = round_money(accum_entry_fees - entry_fee_share)
-                        accum_entry_slip = round_money(accum_entry_slip - entry_slip_share)
-
-                        gross_notional = round_money(sell_qty * fill_px)
-                        net_proceeds = round_money(gross_notional - tx_cost)
-                        cash_balance = round_money(cash_balance + net_proceeds)
-                        basis_relieved = round_money(sell_qty * avg_entry_price)
-                        gross_pnl = round_money(gross_notional - basis_relieved)
-                        trade_fees = round_money(entry_fee_share + tx_cost)
-                        trade_slip = round_money(entry_slip_share + slip_cost)
-                        net_pnl = round_money(gross_pnl - trade_fees)
-                        cost_invested = round_money(basis_relieved + entry_fee_share)
-                        ret_pct = (
-                            round_money((net_pnl / cost_invested) * Decimal("100"))
-                            if cost_invested > ZERO
-                            else ZERO
+                exec_slice: list[MarketBar] = [bar]
+                if execution_dataset_id is not None and idx > 0:
+                    prev_ts = bars[idx - 1].timestamp
+                    while sub_ptr < len(exec_bars) and exec_bars[sub_ptr].timestamp <= prev_ts:
+                        sub_ptr += 1
+                    window_sub: list[MarketBar] = []
+                    while (
+                        sub_ptr < len(exec_bars) and exec_bars[sub_ptr].timestamp <= bar.timestamp
+                    ):
+                        window_sub.append(exec_bars[sub_ptr])
+                        sub_ptr += 1
+                    if not window_sub and clean_gap_policy == "REJECT_INCOMPLETE":
+                        raise DomainValidationError(
+                            f"Execution dataset missing sub-bars for primary bar "
+                            f"{bar.timestamp.isoformat()} under gap_policy='REJECT_INCOMPLETE'."
                         )
-                        daily_pnl_map[local_day] = round_money(
-                            daily_pnl_map[local_day] + (gross_pnl - tx_cost)
-                        )
+                    if window_sub:
+                        exec_slice = window_sub
 
-                        trade_records.append(
-                            ClosedTradeRecord(
-                                entry_bar_index=entry_bar_idx,
-                                exit_bar_index=idx,
-                                entry_timestamp=entry_ts,
-                                exit_timestamp=bar.timestamp,
-                                quantity=sell_qty,
-                                entry_price=avg_entry_price,
-                                exit_price=fill_px,
-                                gross_pnl=gross_pnl,
-                                fees_and_taxes=trade_fees,
-                                slippage_cost=trade_slip,
-                                net_pnl=net_pnl,
-                                return_pct=ret_pct,
-                                holding_bars=max(1, idx - entry_bar_idx),
-                                holding_seconds=max(
-                                    0, int((bar.timestamp - entry_ts).total_seconds())
-                                ),
-                                entry_reason=entry_reason[:255],
-                                exit_reason=pending_order.reason[:255],
+                for exec_bar in exec_slice:
+                    if pending_order is None:
+                        break
+                    exec_outcome = self._simulate_bar_execution(
+                        pending=pending_order,
+                        bar=exec_bar,
+                        tick_size=instrument.tick_size,
+                        lot_size=instrument.lot_size,
+                        slippage_bps=slippage_bps,
+                        volume_impact_bps=volume_impact_bps,
+                        max_participation_rate=max_participation_rate,
+                        fee_schedule=fee_schedule,
+                        available_cash=cash_balance,
+                        held_qty=position_qty,
+                    )
+                    if exec_outcome.get("stop_triggered"):
+                        pending_order.stop_triggered = True
+
+                    status = str(exec_outcome["status"])
+                    if status == "AMBIGUOUS_PATH":
+                        ambiguous_ohlc_count += 1
+                        order_records.append(
+                            pending_order.next_event(
+                                run_id=run_id,
+                                execution_bar_index=idx,
+                                execution_timestamp=exec_bar.timestamp,
+                                event_fill_quantity=ZERO,
+                                fill_price=None,
+                                status="AMBIGUOUS_PATH",
+                                reason=str(exec_outcome["reason"]),
                             )
                         )
-                        position_qty = position_qty - sell_qty
-                        if position_qty == ZERO:
-                            avg_entry_price = ZERO
-                            accum_entry_fees = ZERO
-                            accum_entry_slip = ZERO
 
-                    pending_order.filled_quantity = round_money(
-                        pending_order.filled_quantity + exec_qty
-                    )
-                    is_partial = pending_order.filled_quantity < pending_order.quantity
-                    if is_partial:
-                        partial_fills_count += 1
-                    order_status = "PARTIALLY_FILLED" if is_partial else "FILLED"
-                    order_records.append(
-                        BacktestOrderModel(
-                            id=pending_order.order_id,
-                            backtest_run_id=run_id,
-                            signal_bar_index=pending_order.signal_bar_index,
-                            signal_timestamp=pending_order.signal_timestamp,
-                            execution_bar_index=idx,
-                            execution_timestamp=bar.timestamp,
-                            side=pending_order.side.value,
-                            order_type=pending_order.order_type.value,
-                            quantity=pending_order.quantity,
-                            filled_quantity=pending_order.filled_quantity,
-                            limit_price=pending_order.limit_price,
-                            stop_price=pending_order.stop_price,
-                            fill_price=fill_px,
-                            status=order_status,
-                            reason=str(exec_outcome["reason"])[:500],
+                    if exec_outcome["filled"]:
+                        exec_qty = Decimal(str(exec_outcome["fill_qty"]))
+                        fill_px = Decimal(str(exec_outcome["fill_price"]))
+                        fees = exec_outcome["fees"]
+                        slip_cost = Decimal(str(exec_outcome["slippage_cost"]))
+                        tx_cost = fees.total_fees_and_taxes
+                        total_tx_costs = round_money(total_tx_costs + tx_cost)
+                        total_slip_cost = round_money(total_slip_cost + slip_cost)
+
+                        if pending_order.side == OrderSide.BUY:
+                            leg_cost = round_money(exec_qty * fill_px)
+                            total_outflow = round_money(leg_cost + tx_cost)
+                            cash_balance = round_money(cash_balance - total_outflow)
+                            if position_qty == ZERO:
+                                entry_bar_idx = idx
+                                entry_ts = exec_bar.timestamp
+                                entry_reason = pending_order.reason
+                            open_cost_basis = round_money(open_cost_basis + leg_cost)
+                            position_qty = round_money(position_qty + exec_qty)
+                            avg_entry_price = round_money(open_cost_basis / position_qty)
+                            accum_entry_fees = round_money(accum_entry_fees + tx_cost)
+                            accum_entry_slip = round_money(accum_entry_slip + slip_cost)
+                            daily_pnl_map[local_day] = round_money(
+                                daily_pnl_map[local_day] - tx_cost
+                            )
+                        else:
+                            sell_qty = min(exec_qty, position_qty)
+                            if sell_qty == position_qty:
+                                basis_relieved = open_cost_basis
+                                entry_fee_share = accum_entry_fees
+                                entry_slip_share = accum_entry_slip
+                            else:
+                                frac = sell_qty / position_qty
+                                basis_relieved = round_money(open_cost_basis * frac)
+                                entry_fee_share = round_money(accum_entry_fees * frac)
+                                entry_slip_share = round_money(accum_entry_slip * frac)
+
+                            avg_exit_entry_px = (
+                                round_money(basis_relieved / sell_qty) if sell_qty > ZERO else ZERO
+                            )
+                            open_cost_basis = round_money(open_cost_basis - basis_relieved)
+                            accum_entry_fees = round_money(accum_entry_fees - entry_fee_share)
+                            accum_entry_slip = round_money(accum_entry_slip - entry_slip_share)
+
+                            gross_notional = round_money(sell_qty * fill_px)
+                            net_proceeds = round_money(gross_notional - tx_cost)
+                            cash_balance = round_money(cash_balance + net_proceeds)
+                            gross_pnl = round_money(gross_notional - basis_relieved)
+                            trade_fees = round_money(entry_fee_share + tx_cost)
+                            trade_slip = round_money(entry_slip_share + slip_cost)
+                            net_pnl = round_money(gross_pnl - trade_fees)
+                            realized_gross_pnl = round_money(realized_gross_pnl + gross_pnl)
+                            realized_net_pnl = round_money(realized_net_pnl + net_pnl)
+
+                            cost_invested = round_money(basis_relieved + entry_fee_share)
+                            ret_pct = (
+                                round_money((net_pnl / cost_invested) * Decimal("100"))
+                                if cost_invested > ZERO
+                                else ZERO
+                            )
+                            daily_pnl_map[local_day] = round_money(
+                                daily_pnl_map[local_day] + (gross_pnl - tx_cost)
+                            )
+
+                            trade_records.append(
+                                ClosedTradeRecord(
+                                    entry_bar_index=entry_bar_idx,
+                                    exit_bar_index=idx,
+                                    entry_timestamp=entry_ts,
+                                    exit_timestamp=exec_bar.timestamp,
+                                    quantity=sell_qty,
+                                    entry_price=avg_exit_entry_px,
+                                    exit_price=fill_px,
+                                    gross_pnl=gross_pnl,
+                                    fees_and_taxes=trade_fees,
+                                    slippage_cost=trade_slip,
+                                    net_pnl=net_pnl,
+                                    return_pct=ret_pct,
+                                    holding_bars=max(1, idx - entry_bar_idx),
+                                    holding_seconds=max(
+                                        0, int((exec_bar.timestamp - entry_ts).total_seconds())
+                                    ),
+                                    entry_reason=entry_reason[:255],
+                                    exit_reason=pending_order.reason[:255],
+                                )
+                            )
+                            position_qty = round_money(position_qty - sell_qty)
+                            if position_qty == ZERO:
+                                avg_entry_price = ZERO
+                                open_cost_basis = ZERO
+                                accum_entry_fees = ZERO
+                                accum_entry_slip = ZERO
+                            else:
+                                avg_entry_price = round_money(open_cost_basis / position_qty)
+
+                        pending_order.filled_quantity = round_money(
+                            pending_order.filled_quantity + exec_qty
                         )
-                    )
-                    if is_partial:
-                        pending_order.order_id = uuid.uuid4()
-                    else:
+                        is_partial = pending_order.filled_quantity < pending_order.quantity
+                        if is_partial:
+                            partial_fills_count += 1
+                        order_status = "PARTIALLY_FILLED" if is_partial else "FILLED"
+                        order_records.append(
+                            pending_order.next_event(
+                                run_id=run_id,
+                                execution_bar_index=idx,
+                                execution_timestamp=exec_bar.timestamp,
+                                event_fill_quantity=exec_qty,
+                                fill_price=fill_px,
+                                status=order_status,
+                                reason=str(exec_outcome["reason"]),
+                            )
+                        )
+                        if not is_partial:
+                            pending_order = None
+                    elif status in {"REJECTED_FUNDS", "REJECTED_INVENTORY", "REJECTED"}:
+                        risk_rejections += 1
+                        order_records.append(
+                            pending_order.next_event(
+                                run_id=run_id,
+                                execution_bar_index=idx,
+                                execution_timestamp=exec_bar.timestamp,
+                                event_fill_quantity=ZERO,
+                                fill_price=None,
+                                status="REJECTED",
+                                reason=str(exec_outcome["reason"]),
+                            )
+                        )
                         pending_order = None
-                elif status in {"REJECTED_FUNDS", "REJECTED_INVENTORY"}:
-                    risk_rejections += 1
+
+                # Check deterministic TTL expiration for unfilled/partially-filled orders
+                if (
+                    pending_order is not None
+                    and pending_order.max_pending_bars is not None
+                    and (idx - pending_order.signal_bar_index) >= pending_order.max_pending_bars
+                ):
                     order_records.append(
-                        BacktestOrderModel(
-                            id=pending_order.order_id,
-                            backtest_run_id=run_id,
-                            signal_bar_index=pending_order.signal_bar_index,
-                            signal_timestamp=pending_order.signal_timestamp,
+                        pending_order.next_event(
+                            run_id=run_id,
                             execution_bar_index=idx,
                             execution_timestamp=bar.timestamp,
-                            side=pending_order.side.value,
-                            order_type=pending_order.order_type.value,
-                            quantity=pending_order.quantity,
-                            filled_quantity=pending_order.filled_quantity,
-                            limit_price=pending_order.limit_price,
-                            stop_price=pending_order.stop_price,
+                            event_fill_quantity=ZERO,
                             fill_price=None,
-                            status="REJECTED",
-                            reason=str(exec_outcome["reason"])[:500],
+                            status="EXPIRED",
+                            reason=(
+                                f"Pending order expired after "
+                                f"{pending_order.max_pending_bars} bars."
+                            ),
                         )
                     )
                     pending_order = None
-                # RESTING / AMBIGUOUS_PATH / NO_LIQUIDITY leaves pending_order active for later bars
 
             # ------------------------------------------------------------------
             # STEP B: Mark-to-market equity & drawdown at end of bar[idx]
@@ -427,25 +702,17 @@ class BacktestingEngine:
             if signal.action == "HOLD":
                 continue
 
-            # Cancel opposite resting BUY if SELL exit triggers (avoid duplicate BUY)
+            # Cancel opposite resting BUY if SELL exit triggers (avoid duplicate orders)
             if pending_order is not None:
                 if signal.action == pending_order.side.value:
                     continue
                 if signal.action == "SELL" and pending_order.side == OrderSide.BUY:
                     order_records.append(
-                        BacktestOrderModel(
-                            id=pending_order.order_id,
-                            backtest_run_id=run_id,
-                            signal_bar_index=pending_order.signal_bar_index,
-                            signal_timestamp=pending_order.signal_timestamp,
+                        pending_order.next_event(
+                            run_id=run_id,
                             execution_bar_index=idx,
                             execution_timestamp=bar.timestamp,
-                            side=pending_order.side.value,
-                            order_type=pending_order.order_type.value,
-                            quantity=pending_order.quantity,
-                            filled_quantity=pending_order.filled_quantity,
-                            limit_price=pending_order.limit_price,
-                            stop_price=pending_order.stop_price,
+                            event_fill_quantity=ZERO,
                             fill_price=None,
                             status="CANCELLED",
                             reason="Cancelled pending BUY due to SELL exit signal.",
@@ -454,12 +721,14 @@ class BacktestingEngine:
                     pending_order = None
 
             if signal.action == "BUY":
-                # Risk-limit & sizing gate
                 if dd_pct >= round_money(effective_risk.max_drawdown_pct * Decimal("100")):
                     risk_rejections += 1
+                    rej_id = uuid.uuid4()
                     order_records.append(
                         BacktestOrderModel(
                             id=uuid.uuid4(),
+                            logical_order_id=rej_id,
+                            event_sequence=1,
                             backtest_run_id=run_id,
                             signal_bar_index=idx,
                             signal_timestamp=bar.timestamp,
@@ -468,7 +737,9 @@ class BacktestingEngine:
                             side="BUY",
                             order_type=signal.order_type.value,
                             quantity=instrument.lot_size,
+                            event_fill_quantity=ZERO,
                             filled_quantity=ZERO,
+                            remaining_quantity=instrument.lot_size,
                             limit_price=signal.limit_price,
                             stop_price=signal.stop_price,
                             fill_price=None,
@@ -483,9 +754,12 @@ class BacktestingEngine:
 
                 if daily_pnl_map[local_day] <= -effective_daily_loss:
                     risk_rejections += 1
+                    rej_id = uuid.uuid4()
                     order_records.append(
                         BacktestOrderModel(
                             id=uuid.uuid4(),
+                            logical_order_id=rej_id,
+                            event_sequence=1,
                             backtest_run_id=run_id,
                             signal_bar_index=idx,
                             signal_timestamp=bar.timestamp,
@@ -494,7 +768,9 @@ class BacktestingEngine:
                             side="BUY",
                             order_type=signal.order_type.value,
                             quantity=instrument.lot_size,
+                            event_fill_quantity=ZERO,
                             filled_quantity=ZERO,
+                            remaining_quantity=instrument.lot_size,
                             limit_price=signal.limit_price,
                             stop_price=signal.stop_price,
                             fill_price=None,
@@ -522,15 +798,12 @@ class BacktestingEngine:
                 )
                 slip_factor = Decimal("1") + (slippage_bps / Decimal("10000"))
                 unit_cost = ref_est * slip_factor
-                fee_cushion = Decimal("1") + Decimal(
-                    "0.01"
-                )  # 1% safety reserve cushion for fees/slippage
+                fee_cushion = Decimal("1") + Decimal("0.01")
                 est_qty = quantize_to_step(
                     target_budget / (unit_cost * fee_cushion),
                     instrument.lot_size,
                     rounding=ROUND_DOWN,
                 )
-                # Ensure exact fee estimate fits inside available cash & notional cap
                 while est_qty > ZERO:
                     est_notional = round_money(est_qty * unit_cost)
                     fee_est = FeeScheduleService.calculate_fees(
@@ -549,9 +822,12 @@ class BacktestingEngine:
 
                 if est_qty <= ZERO:
                     risk_rejections += 1
+                    rej_id = uuid.uuid4()
                     order_records.append(
                         BacktestOrderModel(
                             id=uuid.uuid4(),
+                            logical_order_id=rej_id,
+                            event_sequence=1,
                             backtest_run_id=run_id,
                             signal_bar_index=idx,
                             signal_timestamp=bar.timestamp,
@@ -560,7 +836,9 @@ class BacktestingEngine:
                             side="BUY",
                             order_type=signal.order_type.value,
                             quantity=instrument.lot_size,
+                            event_fill_quantity=ZERO,
                             filled_quantity=ZERO,
+                            remaining_quantity=instrument.lot_size,
                             limit_price=signal.limit_price,
                             stop_price=signal.stop_price,
                             fill_price=None,
@@ -573,8 +851,10 @@ class BacktestingEngine:
                     )
                     continue
 
+                logical_id = uuid.uuid4()
                 pending_order = _PendingBacktestOrder(
-                    order_id=uuid.uuid4(),
+                    order_id=logical_id,
+                    logical_order_id=logical_id,
                     signal_bar_index=idx,
                     signal_timestamp=bar.timestamp,
                     min_exec_bar_index=idx + 1,
@@ -587,8 +867,10 @@ class BacktestingEngine:
                     reason=signal.reason,
                 )
             elif signal.action == "SELL" and position_qty > ZERO:
+                logical_id = uuid.uuid4()
                 pending_order = _PendingBacktestOrder(
-                    order_id=uuid.uuid4(),
+                    order_id=logical_id,
+                    logical_order_id=logical_id,
                     signal_bar_index=idx,
                     signal_timestamp=bar.timestamp,
                     min_exec_bar_index=idx + 1,
@@ -604,24 +886,57 @@ class BacktestingEngine:
         # Record any unfilled active pending order at horizon end
         if pending_order is not None:
             order_records.append(
-                BacktestOrderModel(
-                    id=pending_order.order_id,
-                    backtest_run_id=run_id,
-                    signal_bar_index=pending_order.signal_bar_index,
-                    signal_timestamp=pending_order.signal_timestamp,
+                pending_order.next_event(
+                    run_id=run_id,
                     execution_bar_index=None,
                     execution_timestamp=None,
-                    side=pending_order.side.value,
-                    order_type=pending_order.order_type.value,
-                    quantity=pending_order.quantity,
-                    filled_quantity=pending_order.filled_quantity,
-                    limit_price=pending_order.limit_price,
-                    stop_price=pending_order.stop_price,
+                    event_fill_quantity=ZERO,
                     fill_price=None,
                     status="UNFILLED_END_OF_DATA",
                     reason="Backtest horizon ended before order completely filled.",
                 )
             )
+
+        # End-of-backtest open-position mark-to-market & reconciliation
+        open_position_summary: dict[str, object] | None = None
+        unrealized_gross = ZERO
+        unrealized_net = ZERO
+        final_bar = bars[-1]
+        ending_equity = equity_records[-1].equity
+        if position_qty > ZERO:
+            final_mark = final_bar.close
+            open_mkt_val = round_money(position_qty * final_mark)
+            unrealized_gross = round_money(open_mkt_val - open_cost_basis)
+            unrealized_net = round_money(unrealized_gross - accum_entry_fees)
+            total_invested = round_money(open_cost_basis + accum_entry_fees)
+            unr_ret_pct = (
+                round_money((unrealized_net / total_invested) * Decimal("100"))
+                if total_invested > ZERO
+                else ZERO
+            )
+            exposure_of_eq = (
+                round_money((open_mkt_val / ending_equity) * Decimal("100"))
+                if ending_equity > ZERO
+                else ZERO
+            )
+            open_position_summary = {
+                "has_open_position": True,
+                "side": "LONG",
+                "quantity": format_decimal(position_qty),
+                "average_entry_price": format_decimal(avg_entry_price),
+                "cost_basis": format_decimal(open_cost_basis),
+                "final_mark_price": format_decimal(final_mark),
+                "market_value": format_decimal(open_mkt_val),
+                "unrealized_gross_pnl": format_decimal(unrealized_gross),
+                "unrealized_net_pnl": format_decimal(unrealized_net),
+                "unrealized_return_pct": format_decimal(unr_ret_pct),
+                "entry_fees_and_taxes": format_decimal(accum_entry_fees),
+                "entry_slippage_cost": format_decimal(accum_entry_slip),
+                "entry_bar_index": entry_bar_idx,
+                "entry_timestamp": entry_ts.isoformat(),
+                "holding_bars": max(1, (len(bars) - 1) - entry_bar_idx),
+                "exposure_pct_of_equity": format_decimal(exposure_of_eq),
+            }
 
         metrics_dict = compute_backtest_metrics(
             initial_capital=initial_capital,
@@ -634,9 +949,19 @@ class BacktestingEngine:
             ambiguous_ohlc_count=ambiguous_ohlc_count,
             partial_fills_count=partial_fills_count,
             daily_realized_pnls=list(daily_pnl_map.values()),
+            risk_free_rate=risk_free_rate,
+            open_position=open_position_summary,
+            realized_gross_pnl=realized_gross_pnl,
+            realized_net_pnl=realized_net_pnl,
+            unrealized_gross_pnl=unrealized_gross,
+            unrealized_net_pnl=unrealized_net,
+            session_minutes_per_day=session_minutes,
+            dividends_received=dividends_received,
+            splits_applied_count=splits_applied_count,
+            extra_notes=extra_notes,
         )
 
-        fee_snapshot = {
+        fee_snapshot: dict[str, object] = {
             "schedule_id": fee_schedule.schedule_id,
             "region": fee_schedule.region.value,
             "exchange": fee_schedule.exchange,
@@ -658,11 +983,12 @@ class BacktestingEngine:
             "gst_on_charges_bps": format_decimal(fee_schedule.gst_on_charges_bps),
             "sec_sell_bps": format_decimal(fee_schedule.sec_sell_bps),
         }
-        assumptions = {
+        assumptions: dict[str, object] = {
             "signal_timing": "Evaluated at close of bar[t] using strictly bars[:t+1].",
             "execution_timing": (
                 "Approved orders execute earliest on bar[t+1]; same-bar execution is disabled."
             ),
+            "execution_model": EXECUTION_MODEL_VERSION,
             "market_order_fill_price": "bar[t+1].open with adverse tick-quantized slippage.",
             "ohlc_ambiguity_policy": (
                 "LIMIT never assumes best-of-bar extremes; STOP_LIMIT refuses ambiguous "
@@ -674,14 +1000,27 @@ class BacktestingEngine:
                 "of bar volume, rounded down to lot_size."
             ),
             "slippage_bps": format_decimal(slippage_bps),
+            "volume_impact_bps": format_decimal(volume_impact_bps),
+            "execution_dataset_id": str(execution_dataset_id)
+            if execution_dataset_id is not None
+            else None,
+            "execution_timeframe": exec_timeframe,
+            "session_minutes_per_day": session_minutes,
+            "corporate_actions_count": len(ca_list),
             "fee_schedule_code": fee_schedule.schedule_id,
             "fees_are_estimate": fee_schedule.is_estimate,
+            "gap_policy": clean_gap_policy,
+            "risk_free_rate": format_decimal(risk_free_rate),
             "dataset_checksum_sha256": dataset.checksum_sha256,
             "dataset_status": dataset.status,
             "bars_evaluated": len(bars),
+            "open_position_handling": (
+                "Open positions at horizon end are marked to market at bars[-1].close "
+                "in final_equity and unrealized_net_pnl without synthesizing closed trades."
+            ),
         }
 
-        serialized_params = {
+        serialized_params: dict[str, object] = {
             k: (format_decimal(v) if isinstance(v, Decimal) else v)
             for k, v in strategy.params.items()
         }
@@ -698,14 +1037,23 @@ class BacktestingEngine:
             strategy_version=strategy.METADATA.version,
             strategy_params=serialized_params,
             initial_capital=round_money(initial_capital),
-            final_equity=equity_records[-1].equity,
+            final_equity=ending_equity,
             fee_schedule_code=fee_schedule.schedule_id,
             fee_schedule_snapshot=fee_snapshot,
             slippage_bps=slippage_bps,
+            volume_impact_bps=volume_impact_bps,
             max_participation_rate=max_participation_rate,
+            execution_dataset_id=execution_dataset_id,
+            session_minutes_per_day=session_minutes,
+            corporate_actions=[ca.to_json_dict() for ca in ca_list] if ca_list else None,
             risk_config=effective_risk.to_json_dict(effective_daily_loss),
             assumptions=assumptions,
             metrics=metrics_dict,
+            gap_policy=clean_gap_policy,
+            execution_model=EXECUTION_MODEL_VERSION,
+            risk_free_rate=round_money(risk_free_rate),
+            finished_with_open_position=open_position_summary is not None,
+            open_position=open_position_summary,
             engine_version=ENGINE_VERSION,
             start_timestamp=bars[0].timestamp,
             end_timestamp=bars[-1].timestamp,
@@ -769,7 +1117,9 @@ class BacktestingEngine:
                 "strategy_id": run_model.strategy_id,
                 "dataset_id": str(run_model.dataset_id),
                 "dataset_version": run_model.dataset_version,
+                "gap_policy": run_model.gap_policy,
                 "final_equity": format_decimal(run_model.final_equity),
+                "finished_with_open_position": run_model.finished_with_open_position,
                 "trades": len(trade_records),
             },
             occurred_at=now_utc,
@@ -788,6 +1138,7 @@ class BacktestingEngine:
         fee_schedule: FeeSchedule,
         available_cash: Decimal,
         held_qty: Decimal,
+        volume_impact_bps: Decimal = ZERO,
     ) -> dict[str, Any]:
         """Conservatively simulate execution on bar[idx] without favorable OHLC assumptions."""
         if bar.volume <= ZERO:
@@ -819,7 +1170,12 @@ class BacktestingEngine:
                 "reason": "Zero executable lot quantity.",
             }
 
-        slip_factor = slippage_bps / Decimal("10000")
+        impact_component = (
+            volume_impact_bps * (exec_qty / max_liquid_qty)
+            if volume_impact_bps > ZERO and max_liquid_qty > ZERO
+            else ZERO
+        )
+        slip_factor = (slippage_bps + impact_component) / Decimal("10000")
         side = pending.side
         order_type = pending.order_type
         limit_px = pending.limit_price
@@ -886,25 +1242,29 @@ class BacktestingEngine:
             if stop_px is None or limit_px is None or stop_px <= ZERO or limit_px <= ZERO:
                 return {"filled": False, "status": "REJECTED", "reason": "Missing stop/limit."}
             if side == OrderSide.BUY:
-                if bar.high < stop_px:
+                if not pending.stop_triggered and bar.high < stop_px:
                     return {
                         "filled": False,
                         "status": "RESTING",
                         "reason": f"Bar high {bar.high} < BUY stop {stop_px}.",
                     }
-                triggered_at_open = bar.open >= stop_px
+                triggered_at_open = pending.stop_triggered or bar.open >= stop_px
                 trigger_px = bar.open if triggered_at_open else stop_px
                 if trigger_px > limit_px:
                     if bar.low > limit_px:
                         return {
                             "filled": False,
                             "status": "RESTING",
-                            "reason": f"Triggered at {trigger_px} > limit {limit_px}.",
+                            "stop_triggered": True,
+                            "reason": (
+                                f"Triggered at {trigger_px} > limit {limit_px}; resting at limit."
+                            ),
                         }
                     if not ((triggered_at_open and bar.low <= limit_px) or bar.close <= limit_px):
                         return {
                             "filled": False,
                             "status": "AMBIGUOUS_PATH",
+                            "stop_triggered": pending.stop_triggered,
                             "reason": "Ambiguous OHLC path for BUY STOP_LIMIT; held unfilled.",
                         }
                     ref_price = limit_px
@@ -913,25 +1273,29 @@ class BacktestingEngine:
                     ref_price = trigger_px
                     fill_price = min(limit_px, _slipped(ref_price))
             else:
-                if bar.low > stop_px:
+                if not pending.stop_triggered and bar.low > stop_px:
                     return {
                         "filled": False,
                         "status": "RESTING",
                         "reason": f"Bar low {bar.low} > SELL stop {stop_px}.",
                     }
-                triggered_at_open = bar.open <= stop_px
+                triggered_at_open = pending.stop_triggered or bar.open <= stop_px
                 trigger_px = bar.open if triggered_at_open else stop_px
                 if trigger_px < limit_px:
                     if bar.high < limit_px:
                         return {
                             "filled": False,
                             "status": "RESTING",
-                            "reason": f"Triggered at {trigger_px} < limit {limit_px}.",
+                            "stop_triggered": True,
+                            "reason": (
+                                f"Triggered at {trigger_px} < limit {limit_px}; resting at limit."
+                            ),
                         }
                     if not ((triggered_at_open and bar.high >= limit_px) or bar.close >= limit_px):
                         return {
                             "filled": False,
                             "status": "AMBIGUOUS_PATH",
+                            "stop_triggered": pending.stop_triggered,
                             "reason": "Ambiguous OHLC path for SELL STOP_LIMIT; held unfilled.",
                         }
                     ref_price = limit_px
@@ -997,6 +1361,12 @@ class BacktestingEngine:
     ) -> BacktestRunModel:
         """Re-run a historical backtest from its exact recorded configuration."""
         prior = self.get_backtest(session, run_id)
+        dataset = self._datasets.get_dataset(session, prior.dataset_id)
+        if dataset.checksum_sha256 != prior.dataset_checksum_sha256:
+            raise DomainValidationError(
+                "Dataset checksum mismatch prevents bit-exact backtest reproduction."
+            )
+
         raw_rc = prior.risk_config
         risk_cfg = BacktestRiskConfig(
             max_position_pct=Decimal(str(raw_rc["max_position_pct"])),
@@ -1015,6 +1385,14 @@ class BacktestingEngine:
             if prior.end_timestamp.tzinfo is None
             else prior.end_timestamp.astimezone(UTC)
         )
+        ca_specs = [
+            CorporateActionSpec(
+                ex_date=date.fromisoformat(str(item["ex_date"])),
+                action_type=str(item["action_type"]),  # type: ignore[arg-type]
+                ratio=Decimal(str(item["ratio"])),
+            )
+            for item in (prior.corporate_actions or [])
+        ]
         return self.run_backtest(
             session,
             dataset_id=prior.dataset_id,
@@ -1023,8 +1401,13 @@ class BacktestingEngine:
             initial_capital=prior.initial_capital,
             fee_schedule_code=prior.fee_schedule_code,
             slippage_bps=prior.slippage_bps,
+            volume_impact_bps=prior.volume_impact_bps,
             max_participation_rate=prior.max_participation_rate,
             risk_config=risk_cfg,
+            gap_policy=prior.gap_policy,
+            risk_free_rate=prior.risk_free_rate,
+            execution_dataset_id=prior.execution_dataset_id,
+            corporate_actions=ca_specs,
             start_timestamp=start_ts,
             end_timestamp=end_ts,
             reproduced_from_run_id=prior.id,
@@ -1086,13 +1469,16 @@ class BacktestingEngine:
         limit: int = 200,
         offset: int = 0,
     ) -> list[BacktestOrderModel]:
-        """Fetch simulated backtest order/rejection records for auditability."""
+        """Fetch simulated backtest order/rejection events for auditability."""
         self.get_backtest(session, run_id)
         return list(
             session.execute(
                 select(BacktestOrderModel)
                 .where(BacktestOrderModel.backtest_run_id == run_id)
-                .order_by(BacktestOrderModel.signal_bar_index.asc())
+                .order_by(
+                    BacktestOrderModel.signal_bar_index.asc(),
+                    BacktestOrderModel.event_sequence.asc(),
+                )
                 .limit(limit)
                 .offset(offset)
             )
@@ -1127,7 +1513,7 @@ class BacktestingEngine:
         session: Session,
         run_ids: Sequence[uuid.UUID],
     ) -> BacktestComparisonReport:
-        """Compare multiple strategies strictly when instrument/period/capital/fees match."""
+        """Compare strategies when all dataset, cost, risk, and model assumptions match."""
         unique_ids = list(dict.fromkeys(run_ids))
         if len(unique_ids) < 2 or len(unique_ids) > 10:
             raise DomainValidationError("Provide between 2 and 10 distinct run_ids to compare.")
@@ -1135,6 +1521,15 @@ class BacktestingEngine:
         runs = [self.get_backtest(session, rid) for rid in unique_ids]
         ref = runs[0]
         for candidate in runs[1:]:
+            if (
+                candidate.dataset_id != ref.dataset_id
+                or candidate.dataset_version != ref.dataset_version
+                or candidate.dataset_checksum_sha256 != ref.dataset_checksum_sha256
+            ):
+                raise DomainValidationError(
+                    "Strategy comparison rejected: runs use different dataset versions or "
+                    "checksums."
+                )
             if candidate.instrument_id != ref.instrument_id:
                 raise DomainValidationError(
                     "Strategy comparison rejected: runs use different instruments."
@@ -1155,20 +1550,60 @@ class BacktestingEngine:
                 raise DomainValidationError(
                     "Strategy comparison rejected: initial_capital values must match."
                 )
-            if candidate.fee_schedule_code != ref.fee_schedule_code:
+            if (
+                candidate.fee_schedule_code != ref.fee_schedule_code
+                or candidate.fee_schedule_snapshot != ref.fee_schedule_snapshot
+            ):
                 raise DomainValidationError(
-                    "Strategy comparison rejected: fee_schedule_code values must match."
+                    "Strategy comparison rejected: fee schedules and fee snapshots must match."
                 )
             if (
                 candidate.slippage_bps != ref.slippage_bps
+                or candidate.volume_impact_bps != ref.volume_impact_bps
                 or candidate.max_participation_rate != ref.max_participation_rate
             ):
                 raise DomainValidationError(
-                    "Strategy comparison rejected: slippage and participation must match."
+                    "Strategy comparison rejected: slippage, volume impact, and participation "
+                    "must match."
+                )
+            if candidate.execution_dataset_id != ref.execution_dataset_id:
+                raise DomainValidationError(
+                    "Strategy comparison rejected: execution_dataset_id values must match."
+                )
+            if candidate.session_minutes_per_day != ref.session_minutes_per_day:
+                raise DomainValidationError(
+                    "Strategy comparison rejected: session_minutes_per_day must match."
+                )
+            if (candidate.corporate_actions or []) != (ref.corporate_actions or []):
+                raise DomainValidationError(
+                    "Strategy comparison rejected: corporate_actions must match."
+                )
+            if candidate.risk_config != ref.risk_config:
+                raise DomainValidationError(
+                    "Strategy comparison rejected: risk_config limits must match."
+                )
+            if candidate.gap_policy != ref.gap_policy:
+                raise DomainValidationError(
+                    f"Strategy comparison rejected: gap_policy values differ "
+                    f"({ref.gap_policy} vs {candidate.gap_policy})."
+                )
+            if (
+                candidate.execution_model != ref.execution_model
+                or candidate.engine_version != ref.engine_version
+            ):
+                raise DomainValidationError(
+                    "Strategy comparison rejected: execution_model and engine_version must match."
+                )
+            if candidate.risk_free_rate != ref.risk_free_rate:
+                raise DomainValidationError(
+                    "Strategy comparison rejected: risk_free_rate values must match."
                 )
 
         series_map = {r.id: self.get_equity_curve(session, r.id) for r in runs}
         return BacktestComparisonReport(
+            dataset_id=ref.dataset_id,
+            dataset_version=ref.dataset_version,
+            dataset_checksum_sha256=ref.dataset_checksum_sha256,
             instrument_id=ref.instrument_id,
             timeframe=ref.timeframe,
             start_timestamp=ref.start_timestamp,
@@ -1176,7 +1611,13 @@ class BacktestingEngine:
             initial_capital=ref.initial_capital,
             fee_schedule_code=ref.fee_schedule_code,
             slippage_bps=ref.slippage_bps,
+            volume_impact_bps=ref.volume_impact_bps,
             max_participation_rate=ref.max_participation_rate,
+            execution_dataset_id=ref.execution_dataset_id,
+            session_minutes_per_day=ref.session_minutes_per_day,
+            gap_policy=ref.gap_policy,
+            execution_model=ref.execution_model,
+            risk_free_rate=ref.risk_free_rate,
             runs=tuple(runs),
             equity_series_by_run=series_map,
         )

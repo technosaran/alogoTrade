@@ -193,6 +193,19 @@ def validate_timezone_name(tz_name: str) -> ZoneInfo:
         raise DomainValidationError(f"Unknown IANA timezone '{tz_name}'.") from exc
 
 
+def compute_calendar_session_minutes(cal: TradingCalendarModel) -> int:
+    """Compute regular daily session duration in minutes from exchange open/close."""
+    open_mins = cal.session_open_local.hour * 60 + cal.session_open_local.minute
+    close_mins = cal.session_close_local.hour * 60 + cal.session_close_local.minute
+    duration = close_mins - open_mins
+    if duration <= 0:
+        raise DomainValidationError(
+            f"Calendar '{cal.code}' has invalid session hours "
+            f"{cal.session_open_local}..{cal.session_close_local}."
+        )
+    return duration
+
+
 class MarketCalendarService:
     """Database-backed maintainable exchange calendar and session evaluator."""
 

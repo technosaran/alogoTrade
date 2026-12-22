@@ -18,6 +18,8 @@ export interface HistoricalDatasetItem {
   missing_bars_count: number;
   start_timestamp: string;
   end_timestamp: string;
+  source_timezone?: string;
+  normalized_timezone?: string;
   checksum_sha256: string;
   imported_at: string;
 }
@@ -81,14 +83,53 @@ export interface FeeScheduleItem {
   is_estimate: boolean;
 }
 
+export interface OpenPositionSummary {
+  has_open_position: boolean;
+  side: string;
+  quantity: string;
+  average_entry_price: string;
+  cost_basis: string;
+  final_mark_price: string;
+  market_value: string;
+  unrealized_gross_pnl: string;
+  unrealized_net_pnl: string;
+  unrealized_return_pct: string;
+  entry_fees_and_taxes: string;
+  entry_slippage_cost: string;
+  entry_bar_index: number;
+  entry_timestamp: string;
+  holding_bars: number;
+  exposure_pct_of_equity: string;
+}
+
 export interface BacktestMetricsPayload {
   initial_capital: string;
   final_equity: string;
+  final_cash_balance?: string;
+  final_position_value?: string;
+  reconciliation_diff?: string;
+  gross_pnl?: string;
+  net_pnl?: string;
+  realized_gross_pnl?: string;
+  realized_net_pnl?: string;
+  unrealized_gross_pnl?: string;
+  unrealized_net_pnl?: string;
+  gross_total_return_pct?: string;
+  net_total_return_pct?: string;
   total_return_pct: string;
+  annualized_return_pct?: string | null;
   cagr_pct: string | null;
   annualized_volatility_pct: string | null;
   sharpe_ratio: string | null;
   sortino_ratio: string | null;
+  calmar_ratio?: string | null;
+  risk_free_rate?: string;
+  annualization_supported?: boolean;
+  dividends_received?: string;
+  splits_applied_count?: number;
+  annualization_session_minutes?: number;
+  annualization_periods_per_year?: number | null;
+  annualization_error?: string | null;
   max_drawdown_pct: string;
   max_drawdown_amount: string;
   max_drawdown_duration_bars: number;
@@ -115,6 +156,8 @@ export interface BacktestMetricsPayload {
   risk_rejections_count: number;
   ambiguous_ohlc_count: number;
   partial_fills_count: number;
+  finished_with_open_position?: boolean;
+  open_position?: OpenPositionSummary | null;
   insufficient_data_notes?: string[];
 }
 
@@ -133,7 +176,16 @@ export interface BacktestRunItem {
   final_equity: string;
   fee_schedule_code: string;
   slippage_bps: string;
+  volume_impact_bps?: string;
   max_participation_rate: string;
+  execution_dataset_id?: string | null;
+  session_minutes_per_day?: number;
+  corporate_actions?: Array<{ ex_date: string; action_type: string; ratio: string }> | null;
+  gap_policy?: string;
+  execution_model?: string;
+  risk_free_rate?: string;
+  finished_with_open_position?: boolean;
+  open_position?: OpenPositionSummary | null;
   risk_config: Record<string, unknown>;
   assumptions: Record<string, unknown>;
   metrics: BacktestMetricsPayload;
@@ -214,8 +266,35 @@ export function importHistoricalDataset(body: {
   source?: string;
   is_adjusted?: boolean;
   fail_on_invalid_rows?: boolean;
+  require_complete_calendar?: boolean;
 }): Promise<BackendCheckResult<HistoricalDatasetReport>> {
   return requestEndpoint<HistoricalDatasetReport>("/api/v1/research/datasets/import", {
+    method: "POST",
+    body,
+  });
+}
+
+export function importCalendarSchedule(
+  calendarCode: string,
+  body: {
+    format: "json" | "csv";
+    payload_text: string;
+    version: string;
+    completeness_status: "COMPLETE" | "SAMPLE_DEFAULT";
+    coverage_start_date: string;
+    coverage_end_date: string;
+  },
+): Promise<
+  BackendCheckResult<{
+    calendar_code: string;
+    version: string;
+    completeness_status: string;
+    coverage_start_date: string | null;
+    coverage_end_date: string | null;
+    overrides_upserted: number;
+  }>
+> {
+  return requestEndpoint(`/api/v1/calendars/${calendarCode}/import`, {
     method: "POST",
     body,
   });
@@ -252,7 +331,11 @@ export function runBacktest(body: {
   initial_capital: string;
   fee_schedule_code?: string;
   slippage_bps: string;
+  volume_impact_bps?: string;
   max_participation_rate: string;
+  execution_dataset_id?: string;
+  gap_policy: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+  risk_free_rate: string;
   risk_config: {
     max_position_pct: string;
     max_capital_allocation_pct: string;

@@ -29,12 +29,21 @@ class HistoricalDatasetModel(Base):
     __tablename__ = "historical_datasets"
     __table_args__ = (
         UniqueConstraint("instrument_id", "timeframe", "version"),
+        UniqueConstraint(
+            "instrument_id",
+            "timeframe",
+            "checksum_sha256",
+            name="uq_historical_datasets_checksum",
+        ),
         CheckConstraint("version >= 1", name="dataset_version_positive"),
         CheckConstraint("record_count >= 0", name="dataset_record_count_non_negative"),
         CheckConstraint("accepted_count >= 0", name="dataset_accepted_non_negative"),
         CheckConstraint("rejected_count >= 0", name="dataset_rejected_non_negative"),
         CheckConstraint(
-            "status IN ('VALID', 'PARTIAL_REJECTED', 'REJECTED')",
+            "status IN ("
+            "'VALID', 'PARTIAL_REJECTED', 'INCOMPLETE_GAPS', "
+            "'INSUFFICIENT_COVERAGE', 'INVALID_TIMESTAMPS', 'REJECTED'"
+            ")",
             name="dataset_status_valid",
         ),
         Index("ix_historical_datasets_lookup", "instrument_id", "timeframe", "imported_at"),
@@ -61,6 +70,8 @@ class HistoricalDatasetModel(Base):
     missing_bars_count: Mapped[int] = mapped_column(Integer(), nullable=False, default=0)
     start_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     end_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source_timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    normalized_timezone: Mapped[str] = mapped_column(String(16), nullable=False, default="UTC")
     checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     validation_report: Mapped[dict[str, object]] = mapped_column(JSON_VARIANT_TYPE, nullable=False)
     imported_at: Mapped[datetime] = mapped_column(
@@ -116,6 +127,22 @@ class BacktestRunModel(Base):
             "status IN ('SUCCEEDED', 'FAILED')",
             name="backtest_status_valid",
         ),
+        CheckConstraint(
+            "gap_policy IN ('REJECT_INCOMPLETE', 'ALLOW_GAPS_EXPLICIT')",
+            name="backtest_gap_policy_valid",
+        ),
+        CheckConstraint(
+            "risk_free_rate >= 0 AND risk_free_rate <= 1",
+            name="backtest_risk_free_rate_range",
+        ),
+        CheckConstraint(
+            "volume_impact_bps >= 0",
+            name="backtest_volume_impact_non_negative",
+        ),
+        CheckConstraint(
+            "session_minutes_per_day > 0 AND session_minutes_per_day <= 1440",
+            name="backtest_session_minutes_range",
+        ),
         Index("ix_backtest_runs_lookup", "instrument_id", "strategy_id", "created_at"),
     )
 
@@ -148,10 +175,35 @@ class BacktestRunModel(Base):
         JSON_VARIANT_TYPE, nullable=False
     )
     slippage_bps: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    volume_impact_bps: Mapped[Decimal] = mapped_column(
+        MONEY_NUMERIC, nullable=False, default=Decimal("0")
+    )
     max_participation_rate: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    execution_dataset_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("historical_datasets.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    session_minutes_per_day: Mapped[int] = mapped_column(Integer(), nullable=False, default=390)
+    corporate_actions: Mapped[list[dict[str, object]] | None] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=True
+    )
     risk_config: Mapped[dict[str, object]] = mapped_column(JSON_VARIANT_TYPE, nullable=False)
     assumptions: Mapped[dict[str, object]] = mapped_column(JSON_VARIANT_TYPE, nullable=False)
     metrics: Mapped[dict[str, object]] = mapped_column(JSON_VARIANT_TYPE, nullable=False)
+    gap_policy: Mapped[str] = mapped_column(String(32), nullable=False, default="REJECT_INCOMPLETE")
+    execution_model: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="deterministic-ohlc-v2.0"
+    )
+    risk_free_rate: Mapped[Decimal] = mapped_column(
+        MONEY_NUMERIC, nullable=False, default=Decimal("0")
+    )
+    finished_with_open_position: Mapped[bool] = mapped_column(
+        Boolean(), nullable=False, default=False
+    )
+    open_position: Mapped[dict[str, object] | None] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=True
+    )
     engine_version: Mapped[str] = mapped_column(String(32), nullable=False)
     start_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     end_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -180,6 +232,8 @@ class BacktestOrderModel(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    logical_order_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
+    event_sequence: Mapped[int] = mapped_column(Integer(), nullable=False, default=1)
     backtest_run_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(),
         ForeignKey("backtest_runs.id", ondelete="CASCADE"),
@@ -194,7 +248,13 @@ class BacktestOrderModel(Base):
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     order_type: Mapped[str] = mapped_column(String(16), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    event_fill_quantity: Mapped[Decimal] = mapped_column(
+        MONEY_NUMERIC, nullable=False, default=Decimal("0")
+    )
     filled_quantity: Mapped[Decimal] = mapped_column(
+        MONEY_NUMERIC, nullable=False, default=Decimal("0")
+    )
+    remaining_quantity: Mapped[Decimal] = mapped_column(
         MONEY_NUMERIC, nullable=False, default=Decimal("0")
     )
     limit_price: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)

@@ -368,6 +368,9 @@ class ImportHistoricalDatasetRequest(BaseModel):
     )
     is_adjusted: bool = False
     fail_on_invalid_rows: bool = True
+    expected_start_date: date | None = None
+    expected_end_date: date | None = None
+    require_complete_calendar: bool = False
 
 
 class HistoricalDatasetResponse(BaseModel):
@@ -388,6 +391,8 @@ class HistoricalDatasetResponse(BaseModel):
     missing_bars_count: int
     start_timestamp: datetime
     end_timestamp: datetime
+    source_timezone: str
+    normalized_timezone: str
     checksum_sha256: str
     imported_at: datetime
 
@@ -465,6 +470,12 @@ class BacktestRiskConfigRequest(BaseModel):
     max_drawdown_pct: StrictDecimal = Decimal("0.50")
 
 
+class CorporateActionRequest(BaseModel):
+    ex_date: date
+    action_type: Literal["SPLIT", "DIVIDEND"]
+    ratio: StrictDecimal
+
+
 class RunBacktestRequest(BaseModel):
     dataset_id: uuid.UUID
     strategy_id: str = Field(min_length=1, max_length=64)
@@ -472,7 +483,12 @@ class RunBacktestRequest(BaseModel):
     initial_capital: StrictDecimal
     fee_schedule_code: str | None = None
     slippage_bps: StrictDecimal = Decimal("5")
+    volume_impact_bps: StrictDecimal = Decimal("0")
     max_participation_rate: StrictDecimal = Decimal("0.10")
+    gap_policy: Literal["REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"] = "REJECT_INCOMPLETE"
+    risk_free_rate: StrictDecimal = Decimal("0")
+    execution_dataset_id: uuid.UUID | None = None
+    corporate_actions: list[CorporateActionRequest] = Field(default_factory=list)
     risk_config: BacktestRiskConfigRequest = Field(default_factory=BacktestRiskConfigRequest)
     start_timestamp: datetime | None = None
     end_timestamp: datetime | None = None
@@ -494,7 +510,16 @@ class BacktestRunResponse(BaseModel):
     fee_schedule_code: str
     fee_schedule_snapshot: dict[str, object]
     slippage_bps: StrictDecimal
+    volume_impact_bps: StrictDecimal
     max_participation_rate: StrictDecimal
+    execution_dataset_id: uuid.UUID | None
+    session_minutes_per_day: int
+    corporate_actions: list[dict[str, object]] | None
+    gap_policy: str
+    execution_model: str
+    risk_free_rate: StrictDecimal
+    finished_with_open_position: bool
+    open_position: dict[str, object] | None
     risk_config: dict[str, object]
     assumptions: dict[str, object]
     metrics: dict[str, object]
@@ -529,6 +554,8 @@ class BacktestTradeResponse(BaseModel):
 
 class BacktestOrderResponse(BaseModel):
     id: uuid.UUID
+    logical_order_id: uuid.UUID | None
+    event_sequence: int
     signal_bar_index: int
     signal_timestamp: datetime
     execution_bar_index: int | None
@@ -536,7 +563,9 @@ class BacktestOrderResponse(BaseModel):
     side: str
     order_type: str
     quantity: StrictDecimal
+    event_fill_quantity: StrictDecimal
     filled_quantity: StrictDecimal
+    remaining_quantity: StrictDecimal
     limit_price: StrictDecimal | None
     stop_price: StrictDecimal | None
     fill_price: StrictDecimal | None
@@ -566,6 +595,9 @@ class BacktestComparisonItemResponse(BaseModel):
 
 
 class BacktestComparisonResponse(BaseModel):
+    dataset_id: uuid.UUID
+    dataset_version: int
+    dataset_checksum_sha256: str
     instrument_id: uuid.UUID
     timeframe: str
     start_timestamp: datetime
@@ -573,5 +605,11 @@ class BacktestComparisonResponse(BaseModel):
     initial_capital: StrictDecimal
     fee_schedule_code: str
     slippage_bps: StrictDecimal
+    volume_impact_bps: StrictDecimal
     max_participation_rate: StrictDecimal
+    execution_dataset_id: uuid.UUID | None
+    session_minutes_per_day: int
+    gap_policy: str
+    execution_model: str
+    risk_free_rate: StrictDecimal
     runs: list[BacktestComparisonItemResponse]

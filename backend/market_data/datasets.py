@@ -2,7 +2,7 @@
 
 import csv
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 import hashlib
 import io
 import uuid
@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.core.domain import MarketBar
-from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
+from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, MonetaryError, format_decimal, to_decimal
 from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.ingestion import SUPPORTED_BAR_TIMEFRAMES
@@ -28,6 +28,17 @@ _INTRADAY_MINUTES: dict[str, int] = {
     "15m": 15,
     "1h": 60,
 }
+
+DATASET_QUALITY_STATUSES: frozenset[str] = frozenset(
+    {
+        "VALID",
+        "PARTIAL_REJECTED",
+        "INCOMPLETE_GAPS",
+        "INSUFFICIENT_COVERAGE",
+        "INVALID_TIMESTAMPS",
+        "REJECTED",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +75,10 @@ class HistoricalDatasetService:
         is_adjusted: bool = False,
         fail_on_invalid_rows: bool = True,
         as_of_utc: datetime | None = None,
+        expected_start_date: date | None = None,
+        expected_end_date: date | None = None,
+        require_complete_calendar: bool = False,
+        reject_closed_session_bars: bool = True,
     ) -> DatasetImportResult:
         """Parse, validate, version, and persist an immutable historical OHLCV dataset."""
         clean_tf = timeframe.strip()
@@ -75,9 +90,16 @@ class HistoricalDatasetService:
         clean_source = source.strip() or "local_csv"
         clean_license = license_note.strip() or "Offline CSV research dataset."
 
-        instrument = self._instruments.get_instrument(session, instrument_id)
+        # Serialize concurrent dataset version allocation per instrument on PostgreSQL.
+        locked_inst = session.execute(
+            select(InstrumentModel).where(InstrumentModel.id == instrument_id).with_for_update()
+        ).scalar_one_or_none()
+        if locked_inst is None:
+            raise ResourceNotFoundError(f"Instrument '{instrument_id}' not found.")
+        instrument = locked_inst
         spec = self._instruments.to_spec(instrument)
         cal = self._calendars.get_calendar(session, instrument.calendar_code)
+        tz = ZoneInfo(spec.timezone)
 
         stripped_csv = csv_text.strip()
         if not stripped_csv:
@@ -97,28 +119,72 @@ class HistoricalDatasetService:
         seen_timestamps: set[datetime] = set()
         rejected_rows: list[dict[str, object]] = []
         duplicate_count = 0
-        cutoff_utc = as_of_utc.astimezone(UTC) if as_of_utc is not None else None
+        timestamp_error_count = 0
+        ohlcv_error_count = 0
+        out_of_order_count = 0
+        prev_parsed_ts: datetime | None = None
+        saw_naive_dt = False
+        saw_aware_dt = False
+
+        cutoff_utc: datetime | None = None
+        if as_of_utc is not None:
+            cutoff_utc = (
+                as_of_utc.replace(tzinfo=UTC)
+                if as_of_utc.tzinfo is None
+                else as_of_utc.astimezone(UTC)
+            )
+
+        overrides = list(
+            session.execute(
+                select(CalendarOverrideModel).where(CalendarOverrideModel.calendar_code == cal.code)
+            )
+            .scalars()
+            .all()
+        )
+        closed_dates = {ov.session_date for ov in overrides if ov.is_closed}
+        special_open_dates = {ov.session_date for ov in overrides if not ov.is_closed}
+        trading_weekdays = set(cal.trading_weekdays)
 
         for row_num, row in enumerate(reader, start=2):
             if None in row:
+                ohlcv_error_count += 1
                 rejected_rows.append(
                     {"row": row_num, "reason": "Malformed column count in CSV row."}
                 )
                 continue
             lowered = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            raw_ts = lowered.get("timestamp", "")
+            is_date_only = len(raw_ts) == 10 and raw_ts[4] == "-" and raw_ts[7] == "-"
             try:
-                ts_utc = parse_csv_timestamp(
-                    lowered.get("timestamp", ""),
-                    spec.timezone,
-                    cal.session_close_local,
-                )
+                ts_utc = parse_csv_timestamp(raw_ts, spec.timezone, cal.session_close_local)
             except Exception as exc:
+                timestamp_error_count += 1
                 rejected_rows.append(
                     {"row": row_num, "reason": f"Invalid timestamp/timezone: {exc}"}
                 )
                 continue
 
+            if not is_date_only:
+                parsed_probe = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if parsed_probe.tzinfo is None:
+                    saw_naive_dt = True
+                else:
+                    saw_aware_dt = True
+                if saw_naive_dt and saw_aware_dt:
+                    timestamp_error_count += 1
+                    rejected_rows.append(
+                        {
+                            "row": row_num,
+                            "timestamp": ts_utc.isoformat(),
+                            "reason": (
+                                "Inconsistent mixed naive and timezone-aware timestamps in CSV."
+                            ),
+                        }
+                    )
+                    continue
+
             if cutoff_utc is not None and ts_utc > cutoff_utc:
+                timestamp_error_count += 1
                 rejected_rows.append(
                     {
                         "row": row_num,
@@ -128,8 +194,27 @@ class HistoricalDatasetService:
                 )
                 continue
 
+            local_date = ts_utc.astimezone(tz).date()
+            is_trading_day = (
+                local_date in special_open_dates or local_date.weekday() in trading_weekdays
+            ) and local_date not in closed_dates
+            if reject_closed_session_bars and not is_trading_day:
+                timestamp_error_count += 1
+                rejected_rows.append(
+                    {
+                        "row": row_num,
+                        "timestamp": ts_utc.isoformat(),
+                        "reason": (
+                            f"Timestamp local date {local_date.isoformat()} falls on a closed "
+                            f"exchange day for calendar {cal.code}."
+                        ),
+                    }
+                )
+                continue
+
             if ts_utc in seen_timestamps:
                 duplicate_count += 1
+                timestamp_error_count += 1
                 rejected_rows.append(
                     {
                         "row": row_num,
@@ -160,11 +245,15 @@ class HistoricalDatasetService:
                 )
                 validate_ohlcv_bar(bar)
             except (ValueError, MonetaryError, DomainValidationError) as exc:
+                ohlcv_error_count += 1
                 rejected_rows.append(
                     {"row": row_num, "timestamp": ts_utc.isoformat(), "reason": str(exc)}
                 )
                 continue
 
+            if prev_parsed_ts is not None and ts_utc < prev_parsed_ts:
+                out_of_order_count += 1
+            prev_parsed_ts = ts_utc
             seen_timestamps.add(ts_utc)
             accepted_bars.append(bar)
 
@@ -183,21 +272,6 @@ class HistoricalDatasetService:
             )
 
         accepted_bars.sort(key=lambda b: b.timestamp)
-        missing_gaps = self._detect_missing_gaps(
-            session=session,
-            cal=cal,
-            timeframe=clean_tf,
-            bars=accepted_bars,
-        )
-
-        max_version = session.execute(
-            select(func.coalesce(func.max(HistoricalDatasetModel.version), 0)).where(
-                HistoricalDatasetModel.instrument_id == instrument.id,
-                HistoricalDatasetModel.timeframe == clean_tf,
-            )
-        ).scalar_one()
-        next_version = int(max_version) + 1
-
         digest_builder = hashlib.sha256()
         for bar in accepted_bars:
             row_sig = (
@@ -208,16 +282,105 @@ class HistoricalDatasetService:
             digest_builder.update(row_sig.encode("utf-8"))
         checksum = digest_builder.hexdigest()
 
-        status = "VALID" if rejected_count == 0 else "PARTIAL_REJECTED"
+        existing_dup = session.execute(
+            select(HistoricalDatasetModel).where(
+                HistoricalDatasetModel.instrument_id == instrument.id,
+                HistoricalDatasetModel.timeframe == clean_tf,
+                HistoricalDatasetModel.checksum_sha256 == checksum,
+            )
+        ).scalar_one_or_none()
+        if existing_dup is not None:
+            raise ConflictError(
+                f"Duplicate dataset import rejected: identical normalized bars already exist as "
+                f"'{existing_dup.dataset_tag}' (version {existing_dup.version}).",
+                code="DUPLICATE_DATASET_IMPORT",
+            )
+
+        missing_gaps = self._detect_missing_gaps(
+            session=session,
+            cal=cal,
+            timeframe=clean_tf,
+            bars=accepted_bars,
+        )
+
+        start_local = accepted_bars[0].timestamp.astimezone(tz).date()
+        end_local = accepted_bars[-1].timestamp.astimezone(tz).date()
+        coverage_issues: list[str] = []
+        warnings: list[str] = []
+
+        if len(accepted_bars) < 2:
+            coverage_issues.append(
+                "Dataset contains fewer than 2 bars; insufficient coverage for backtesting."
+            )
+        if cal.coverage_start_date is not None and start_local < cal.coverage_start_date:
+            coverage_issues.append(
+                f"Dataset starts {start_local.isoformat()} before calendar '{cal.code}' "
+                f"coverage start {cal.coverage_start_date.isoformat()}."
+            )
+        if cal.coverage_end_date is not None and end_local > cal.coverage_end_date:
+            coverage_issues.append(
+                f"Dataset ends {end_local.isoformat()} after calendar '{cal.code}' "
+                f"coverage end {cal.coverage_end_date.isoformat()}."
+            )
+        if expected_start_date is not None and start_local > expected_start_date:
+            coverage_issues.append(
+                f"Dataset starts at {start_local.isoformat()} after expected start "
+                f"{expected_start_date.isoformat()}."
+            )
+        if expected_end_date is not None and end_local < expected_end_date:
+            coverage_issues.append(
+                f"Dataset ends at {end_local.isoformat()} before expected end "
+                f"{expected_end_date.isoformat()}."
+            )
+
+        cal_verified = cal.completeness_status == "COMPLETE" and not coverage_issues
+        if cal.completeness_status != "COMPLETE":
+            msg = (
+                f"Exchange calendar '{cal.code}' has completeness_status="
+                f"'{cal.completeness_status}'; holiday coverage beyond defaults is unverified."
+            )
+            if require_complete_calendar:
+                coverage_issues.append(msg)
+            else:
+                warnings.append(msg)
+
+        if timestamp_error_count > 0:
+            status = "INVALID_TIMESTAMPS"
+        elif rejected_count > 0:
+            status = "PARTIAL_REJECTED"
+        elif missing_gaps:
+            status = "INCOMPLETE_GAPS"
+        elif coverage_issues:
+            status = "INSUFFICIENT_COVERAGE"
+        else:
+            status = "VALID"
+
+        max_version = session.execute(
+            select(func.coalesce(func.max(HistoricalDatasetModel.version), 0)).where(
+                HistoricalDatasetModel.instrument_id == instrument.id,
+                HistoricalDatasetModel.timeframe == clean_tf,
+            )
+        ).scalar_one()
+        next_version = int(max_version) + 1
+
         dataset_tag = f"{instrument.exchange}:{instrument.symbol}:{clean_tf}:v{next_version}"
         report: dict[str, object] = {
+            "quality_status": status,
             "accepted_count": len(accepted_bars),
             "rejected_count": rejected_count,
             "duplicate_count": duplicate_count,
+            "timestamp_error_count": timestamp_error_count,
+            "ohlcv_error_count": ohlcv_error_count,
+            "out_of_order_count": out_of_order_count,
             "missing_bars_count": len(missing_gaps),
             "missing_gaps": missing_gaps[:200],
             "rejected_rows": rejected_rows[:200],
-            "timezone": spec.timezone,
+            "coverage_issues": coverage_issues,
+            "warnings": warnings,
+            "calendar_code": cal.code,
+            "calendar_completeness_status": cal.completeness_status,
+            "calendar_coverage_verified": cal_verified,
+            "source_timezone": spec.timezone,
             "normalized_to": "UTC",
         }
 
@@ -238,6 +401,8 @@ class HistoricalDatasetService:
             missing_bars_count=len(missing_gaps),
             start_timestamp=accepted_bars[0].timestamp,
             end_timestamp=accepted_bars[-1].timestamp,
+            source_timezone=spec.timezone,
+            normalized_timezone="UTC",
             checksum_sha256=checksum,
             validation_report=report,
             imported_at=datetime.now(UTC),
@@ -286,24 +451,27 @@ class HistoricalDatasetService:
             present_dates = {b.timestamp.astimezone(tz).date() for b in bars}
             start_date = min(present_dates)
             end_date = max(present_dates)
-            closed_overrides = set(
+            overrides = list(
                 session.execute(
-                    select(CalendarOverrideModel.session_date).where(
+                    select(CalendarOverrideModel).where(
                         CalendarOverrideModel.calendar_code == cal.code,
                         CalendarOverrideModel.session_date >= start_date,
                         CalendarOverrideModel.session_date <= end_date,
-                        CalendarOverrideModel.is_closed.is_(True),
                     )
                 )
                 .scalars()
                 .all()
             )
+            closed_overrides = {ov.session_date for ov in overrides if ov.is_closed}
+            special_open = {ov.session_date for ov in overrides if not ov.is_closed}
             cur = start_date
             weekdays = set(cal.trading_weekdays)
             while cur <= end_date:
-                if cur.weekday() in weekdays and cur not in closed_overrides:
-                    if cur not in present_dates:
-                        gaps.append({"type": "missing_session", "date": cur.isoformat()})
+                is_expected = (
+                    cur in special_open or cur.weekday() in weekdays
+                ) and cur not in closed_overrides
+                if is_expected and cur not in present_dates:
+                    gaps.append({"type": "missing_session", "date": cur.isoformat()})
                 cur += timedelta(days=1)
             return gaps
 

@@ -53,7 +53,33 @@ describe("ResearchWorkspace", () => {
       final_equity: "105250.5",
       fee_schedule_code: "US_GLOBAL_EQ_EST_2026",
       slippage_bps: "5",
+      volume_impact_bps: "0",
       max_participation_rate: "0.10",
+      execution_dataset_id: null,
+      session_minutes_per_day: 390,
+      corporate_actions: null,
+      gap_policy: "REJECT_INCOMPLETE",
+      execution_model: "deterministic-ohlc-v2.0",
+      risk_free_rate: "0",
+      finished_with_open_position: true,
+      open_position: {
+        has_open_position: true,
+        side: "LONG",
+        quantity: "10",
+        average_entry_price: "100",
+        cost_basis: "1000",
+        final_mark_price: "110",
+        market_value: "1100",
+        unrealized_gross_pnl: "100",
+        unrealized_net_pnl: "95",
+        unrealized_return_pct: "9.45",
+        entry_fees_and_taxes: "5",
+        entry_slippage_cost: "0",
+        entry_bar_index: 5,
+        entry_timestamp: "2026-01-08T21:00:00Z",
+        holding_bars: 3,
+        exposure_pct_of_equity: "1.05",
+      },
       risk_config: {},
       assumptions: {
         signal_timing: "Close of bar[t].",
@@ -63,11 +89,18 @@ describe("ResearchWorkspace", () => {
       metrics: {
         initial_capital: "100000",
         final_equity: "105250.5",
+        gross_total_return_pct: "5.26",
+        net_total_return_pct: "5.25",
         total_return_pct: "5.25",
+        annualized_return_pct: "42.1",
         cagr_pct: null,
         annualized_volatility_pct: "12.4",
         sharpe_ratio: "1.45",
         sortino_ratio: null,
+        calmar_ratio: null,
+        realized_net_pnl: "5155.5",
+        unrealized_net_pnl: "95",
+        reconciliation_diff: "0",
         max_drawdown_pct: "2.1",
         max_drawdown_amount: "2200",
         max_drawdown_duration_bars: 3,
@@ -310,6 +343,9 @@ describe("ResearchWorkspace", () => {
       expect(screen.getByText(/SMA Crossover \(sma_crossover\)/)).toBeInTheDocument();
       expect(screen.getByLabelText("Equity Curve (sma_crossover)")).toBeInTheDocument();
       expect(screen.getByLabelText("Drawdown Chart")).toBeInTheDocument();
+      expect(
+        screen.getByText(/Ending Open Position \(Mark-to-Market, Excluded from Closed Trades\)/),
+      ).toBeInTheDocument();
       expect(screen.getAllByText("Unavailable").length).toBeGreaterThanOrEqual(2);
       expect(screen.getAllByText("5250.5").length).toBeGreaterThanOrEqual(3);
     });

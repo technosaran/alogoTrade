@@ -75,6 +75,58 @@ def test_phase2_full_http_research_and_backtest_comparison_flow() -> None:
                 assert imp_resp.status_code == 201
                 ds_id = imp_resp.json()["data"]["dataset"]["id"]
                 assert imp_resp.json()["data"]["dataset"]["version"] == 1
+                assert imp_resp.json()["data"]["dataset"]["status"] == "VALID"
+                assert imp_resp.json()["data"]["dataset"]["source_timezone"] == "Asia/Kolkata"
+                assert imp_resp.json()["data"]["dataset"]["normalized_timezone"] == "UTC"
+
+                # Duplicate identical CSV import is rejected with 409 Conflict
+                dup_resp = client.post(
+                    "/api/v1/research/datasets/import",
+                    json={
+                        "instrument_id": inst_id,
+                        "timeframe": "1d",
+                        "csv_text": "\n".join(csv_rows),
+                    },
+                )
+                assert dup_resp.status_code == 409
+
+                # Gapped CSV -> INCOMPLETE_GAPS, blocked by default unless explicitly allowed
+                gap_csv = "\n".join(csv_rows[:4] + csv_rows[5:])
+                gap_resp = client.post(
+                    "/api/v1/research/datasets/import",
+                    json={
+                        "instrument_id": inst_id,
+                        "timeframe": "1d",
+                        "csv_text": gap_csv,
+                    },
+                )
+                assert gap_resp.status_code == 201
+                gap_ds_id = gap_resp.json()["data"]["dataset"]["id"]
+                assert gap_resp.json()["data"]["dataset"]["status"] == "INCOMPLETE_GAPS"
+
+                gap_blocked = client.post(
+                    "/api/v1/research/backtests",
+                    json={
+                        "dataset_id": gap_ds_id,
+                        "strategy_id": "sma_crossover",
+                        "strategy_params": {"fast_period": 2, "slow_period": 4},
+                        "initial_capital": "100000",
+                    },
+                )
+                assert gap_blocked.status_code == 422
+
+                gap_allowed = client.post(
+                    "/api/v1/research/backtests",
+                    json={
+                        "dataset_id": gap_ds_id,
+                        "strategy_id": "sma_crossover",
+                        "strategy_params": {"fast_period": 2, "slow_period": 4},
+                        "initial_capital": "100000",
+                        "gap_policy": "ALLOW_GAPS_EXPLICIT",
+                    },
+                )
+                assert gap_allowed.status_code == 201
+                assert gap_allowed.json()["data"]["gap_policy"] == "ALLOW_GAPS_EXPLICIT"
 
                 # Listing, detail, and report endpoints
                 assert client.get("/api/v1/research/datasets").status_code == 200
@@ -163,7 +215,12 @@ def test_phase2_full_http_research_and_backtest_comparison_flow() -> None:
                 tr_resp = client.get(f"/api/v1/research/backtests/{run1_id}/trades")
                 assert tr_resp.status_code == 200
                 assert len(tr_resp.json()["data"]) >= 1
-                assert client.get(f"/api/v1/research/backtests/{run1_id}/orders").status_code == 200
+                ord_resp = client.get(f"/api/v1/research/backtests/{run1_id}/orders")
+                assert ord_resp.status_code == 200
+                assert all(o["logical_order_id"] is not None for o in ord_resp.json()["data"])
+                assert bt1.json()["data"]["metrics"]["reconciliation_diff"] == "0"
+                assert bt1.json()["data"]["gap_policy"] == "REJECT_INCOMPLETE"
+                assert bt1.json()["data"]["risk_free_rate"] == "0"
                 eq_resp = client.get(f"/api/v1/research/backtests/{run1_id}/equity-curve")
                 assert eq_resp.status_code == 200
                 assert len(eq_resp.json()["data"]) == 9
@@ -198,6 +255,26 @@ def test_phase2_full_http_research_and_backtest_comparison_flow() -> None:
                     json={"run_ids": [run1_id, bt_diff.json()["data"]["id"]]},
                 )
                 assert cmp_bad.status_code == 422
+
+                # Different risk_free_rate -> 422 comparison rejection
+                bt_diff_rf = client.post(
+                    "/api/v1/research/backtests",
+                    json={
+                        "dataset_id": ds_id,
+                        "strategy_id": "sma_crossover",
+                        "strategy_params": {"fast_period": 2, "slow_period": 4},
+                        "initial_capital": "100000",
+                        "slippage_bps": "5",
+                        "max_participation_rate": "0.50",
+                        "risk_free_rate": "0.05",
+                    },
+                )
+                assert bt_diff_rf.status_code == 201
+                cmp_rf = client.post(
+                    "/api/v1/research/backtests/compare",
+                    json={"run_ids": [run1_id, bt_diff_rf.json()["data"]["id"]]},
+                )
+                assert cmp_rf.status_code == 422
 
                 # Phase 1 paper orders & accounts remain empty/isolated
                 assert client.get("/api/v1/orders").json()["data"] == []

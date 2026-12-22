@@ -77,12 +77,40 @@ def test_historical_csv_import_versioning_validation_and_gap_detection(db_sessio
         csv_text=clean_csv,
     )
     assert v1.dataset.version == 1
-    assert v1.dataset.status == "VALID"
+    assert v1.dataset.status == "INCOMPLETE_GAPS"
     assert v1.accepted_count == 3
     assert v1.rejected_count == 0
     assert v1.missing_bars_count == 1  # 2026-01-06 missing!
 
-    # Dirty CSV containing duplicate, negative price, negative volume, invalid OHLC, and future bar
+    # Duplicate identical CSV import must be rejected rather than creating a redundant version
+    with pytest.raises(ConflictError, match="Duplicate dataset import rejected"):
+        ds_svc.import_csv_dataset(
+            db_session,
+            instrument_id=inst.id,
+            timeframe="1d",
+            csv_text=clean_csv,
+        )
+
+    # Complete CSV with no gaps -> VALID
+    complete_csv = "\n".join(
+        [
+            "timestamp,open,high,low,close,volume",
+            "2026-01-02,100.00,102.00,99.00,101.00,10000",
+            "2026-01-05,101.00,103.00,100.00,102.00,10000",
+            "2026-01-06,102.00,104.00,101.00,103.00,10000",
+        ]
+    )
+    v2_clean = ds_svc.import_csv_dataset(
+        db_session,
+        instrument_id=inst.id,
+        timeframe="1d",
+        csv_text=complete_csv,
+    )
+    assert v2_clean.dataset.version == 2
+    assert v2_clean.dataset.status == "VALID"
+    assert v2_clean.missing_bars_count == 0
+
+    # Dirty CSV containing duplicate, negative price, negative volume, and invalid OHLC
     dirty_csv = "\n".join(
         [
             "timestamp,open,high,low,close,volume",
@@ -103,19 +131,19 @@ def test_historical_csv_import_versioning_validation_and_gap_detection(db_sessio
             fail_on_invalid_rows=True,
         )
 
-    # With fail_on_invalid_rows=False, v2 is created alongside v1 without overwriting v1!
-    v2 = ds_svc.import_csv_dataset(
+    # With fail_on_invalid_rows=False, v3 is created alongside v1/v2 without overwriting!
+    v3_dirty = ds_svc.import_csv_dataset(
         db_session,
         instrument_id=inst.id,
         timeframe="1d",
         csv_text=dirty_csv,
         fail_on_invalid_rows=False,
     )
-    assert v2.dataset.version == 2
-    assert v2.dataset.status == "PARTIAL_REJECTED"
-    assert v2.accepted_count == 2
-    assert v2.rejected_count == 4
-    assert v2.duplicate_count == 1
+    assert v3_dirty.dataset.version == 3
+    assert v3_dirty.dataset.status == "INVALID_TIMESTAMPS"
+    assert v3_dirty.accepted_count == 2
+    assert v3_dirty.rejected_count == 4
+    assert v3_dirty.duplicate_count == 1
     assert ds_svc.get_dataset(db_session, v1.dataset.id).record_count == 3
 
     # Intraday gap check (15m dataset skipping 10:00 bar between 09:45 and 10:15)
@@ -131,6 +159,7 @@ def test_historical_csv_import_versioning_validation_and_gap_detection(db_sessio
         db_session, instrument_id=inst.id, timeframe="15m", csv_text=intraday_csv
     )
     assert intra.missing_bars_count == 1
+    assert intra.dataset.status == "INCOMPLETE_GAPS"
 
 
 def test_backtest_prevents_same_bar_execution_and_exact_accounting_and_reproduces(
@@ -196,10 +225,12 @@ def test_backtest_prevents_same_bar_execution_and_exact_accounting_and_reproduce
         db_session.flush()
     db_session.rollback()
 
-    # Re-create dataset & verify bit-for-bit reproducibility after session rollback
+    # Create v2 dataset (1 extra bar) & verify bit-exact reproducibility with slippage/participation
+    rows_v2 = [*rows, ("2026-01-15", "83", "86", "82", "85", "10000")]
+    csv_v2 = "timestamp,open,high,low,close,volume\n" + "\n".join(",".join(r) for r in rows_v2)
     ds2 = (
         HistoricalDatasetService()
-        .import_csv_dataset(db_session, instrument_id=inst.id, timeframe="1d", csv_text=csv_text)
+        .import_csv_dataset(db_session, instrument_id=inst.id, timeframe="1d", csv_text=csv_v2)
         .dataset
     )
     base_run = engine.run_backtest(
@@ -339,6 +370,7 @@ def test_backtest_lookahead_isolation_partial_fills_risk_gates_and_comparison(
     )
     ambig_order = _PendingBacktestOrder(
         order_id=uuid.uuid4(),
+        logical_order_id=uuid.uuid4(),
         signal_bar_index=0,
         signal_timestamp=datetime(2026, 2, 9, 21, 0, tzinfo=UTC),
         min_exec_bar_index=1,

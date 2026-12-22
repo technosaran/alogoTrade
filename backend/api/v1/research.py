@@ -28,7 +28,11 @@ from backend.api.v1.schemas import (
     ValidateStrategyRequest,
     ValidateStrategyResponse,
 )
-from backend.backtesting.engine import BacktestingEngine, BacktestRiskConfig
+from backend.backtesting.engine import (
+    BacktestingEngine,
+    BacktestRiskConfig,
+    CorporateActionSpec,
+)
 from backend.core.money import format_decimal
 from backend.core.responses import ApiResponse, build_success_response
 from backend.market_data.datasets import HistoricalDatasetService
@@ -71,6 +75,9 @@ def import_historical_dataset(
         license_note=body.license_note,
         is_adjusted=body.is_adjusted,
         fail_on_invalid_rows=body.fail_on_invalid_rows,
+        expected_start_date=body.expected_start_date,
+        expected_end_date=body.expected_end_date,
+        require_complete_calendar=body.require_complete_calendar,
     )
     bars_preview = list(
         session.execute(
@@ -331,6 +338,10 @@ def run_backtest(
         max_daily_loss=body.risk_config.max_daily_loss,
         max_drawdown_pct=body.risk_config.max_drawdown_pct,
     )
+    ca_specs = [
+        CorporateActionSpec(ex_date=ca.ex_date, action_type=ca.action_type, ratio=ca.ratio)
+        for ca in body.corporate_actions
+    ]
     run_model = engine.run_backtest(
         session,
         dataset_id=body.dataset_id,
@@ -339,8 +350,13 @@ def run_backtest(
         initial_capital=body.initial_capital,
         fee_schedule_code=body.fee_schedule_code,
         slippage_bps=body.slippage_bps,
+        volume_impact_bps=body.volume_impact_bps,
         max_participation_rate=body.max_participation_rate,
         risk_config=risk_cfg,
+        gap_policy=body.gap_policy,
+        risk_free_rate=body.risk_free_rate,
+        execution_dataset_id=body.execution_dataset_id,
+        corporate_actions=ca_specs,
         start_timestamp=body.start_timestamp,
         end_timestamp=body.end_timestamp,
         request_id=request_id,
@@ -384,6 +400,9 @@ def compare_backtests(
     report = BacktestingEngine(settings=settings).compare_backtests(session, body.run_ids)
     return build_success_response(
         data=BacktestComparisonResponse(
+            dataset_id=report.dataset_id,
+            dataset_version=report.dataset_version,
+            dataset_checksum_sha256=report.dataset_checksum_sha256,
             instrument_id=report.instrument_id,
             timeframe=report.timeframe,
             start_timestamp=report.start_timestamp,
@@ -391,7 +410,13 @@ def compare_backtests(
             initial_capital=report.initial_capital,
             fee_schedule_code=report.fee_schedule_code,
             slippage_bps=report.slippage_bps,
+            volume_impact_bps=report.volume_impact_bps,
             max_participation_rate=report.max_participation_rate,
+            execution_dataset_id=report.execution_dataset_id,
+            session_minutes_per_day=report.session_minutes_per_day,
+            gap_policy=report.gap_policy,
+            execution_model=report.execution_model,
+            risk_free_rate=report.risk_free_rate,
             runs=[
                 BacktestComparisonItemResponse(
                     run=_serialize_run(r),
