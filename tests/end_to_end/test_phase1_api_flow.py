@@ -218,6 +218,7 @@ def test_phase1_full_http_flow_uses_string_decimals_and_balances_ledger() -> Non
                         "completeness_status": "COMPLETE",
                         "coverage_start_date": "2027-01-01",
                         "coverage_end_date": "2027-12-31",
+                        "verification_source": "NSE Official Holiday Circular 2027",
                     },
                 )
                 assert imp_resp.status_code == 200

@@ -16,6 +16,22 @@ from backend.storage.models.calendars import CalendarOverrideModel, TradingCalen
 
 DEFAULT_CALENDAR_VERSION = "2026.1"
 VALID_COMPLETENESS_STATUSES: frozenset[str] = frozenset({"COMPLETE", "SAMPLE_DEFAULT"})
+_UNVERIFIED_CALENDAR_SOURCES: frozenset[str] = frozenset(
+    {
+        "",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "unverified",
+        "sample",
+        "default",
+        "placeholder",
+        "todo",
+        "tbd",
+        "unknown",
+    }
+)
 VALID_OVERRIDE_TYPES: frozenset[str] = frozenset(
     {"HOLIDAY", "EMERGENCY_CLOSURE", "EARLY_CLOSE", "SPECIAL_SESSION"}
 )
@@ -183,6 +199,7 @@ class CalendarImportSummary:
     coverage_start_date: date | None
     coverage_end_date: date | None
     overrides_upserted: int
+    verification_source: str | None = None
 
 
 def validate_timezone_name(tz_name: str) -> ZoneInfo:
@@ -362,6 +379,7 @@ class MarketCalendarService:
         coverage_start_date: date,
         coverage_end_date: date,
         overrides: list[MarketCalendarOverride],
+        verification_source: str | None = None,
     ) -> CalendarImportSummary:
         """Atomically import verified calendar coverage and holiday/session overrides."""
         cal = self.get_calendar(session, calendar_code)
@@ -377,6 +395,20 @@ class MarketCalendarService:
         clean_version = version.strip()
         if not clean_version:
             raise DomainValidationError("Calendar version cannot be empty.")
+
+        clean_source = (verification_source or "").strip()
+        if norm_status == "COMPLETE":
+            if not overrides:
+                raise DomainValidationError(
+                    "Cannot mark calendar completeness_status='COMPLETE' with an empty override "
+                    "schedule; supply verified exchange holiday/session overrides or keep "
+                    "'SAMPLE_DEFAULT'."
+                )
+            if len(clean_source) < 3 or clean_source.lower() in _UNVERIFIED_CALENDAR_SOURCES:
+                raise DomainValidationError(
+                    "Cannot mark calendar completeness_status='COMPLETE' without a verified "
+                    "verification_source (e.g. official exchange holiday circular reference)."
+                )
 
         seen_dates: set[date] = set()
         for ov in overrides:
@@ -445,6 +477,7 @@ class MarketCalendarService:
             coverage_start_date=cal.coverage_start_date,
             coverage_end_date=cal.coverage_end_date,
             overrides_upserted=count,
+            verification_source=clean_source or None,
         )
 
     def import_overrides_from_payload(
@@ -458,6 +491,7 @@ class MarketCalendarService:
         completeness_status: str,
         coverage_start_date: date,
         coverage_end_date: date,
+        verification_source: str | None = None,
     ) -> CalendarImportSummary:
         """Parse maintainable CSV or JSON holiday/override payload and import it."""
         norm_fmt = fmt.strip().lower()
@@ -584,6 +618,7 @@ class MarketCalendarService:
             coverage_start_date=coverage_start_date,
             coverage_end_date=coverage_end_date,
             overrides=overrides,
+            verification_source=verification_source,
         )
 
     def evaluate_session(

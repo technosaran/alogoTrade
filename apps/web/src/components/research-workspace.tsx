@@ -98,7 +98,8 @@ export function ResearchWorkspace() {
   const [calCode, setCalCode] = React.useState("NASDAQ_CASH");
   const [calStart, setCalStart] = React.useState("2026-01-01");
   const [calEnd, setCalEnd] = React.useState("2027-12-31");
-  const [calPayload, setCalPayload] = React.useState("[]");
+  const [calSource, setCalSource] = React.useState("");
+  const [calPayload, setCalPayload] = React.useState("");
   const [gapPolicy, setGapPolicy] = React.useState<"REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT">(
     "REJECT_INCOMPLETE",
   );
@@ -206,6 +207,12 @@ export function ResearchWorkspace() {
     e.preventDefault();
     setErrorBanner(null);
     setStatusBanner(null);
+    if (!calSource.trim() || !calPayload.trim()) {
+      setErrorBanner(
+        "Provide a non-empty verification source and verified holiday overrides JSON to mark COMPLETE.",
+      );
+      return;
+    }
     const res = await importCalendarSchedule(calCode, {
       format: "json",
       payload_text: calPayload,
@@ -213,6 +220,7 @@ export function ResearchWorkspace() {
       completeness_status: "COMPLETE",
       coverage_start_date: calStart,
       coverage_end_date: calEnd,
+      verification_source: calSource.trim(),
     });
     if (res.ok && res.payload?.data) {
       setStatusBanner(
@@ -507,9 +515,17 @@ export function ResearchWorkspace() {
               <Button type="submit" size="sm" variant="outline">
                 Import Verified Calendar JSON
               </Button>
+              <input
+                aria-label="Calendar Verification Source"
+                placeholder="Verification source (e.g. Official NSE/NASDAQ Holiday Circular 2027)"
+                value={calSource}
+                onChange={(e) => setCalSource(e.target.value)}
+                className="rounded-md border border-border bg-background px-2 py-1 text-xs sm:col-span-4"
+              />
               <textarea
                 aria-label="Calendar Overrides JSON"
                 rows={2}
+                placeholder='[{"session_date":"2027-01-26","name":"Republic Day","override_type":"HOLIDAY"}]'
                 value={calPayload}
                 onChange={(e) => setCalPayload(e.target.value)}
                 className="rounded-md border border-border bg-background p-2 font-mono text-xs sm:col-span-4"

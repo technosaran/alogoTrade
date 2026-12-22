@@ -119,6 +119,7 @@ def import_calendar_overrides(
         completeness_status=body.completeness_status,
         coverage_start_date=body.coverage_start_date,
         coverage_end_date=body.coverage_end_date,
+        verification_source=body.verification_source,
     )
     AuditService().record(
         session,
@@ -132,6 +133,7 @@ def import_calendar_overrides(
             "coverage_start_date": str(summary.coverage_start_date),
             "coverage_end_date": str(summary.coverage_end_date),
             "overrides_upserted": summary.overrides_upserted,
+            "verification_source": summary.verification_source,
         },
     )
     return build_success_response(
@@ -142,6 +144,7 @@ def import_calendar_overrides(
             coverage_start_date=summary.coverage_start_date,
             coverage_end_date=summary.coverage_end_date,
             overrides_upserted=summary.overrides_upserted,
+            verification_source=summary.verification_source,
         ),
         request_id=request_id,
         version=settings.APP_VERSION,

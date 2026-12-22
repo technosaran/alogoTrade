@@ -279,5 +279,33 @@ def test_phase2_full_http_research_and_backtest_comparison_flow() -> None:
                 # Phase 1 paper orders & accounts remain empty/isolated
                 assert client.get("/api/v1/orders").json()["data"] == []
                 assert client.get("/api/v1/portfolio/accounts").json()["data"] == []
+
+                # Empty or unverified COMPLETE calendar import must be rejected (422)
+                bad_cal_empty = client.post(
+                    "/api/v1/calendars/NSE_CASH/import",
+                    json={
+                        "format": "json",
+                        "payload_text": "[]",
+                        "version": "2027.1",
+                        "completeness_status": "COMPLETE",
+                        "coverage_start_date": "2027-01-01",
+                        "coverage_end_date": "2027-12-31",
+                        "verification_source": "NSE Circular",
+                    },
+                )
+                assert bad_cal_empty.status_code == 422
+
+                bad_cal_unverified = client.post(
+                    "/api/v1/calendars/NSE_CASH/import",
+                    json={
+                        "format": "json",
+                        "payload_text": '[{"session_date":"2027-01-26","name":"Republic Day"}]',
+                        "version": "2027.1",
+                        "completeness_status": "COMPLETE",
+                        "coverage_start_date": "2027-01-01",
+                        "coverage_end_date": "2027-12-31",
+                    },
+                )
+                assert bad_cal_unverified.status_code == 422
         finally:
             engine.dispose()

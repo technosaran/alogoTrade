@@ -60,11 +60,14 @@ _TIMEFRAME_MINUTES: dict[str, int] = {
 
 @dataclass(frozen=True, slots=True)
 class CorporateActionSpec:
-    """Verified corporate action event applied on ex_date for unadjusted backtests."""
+    """Manual/caller-supplied corporate action event on ex_date with explicit provenance."""
 
     ex_date: date
     action_type: Literal["SPLIT", "DIVIDEND"]
     ratio: Decimal
+    source: str = "manual_user_entry"
+    note: str = ""
+    is_manual_override: bool = True
 
     def validate(self) -> None:
         if self.action_type not in {"SPLIT", "DIVIDEND"}:
@@ -73,12 +76,17 @@ class CorporateActionSpec:
             raise DomainValidationError(
                 f"Corporate action ratio/amount must be positive; got {self.ratio}."
             )
+        if not self.source.strip():
+            raise DomainValidationError("Corporate action provenance 'source' cannot be empty.")
 
-    def to_json_dict(self) -> dict[str, str]:
+    def to_json_dict(self) -> dict[str, object]:
         return {
             "ex_date": self.ex_date.isoformat(),
             "action_type": self.action_type,
             "ratio": format_decimal(self.ratio),
+            "source": self.source.strip(),
+            "note": self.note.strip(),
+            "is_manual_override": self.is_manual_override,
         }
 
 
@@ -353,9 +361,29 @@ class BacktestingEngine:
                     "under gap_policy='REJECT_INCOMPLETE'."
                 )
             exec_timeframe = exec_ds.timeframe
+            if clean_gap_policy == "REJECT_INCOMPLETE":
+                chk_ptr = 0
+                for b_idx in range(1, len(bars)):
+                    w_prev = bars[b_idx - 1].timestamp
+                    w_cur = bars[b_idx].timestamp
+                    while chk_ptr < len(exec_bars) and exec_bars[chk_ptr].timestamp <= w_prev:
+                        chk_ptr += 1
+                    if chk_ptr >= len(exec_bars) or exec_bars[chk_ptr].timestamp > w_cur:
+                        raise DomainValidationError(
+                            f"Execution dataset missing sub-bars for primary bar "
+                            f"{w_cur.isoformat()} under gap_policy='REJECT_INCOMPLETE'."
+                        )
             extra_notes.append(
                 f"Sub-bar execution replay enabled via {exec_ds.dataset_tag} "
-                f"({len(exec_bars)} sub-bars)."
+                f"({len(exec_bars)} sub-bars); primary-OHLC fallback is strictly disabled."
+            )
+
+        if ca_list:
+            sources = sorted({ca.source.strip() for ca in ca_list})
+            extra_notes.append(
+                f"Applied {len(ca_list)} manually supplied corporate action(s) "
+                f"(provenance: {', '.join(sources)}; unverified against external corporate-action "
+                "feeds)."
             )
 
         cal = self._calendars.get_calendar(session, instrument.calendar_code)
@@ -410,6 +438,7 @@ class BacktestingEngine:
         risk_rejections = 0
         ambiguous_ohlc_count = 0
         partial_fills_count = 0
+        missing_subbar_windows = 0
         seen_bar_ts: set[datetime] = set()
         run_id = uuid.uuid4()
 
@@ -466,12 +495,31 @@ class BacktestingEngine:
                     ):
                         window_sub.append(exec_bars[sub_ptr])
                         sub_ptr += 1
-                    if not window_sub and clean_gap_policy == "REJECT_INCOMPLETE":
-                        raise DomainValidationError(
-                            f"Execution dataset missing sub-bars for primary bar "
-                            f"{bar.timestamp.isoformat()} under gap_policy='REJECT_INCOMPLETE'."
+                    if not window_sub:
+                        if clean_gap_policy == "REJECT_INCOMPLETE":
+                            raise DomainValidationError(
+                                f"Execution dataset missing sub-bars for primary bar "
+                                f"{bar.timestamp.isoformat()} under gap_policy='REJECT_INCOMPLETE'."
+                            )
+                        # Under ALLOW_GAPS_EXPLICIT, never fall back to primary-bar OHLC execution.
+                        missing_subbar_windows += 1
+                        exec_slice = []
+                        order_records.append(
+                            pending_order.next_event(
+                                run_id=run_id,
+                                execution_bar_index=idx,
+                                execution_timestamp=bar.timestamp,
+                                event_fill_quantity=ZERO,
+                                fill_price=None,
+                                status="MISSING_SUBBARS",
+                                reason=(
+                                    f"No sub-bars available in ({prev_ts.isoformat()}, "
+                                    f"{bar.timestamp.isoformat()}]; held unfilled without "
+                                    "primary-OHLC fallback."
+                                ),
+                            )
                         )
-                    if window_sub:
+                    else:
                         exec_slice = window_sub
 
                 for exec_bar in exec_slice:
@@ -1005,8 +1053,16 @@ class BacktestingEngine:
             if execution_dataset_id is not None
             else None,
             "execution_timeframe": exec_timeframe,
+            "subbar_primary_fallback_disabled": execution_dataset_id is not None,
+            "missing_subbar_windows_skipped": missing_subbar_windows,
             "session_minutes_per_day": session_minutes,
             "corporate_actions_count": len(ca_list),
+            "corporate_actions_provenance": (
+                "Manually supplied corporate-action overrides (explicit user/caller provenance; "
+                "unverified against external automated corporate-action feed)."
+                if ca_list
+                else "None supplied (relying on dataset is_adjusted provenance)."
+            ),
             "fee_schedule_code": fee_schedule.schedule_id,
             "fees_are_estimate": fee_schedule.is_estimate,
             "gap_policy": clean_gap_policy,
@@ -1390,6 +1446,9 @@ class BacktestingEngine:
                 ex_date=date.fromisoformat(str(item["ex_date"])),
                 action_type=str(item["action_type"]),  # type: ignore[arg-type]
                 ratio=Decimal(str(item["ratio"])),
+                source=str(item.get("source") or "manual_user_entry"),
+                note=str(item.get("note") or ""),
+                is_manual_override=bool(item.get("is_manual_override", True)),
             )
             for item in (prior.corporate_actions or [])
         ]

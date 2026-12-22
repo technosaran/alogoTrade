@@ -13,6 +13,7 @@ from backend.core.config import Settings
 from backend.core.domain import (
     AssetClass,
     FeeBreakdown,
+    MarketCalendarOverride,
     MarketRegion,
     OrderSide,
     OrderStatus,
@@ -84,7 +85,16 @@ def _seed_reliance_with_bar(
             completeness_status="COMPLETE",
             coverage_start_date=date(2026, 1, 1),
             coverage_end_date=date(2026, 12, 31),
-            overrides=[],
+            overrides=[
+                MarketCalendarOverride(
+                    calendar_code="NSE_CASH",
+                    session_date=date(2026, 1, 26),
+                    name="Republic Day",
+                    is_closed=True,
+                    version="2026.complete",
+                )
+            ],
+            verification_source="NSE 2026 Official Holiday Schedule",
         )
     inst_svc = InstrumentService()
     inst = inst_svc.register_instrument(
@@ -768,7 +778,16 @@ def test_sample_default_and_unknown_calendar_never_authorize_orders(
         completeness_status="COMPLETE",
         coverage_start_date=date(2026, 1, 1),
         coverage_end_date=date(2026, 12, 31),
-        overrides=[],
+        overrides=[
+            MarketCalendarOverride(
+                calendar_code="NSE_CASH",
+                session_date=date(2026, 1, 26),
+                name="Republic Day",
+                is_closed=True,
+                version="2026.complete",
+            )
+        ],
+        verification_source="NSE 2026 Official Holiday Schedule",
     )
     uncovered_res = oms.submit_order(
         db_session,

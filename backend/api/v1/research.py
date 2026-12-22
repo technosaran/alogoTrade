@@ -339,7 +339,14 @@ def run_backtest(
         max_drawdown_pct=body.risk_config.max_drawdown_pct,
     )
     ca_specs = [
-        CorporateActionSpec(ex_date=ca.ex_date, action_type=ca.action_type, ratio=ca.ratio)
+        CorporateActionSpec(
+            ex_date=ca.ex_date,
+            action_type=ca.action_type,
+            ratio=ca.ratio,
+            source=ca.source,
+            note=ca.note,
+            is_manual_override=ca.is_manual_override,
+        )
         for ca in body.corporate_actions
     ]
     run_model = engine.run_backtest(

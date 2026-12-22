@@ -254,9 +254,11 @@ def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> N
         completeness_status="COMPLETE",
         coverage_start_date=date(2027, 1, 1),
         coverage_end_date=date(2027, 12, 31),
+        verification_source="NSE Official Holiday Circular 2027",
     )
     assert summary.overrides_upserted == 3
     assert summary.completeness_status == "COMPLETE"
+    assert summary.verification_source == "NSE Official Holiday Circular 2027"
 
     # Now 2027-01-04 open & require_complete_coverage=True passes
     open_2027 = cal_svc.evaluate_session(
@@ -299,7 +301,39 @@ def test_calendar_import_rejects_duplicates_gaps_and_inconsistent_overrides(
     cal_svc = MarketCalendarService()
     cal_svc.seed_defaults(db_session)
 
-    # First mark 2026 COMPLETE
+    # Empty overrides or missing/unverified verification_source CANNOT be declared COMPLETE
+    with pytest.raises(DomainValidationError, match="empty override"):
+        cal_svc.import_calendar_schedule(
+            db_session,
+            calendar_code="NSE_CASH",
+            version="2026.empty",
+            completeness_status="COMPLETE",
+            coverage_start_date=date(2026, 1, 1),
+            coverage_end_date=date(2026, 12, 31),
+            overrides=[],
+            verification_source="NSE Official Holiday Circular 2026",
+        )
+    with pytest.raises(DomainValidationError, match="verification_source"):
+        cal_svc.import_calendar_schedule(
+            db_session,
+            calendar_code="NSE_CASH",
+            version="2026.unverified",
+            completeness_status="COMPLETE",
+            coverage_start_date=date(2026, 1, 1),
+            coverage_end_date=date(2026, 12, 31),
+            overrides=[
+                MarketCalendarOverride(
+                    calendar_code="NSE_CASH",
+                    session_date=date(2026, 1, 26),
+                    name="Republic Day",
+                    is_closed=True,
+                    version="2026.2",
+                )
+            ],
+            verification_source="unverified",
+        )
+
+    # First mark 2026 COMPLETE with verified holiday + provenance
     cal_svc.import_calendar_schedule(
         db_session,
         calendar_code="NSE_CASH",
@@ -307,7 +341,16 @@ def test_calendar_import_rejects_duplicates_gaps_and_inconsistent_overrides(
         completeness_status="COMPLETE",
         coverage_start_date=date(2026, 1, 1),
         coverage_end_date=date(2026, 12, 31),
-        overrides=[],
+        overrides=[
+            MarketCalendarOverride(
+                calendar_code="NSE_CASH",
+                session_date=date(2026, 1, 26),
+                name="Republic Day",
+                is_closed=True,
+                version="2026.2",
+            )
+        ],
+        verification_source="NSE Official Holiday Circular 2026",
     )
 
     # Importing 2028 skipping 2027 creates an unverified coverage gap -> rejected
@@ -319,7 +362,16 @@ def test_calendar_import_rejects_duplicates_gaps_and_inconsistent_overrides(
             completeness_status="COMPLETE",
             coverage_start_date=date(2028, 1, 1),
             coverage_end_date=date(2028, 12, 31),
-            overrides=[],
+            overrides=[
+                MarketCalendarOverride(
+                    calendar_code="NSE_CASH",
+                    session_date=date(2028, 1, 26),
+                    name="Republic Day",
+                    is_closed=True,
+                    version="2028.1",
+                )
+            ],
+            verification_source="NSE Official Holiday Circular 2028",
         )
 
     # Duplicate session_date in import payload -> rejected
@@ -338,6 +390,7 @@ def test_calendar_import_rejects_duplicates_gaps_and_inconsistent_overrides(
             completeness_status="COMPLETE",
             coverage_start_date=date(2027, 1, 1),
             coverage_end_date=date(2027, 12, 31),
+            verification_source="NSE Official Holiday Circular 2027",
         )
 
     # Non-boolean is_closed string in JSON -> rejected instead of bool("false") == True
@@ -351,6 +404,7 @@ def test_calendar_import_rejects_duplicates_gaps_and_inconsistent_overrides(
             completeness_status="COMPLETE",
             coverage_start_date=date(2027, 1, 1),
             coverage_end_date=date(2027, 12, 31),
+            verification_source="NSE Official Holiday Circular 2027",
         )
 
     # HOLIDAY with open_local/close_local -> rejected

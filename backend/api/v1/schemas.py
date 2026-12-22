@@ -91,6 +91,7 @@ class CalendarImportRequest(BaseModel):
     completeness_status: Literal["COMPLETE", "SAMPLE_DEFAULT"] = "COMPLETE"
     coverage_start_date: date
     coverage_end_date: date
+    verification_source: str | None = Field(default=None, max_length=255)
 
 
 class CalendarImportResponse(BaseModel):
@@ -100,6 +101,7 @@ class CalendarImportResponse(BaseModel):
     coverage_start_date: date | None
     coverage_end_date: date | None
     overrides_upserted: int
+    verification_source: str | None = None
 
 
 class IngestMarketDataRequest(BaseModel):
@@ -474,6 +476,9 @@ class CorporateActionRequest(BaseModel):
     ex_date: date
     action_type: Literal["SPLIT", "DIVIDEND"]
     ratio: StrictDecimal
+    source: str = Field(default="manual_user_entry", min_length=1, max_length=128)
+    note: str = Field(default="", max_length=255)
+    is_manual_override: bool = True
 
 
 class RunBacktestRequest(BaseModel):

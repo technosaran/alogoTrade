@@ -15,6 +15,7 @@ from backend.core.config import Settings
 from backend.core.domain import (
     AssetClass,
     FeeBreakdown,
+    MarketCalendarOverride,
     MarketRegion,
     OrderSide,
     OrderStatus,
@@ -64,7 +65,16 @@ def test_concurrent_buy_submissions_cannot_overspend_cash() -> None:
                     completeness_status="COMPLETE",
                     coverage_start_date=date(2026, 1, 1),
                     coverage_end_date=date(2026, 12, 31),
-                    overrides=[],
+                    overrides=[
+                        MarketCalendarOverride(
+                            calendar_code="NSE_CASH",
+                            session_date=date(2026, 1, 26),
+                            name="Republic Day",
+                            is_closed=True,
+                            version="2026.complete",
+                        )
+                    ],
+                    verification_source="NSE 2026 Official Holiday Schedule",
                 )
                 FeeScheduleService().seed_defaults(setup_session)
                 policy = RiskPolicyService().seed_default_policy(setup_session)
@@ -158,7 +168,16 @@ def test_transaction_rollback_leaves_clean_ledger_on_adapter_crash() -> None:
                     completeness_status="COMPLETE",
                     coverage_start_date=date(2026, 1, 1),
                     coverage_end_date=date(2026, 12, 31),
-                    overrides=[],
+                    overrides=[
+                        MarketCalendarOverride(
+                            calendar_code="NSE_CASH",
+                            session_date=date(2026, 1, 26),
+                            name="Republic Day",
+                            is_closed=True,
+                            version="2026.complete",
+                        )
+                    ],
+                    verification_source="NSE 2026 Official Holiday Schedule",
                 )
                 FeeScheduleService().seed_defaults(setup_session)
                 RiskPolicyService().seed_default_policy(setup_session)
@@ -250,7 +269,16 @@ def test_concurrent_partial_fills_and_every_journal_entry_balances() -> None:
                     completeness_status="COMPLETE",
                     coverage_start_date=date(2026, 1, 1),
                     coverage_end_date=date(2026, 12, 31),
-                    overrides=[],
+                    overrides=[
+                        MarketCalendarOverride(
+                            calendar_code="NSE_CASH",
+                            session_date=date(2026, 1, 26),
+                            name="Republic Day",
+                            is_closed=True,
+                            version="2026.complete",
+                        )
+                    ],
+                    verification_source="NSE 2026 Official Holiday Schedule",
                 )
                 FeeScheduleService().seed_defaults(setup_session)
                 policy = RiskPolicyService().seed_default_policy(setup_session)

@@ -766,9 +766,19 @@ def test_exchange_session_annualization_subbar_replay_impact_and_corporate_actio
 
     engine = BacktestingEngine(settings=_settings())
     ca_events = [
-        CorporateActionSpec(ex_date=date(2026, 1, 12), action_type="SPLIT", ratio=Decimal("2")),
         CorporateActionSpec(
-            ex_date=date(2026, 1, 12), action_type="DIVIDEND", ratio=Decimal("2.50")
+            ex_date=date(2026, 1, 12),
+            action_type="SPLIT",
+            ratio=Decimal("2"),
+            source="manual_nse_corporate_action",
+            note="2-for-1 split declared in exchange notice",
+        ),
+        CorporateActionSpec(
+            ex_date=date(2026, 1, 12),
+            action_type="DIVIDEND",
+            ratio=Decimal("2.50"),
+            source="manual_nse_corporate_action",
+            note="Interim dividend Rs 2.50/sh",
         ),
     ]
     run_enh = engine.run_backtest(
@@ -790,6 +800,30 @@ def test_exchange_session_annualization_subbar_replay_impact_and_corporate_actio
     assert run_enh.metrics["reconciliation_diff"] == "0"
     assert run_enh.execution_dataset_id == ds_sub_1h.id
     assert run_enh.volume_impact_bps == Decimal("10")
+    assert run_enh.corporate_actions is not None
+    assert run_enh.corporate_actions[0]["source"] == "manual_nse_corporate_action"
+    assert run_enh.corporate_actions[0]["is_manual_override"] is True
+    assert "Manually supplied corporate-action" in str(
+        run_enh.assumptions["corporate_actions_provenance"]
+    )
+
+    # Reject empty provenance source on manual corporate actions
+    with pytest.raises(DomainValidationError, match="provenance"):
+        engine.run_backtest(
+            db_session,
+            dataset_id=ds_daily.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 2, "slow_period": 4},
+            initial_capital=Decimal("10000"),
+            corporate_actions=[
+                CorporateActionSpec(
+                    ex_date=date(2026, 1, 12),
+                    action_type="DIVIDEND",
+                    ratio=Decimal("1.00"),
+                    source="   ",
+                )
+            ],
+        )
 
     # Verify bit-exact reproduction of corporate_actions + sub-bar replay + volume impact!
     db_session.commit()
@@ -832,3 +866,83 @@ def test_exchange_session_annualization_subbar_replay_impact_and_corporate_actio
             initial_capital=Decimal("10000"),
             corporate_actions=ca_events,
         )
+
+
+def test_subbar_missing_windows_never_fallback_to_primary_ohlc(db_session: Session) -> None:
+    """Missing sub-bars skip execution via MISSING_SUBBARS rather than mixing primary OHLC."""
+    inst = _register_us_stock(db_session, "ORCL")
+    daily_rows = [
+        ("2026-01-02", "100", "101", "99", "100", "10000"),
+        ("2026-01-05", "99", "100", "97", "98", "10000"),
+        ("2026-01-06", "97", "98", "95", "96", "10000"),
+        ("2026-01-07", "96", "97", "94", "95", "10000"),
+        ("2026-01-08", "95", "112", "94", "110", "10000"),  # BUY signal at bar 4 close
+        ("2026-01-09", "112", "122", "111", "120", "10000"),  # NO sub-bars on 2026-01-09!
+        ("2026-01-12", "121", "125", "119", "123", "10000"),  # Sub-bars resume on 2026-01-12
+    ]
+    ds_daily = (
+        HistoricalDatasetService()
+        .import_csv_dataset(
+            db_session,
+            instrument_id=inst.id,
+            timeframe="1d",
+            csv_text="timestamp,open,high,low,close,volume\n"
+            + "\n".join(",".join(r) for r in daily_rows),
+        )
+        .dataset
+    )
+
+    # Provide 1h sub-bars for every day EXCEPT 2026-01-09 (intentionally omitted!)
+    sub_lines = ["timestamp,open,high,low,close,volume"]
+    hours = ["10:00:00", "11:00:00", "12:00:00", "13:00:00", "14:00:00", "15:00:00", "16:00:00"]
+    for d_str, o, h, low_p, c, vol in daily_rows:
+        if d_str == "2026-01-09":
+            continue
+        per_v = str(int(vol) // len(hours))
+        for hr_t in hours:
+            sub_lines.append(f"{d_str}T{hr_t}-05:00,{o},{h},{low_p},{c},{per_v}")
+
+    ds_sub_gapped = (
+        HistoricalDatasetService()
+        .import_csv_dataset(
+            db_session,
+            instrument_id=inst.id,
+            timeframe="1h",
+            csv_text="\n".join(sub_lines),
+        )
+        .dataset
+    )
+
+    engine = BacktestingEngine(settings=_settings())
+    # Strict REJECT_INCOMPLETE must reject the missing 2026-01-09 sub-bar window upfront
+    with pytest.raises(DomainValidationError, match="missing sub-bars"):
+        engine.run_backtest(
+            db_session,
+            dataset_id=ds_daily.id,
+            execution_dataset_id=ds_sub_gapped.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 2, "slow_period": 4},
+            initial_capital=Decimal("10000"),
+            gap_policy="REJECT_INCOMPLETE",
+        )
+
+    # ALLOW_GAPS_EXPLICIT skips 2026-01-09 via MISSING_SUBBARS and fills ONLY when sub-bars resume!
+    run_gap = engine.run_backtest(
+        db_session,
+        dataset_id=ds_daily.id,
+        execution_dataset_id=ds_sub_gapped.id,
+        strategy_id="sma_crossover",
+        strategy_params={"fast_period": 2, "slow_period": 4, "allocation_pct": "0.50"},
+        initial_capital=Decimal("10000"),
+        slippage_bps=Decimal("0"),
+        max_participation_rate=Decimal("1.0"),
+        gap_policy="ALLOW_GAPS_EXPLICIT",
+    )
+    assert run_gap.assumptions["subbar_primary_fallback_disabled"] is True
+    assert run_gap.assumptions["missing_subbar_windows_skipped"] == 1
+    orders = engine.list_orders(db_session, run_gap.id)
+    assert [o.status for o in orders] == ["MISSING_SUBBARS", "FILLED"]
+    assert orders[0].execution_bar_index == 5
+    # Executed on 2026-01-12 sub-bar (index 6 open=121), NOT 2026-01-09 primary bar (open=112)!
+    assert orders[1].execution_bar_index == 6
+    assert orders[1].fill_price == Decimal("121.00000000")

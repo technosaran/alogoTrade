@@ -283,6 +283,7 @@ export function importCalendarSchedule(
     completeness_status: "COMPLETE" | "SAMPLE_DEFAULT";
     coverage_start_date: string;
     coverage_end_date: string;
+    verification_source: string;
   },
 ): Promise<
   BackendCheckResult<{
@@ -292,6 +293,7 @@ export function importCalendarSchedule(
     coverage_start_date: string | null;
     coverage_end_date: string | null;
     overrides_upserted: number;
+    verification_source?: string | null;
   }>
 > {
   return requestEndpoint(`/api/v1/calendars/${calendarCode}/import`, {
