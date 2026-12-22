@@ -64,13 +64,12 @@ def _paper_settings(**overrides: object) -> Settings:
     return Settings(**defaults)  # type: ignore[arg-type]
 
 
-def _verify_calendar_for_test(
+def _seed_attested_calendar_for_test(
     session: Session,
     calendar_code: str,
     *,
     holiday_date: date = date(2026, 1, 26),
     holiday_name: str = "Republic Day",
-    expires_at: datetime | None = None,
 ) -> None:
     cal_svc = MarketCalendarService()
     cal_svc.seed_defaults(session)
@@ -78,7 +77,7 @@ def _verify_calendar_for_test(
     cal_svc.import_calendar_schedule(
         session,
         calendar_code=calendar_code,
-        version="2026.verified",
+        version="2026.attested",
         coverage_start_date=date(2026, 1, 1),
         coverage_end_date=date(2026, 12, 31),
         overrides=[
@@ -87,27 +86,13 @@ def _verify_calendar_for_test(
                 session_date=holiday_date,
                 name=holiday_name,
                 is_closed=True,
-                version="2026.verified",
+                version="2026.attested",
             )
         ],
         source_name=f"{calendar_code} 2026 Official Holiday Schedule",
         document_reference=f"{calendar_code}-2026-CIRC",
         source_document_checksum=digest,
         actor="test-setup",
-    )
-    cal_svc.verify_calendar(
-        session,
-        calendar_code=calendar_code,
-        expected_version="2026.verified",
-        coverage_start_date=date(2026, 1, 1),
-        coverage_end_date=date(2026, 12, 31),
-        verification_method="OFFICIAL_DOCUMENT_CHECKSUM",
-        source_name=f"{calendar_code} 2026 Official Holiday Schedule",
-        document_reference=f"{calendar_code}-2026-CIRC",
-        source_document_checksum=digest,
-        verified_by="test-verifier",
-        reason="Verified 2026 schedule against official document checksum",
-        verification_expires_at=expires_at,
     )
 
 
@@ -125,7 +110,7 @@ def _seed_reliance_with_bar(
     reporting_timezone: str = "Asia/Kolkata",
 ) -> tuple[object, object]:
     if complete_calendar:
-        _verify_calendar_for_test(session, "NSE_CASH")
+        _seed_attested_calendar_for_test(session, "NSE_CASH")
     inst_svc = InstrumentService()
     inst = inst_svc.register_instrument(
         session,
@@ -224,7 +209,7 @@ def test_partial_fill_cancel_idempotency_and_fee_presets(db_session: Session) ->
         max_position_pct=Decimal("0.50"),
         max_daily_loss=Decimal("25000"),
         max_open_orders=10,
-        enforce_market_hours=True,
+        enforce_market_hours=False,
     )
 
     oms = OrderManagementService(settings=_paper_settings())
@@ -299,6 +284,14 @@ def test_partial_fill_cancel_idempotency_and_fee_presets(db_session: Session) ->
 def test_resting_limit_order_and_stale_bar_never_fabricate_fills(db_session: Session) -> None:
     """Unfilled limit orders and stale bars stay ACKNOWLEDGED without fabricated fills."""
     inst, account = _seed_reliance_with_bar(db_session, bar_dt="2026-07-06T05:25:00Z")
+    RiskPolicyService().update_active_policy(
+        db_session,
+        max_order_notional=Decimal("100000"),
+        max_position_pct=Decimal("0.50"),
+        max_daily_loss=Decimal("25000"),
+        max_open_orders=10,
+        enforce_market_hours=False,
+    )
     oms = OrderManagementService(settings=_paper_settings())
 
     # Bar low is 2480 -> BUY LIMIT at 2450 cannot fill
@@ -347,7 +340,7 @@ def test_stop_stop_limit_and_gap_fill_mechanics(db_session: Session) -> None:
         max_position_pct=Decimal("0.90"),
         max_daily_loss=Decimal("25000"),
         max_open_orders=20,
-        enforce_market_hours=True,
+        enforce_market_hours=False,
     )
     oms = OrderManagementService(settings=_paper_settings(PAPER_SLIPPAGE_BPS=Decimal("10")))
     eval_ts = datetime(2026, 7, 6, 5, 30, tzinfo=UTC)
@@ -496,6 +489,14 @@ def test_future_bar_and_eod_as_intraday_are_rejected(db_session: Session) -> Non
     # Ingest a future bar (09:50Z when evaluation is 05:30Z)
     inst, account = _seed_reliance_with_bar(
         db_session, bar_dt="2026-07-06T09:50:00Z", timeframe="1m"
+    )
+    RiskPolicyService().update_active_policy(
+        db_session,
+        max_order_notional=Decimal("100000"),
+        max_position_pct=Decimal("0.50"),
+        max_daily_loss=Decimal("25000"),
+        max_open_orders=10,
+        enforce_market_hours=False,
     )
     oms = OrderManagementService(settings=_paper_settings())
     eval_ts = datetime(2026, 7, 6, 5, 30, tzinfo=UTC)
@@ -776,7 +777,7 @@ def test_fee_schedule_validation_checks_region_exchange_and_segment(db_session: 
 def test_sample_default_user_attested_and_invalid_verified_calendars_fail_closed(
     db_session: Session,
 ) -> None:
-    """SAMPLE_DEFAULT, USER_ATTESTED, unverified, expired, and uncovered calendars fail closed."""
+    """SAMPLE_DEFAULT, USER_ATTESTED (even w/ checksum), & forged VERIFIED fail closed."""
     from backend.storage.models.calendars import TradingCalendarModel
 
     inst, account = _seed_reliance_with_bar(
@@ -802,7 +803,7 @@ def test_sample_default_user_attested_and_invalid_verified_calendars_fail_closed
     assert "sample_default" in (sample_res.order.rejection_reason or "").lower()
     spy_adapter.submit_order.assert_not_called()
 
-    # 2. Manual import (USER_ATTESTED) also fails closed when VERIFIED coverage is required
+    # 2. Manual import (USER_ATTESTED) with URL + checksum STILL fails closed!
     MarketCalendarService().import_calendar_schedule(
         db_session,
         calendar_code="NSE_CASH",
@@ -820,6 +821,8 @@ def test_sample_default_user_attested_and_invalid_verified_calendars_fail_closed
         ],
         source_name="NSE 2026 Official Holiday Schedule",
         source_url="https://www.nseindia.com/holidays",
+        document_reference="NSE-2026-CIRC",
+        source_document_checksum="a" * 64,
     )
     attested_res = oms.submit_order(
         db_session,
@@ -835,10 +838,12 @@ def test_sample_default_user_attested_and_invalid_verified_calendars_fail_closed
     assert "user_attested" in (attested_res.order.rejection_reason or "").lower()
     spy_adapter.submit_order.assert_not_called()
 
-    # 3. Tampered VERIFIED status without valid evidence (missing checksum/verified_at) fails closed
+    # 3. Direct DB tamper to VERIFIED with caller-like metadata STILL fails closed
     cal_row = db_session.get(TradingCalendarModel, "NSE_CASH")
     assert cal_row is not None
     cal_row.verification_status = "VERIFIED"
+    cal_row.verification_method = "OFFICIAL_DOCUMENT_CHECKSUM"
+    cal_row.verified_at = datetime.now(UTC)
     db_session.flush()
     tampered_res = oms.submit_order(
         db_session,
@@ -851,35 +856,13 @@ def test_sample_default_user_attested_and_invalid_verified_calendars_fail_closed
         as_of_utc=datetime(2026, 7, 6, 5, 30, tzinfo=UTC),
     )
     assert tampered_res.order.status == OrderStatus.RISK_REJECTED.value
-    assert "evidence" in (tampered_res.order.rejection_reason or "").lower()
+    assert (
+        "no independent automated exchange verification provider"
+        in (tampered_res.order.rejection_reason or "").lower()
+    )
     spy_adapter.submit_order.assert_not_called()
 
-    # 4. Expired VERIFIED evidence fails closed after verification_expires_at
-    _verify_calendar_for_test(
-        db_session,
-        "NSE_CASH",
-        expires_at=datetime.now(UTC) + timedelta(seconds=60),
-    )
-    cal_row = db_session.get(TradingCalendarModel, "NSE_CASH")
-    assert cal_row is not None
-    cal_row.verification_expires_at = datetime(2026, 7, 5, 0, 0, tzinfo=UTC)
-    db_session.flush()
-    expired_res = oms.submit_order(
-        db_session,
-        account_id=account.id,  # type: ignore[attr-defined]
-        instrument_id=inst.id,  # type: ignore[attr-defined]
-        idempotency_key="expired-verified-rej-1",
-        side=OrderSide.BUY,
-        order_type=OrderType.MARKET,
-        quantity=Decimal("2"),
-        as_of_utc=datetime(2026, 7, 6, 5, 30, tzinfo=UTC),
-    )
-    assert expired_res.order.status == OrderStatus.RISK_REJECTED.value
-    assert "expired" in (expired_res.order.rejection_reason or "").lower()
-    spy_adapter.submit_order.assert_not_called()
-
-    # 5. Valid non-expired VERIFIED 2026 calendar passes within coverage, fails closed for 2027
-    _verify_calendar_for_test(db_session, "NSE_CASH", expires_at=None)
+    # 4. Uncovered 2027 date fails closed
     uncovered_res = oms.submit_order(
         db_session,
         account_id=account.id,  # type: ignore[attr-defined]
@@ -894,17 +877,26 @@ def test_sample_default_user_attested_and_invalid_verified_calendars_fail_closed
     assert "unknown" in (uncovered_res.order.rejection_reason or "").lower()
     spy_adapter.submit_order.assert_not_called()
 
-    valid_res = oms.submit_order(
+    # 5. Explicit policy opt-out (enforce_market_hours=False) allows local paper execution
+    RiskPolicyService().update_active_policy(
+        db_session,
+        max_order_notional=Decimal("100000"),
+        max_position_pct=Decimal("0.50"),
+        max_daily_loss=Decimal("25000"),
+        max_open_orders=10,
+        enforce_market_hours=False,
+    )
+    paper_res = oms.submit_order(
         db_session,
         account_id=account.id,  # type: ignore[attr-defined]
         instrument_id=inst.id,  # type: ignore[attr-defined]
-        idempotency_key="verified-2026-pass-1",
+        idempotency_key="explicit-paper-optout-1",
         side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=Decimal("2"),
         as_of_utc=datetime(2026, 7, 6, 5, 30, tzinfo=UTC),
     )
-    assert valid_res.order.status == OrderStatus.FILLED.value
+    assert paper_res.order.status == OrderStatus.FILLED.value
     spy_adapter.submit_order.assert_called_once()
 
 
@@ -926,7 +918,7 @@ def test_ambiguous_ohlc_intrabar_ordering_and_reproducible_fills(db_session: Ses
         max_position_pct=Decimal("0.90"),
         max_daily_loss=Decimal("25000"),
         max_open_orders=20,
-        enforce_market_hours=True,
+        enforce_market_hours=False,
     )
     eval_ts = datetime(2026, 7, 6, 5, 30, tzinfo=UTC)
     adapter = PaperExecutionAdapter(_paper_settings(PAPER_SLIPPAGE_BPS=Decimal("10")))
@@ -1113,13 +1105,13 @@ def test_account_daily_loss_across_multi_timezone_instruments_and_exact_once_acc
         )
     )
     db_session.flush()
-    _verify_calendar_for_test(
+    _seed_attested_calendar_for_test(
         db_session,
         "LSE_USD",
         holiday_date=date(2026, 12, 25),
         holiday_name="Christmas Day",
     )
-    _verify_calendar_for_test(
+    _seed_attested_calendar_for_test(
         db_session,
         "NASDAQ_CASH",
         holiday_date=date(2026, 12, 25),

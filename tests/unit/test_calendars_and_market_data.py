@@ -213,9 +213,12 @@ def test_csv_rejects_invalid_ohlcv_and_stooq_sets_delay_metadata(db_session: Ses
 
 
 def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> None:
-    """2027+ dates fail closed; manual import is USER_ATTESTED; only verified workflow passes."""
+    """2027+ dates fail closed; manual imports remain USER_ATTESTED and cannot self-verify."""
+    from backend.storage.models.calendars import TradingCalendarModel
+
     cal_svc = MarketCalendarService()
     cal_svc.seed_defaults(db_session)
+    assert not hasattr(cal_svc, "verify_calendar")
 
     # 2026 baseline is SAMPLE_DEFAULT and fails when require_verified_coverage=True
     incomplete = cal_svc.evaluate_session(
@@ -236,7 +239,7 @@ def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> N
     assert unknown_2027.is_open is False
     assert unknown_2027.coverage_known is False
 
-    # Import manual 2027 schedule (even with URL + checksum) -> strictly USER_ATTESTED!
+    # Import manual 2027 schedule (even with URL + SHA-256 checksum) -> strictly USER_ATTESTED!
     sample_digest = "b" * 64
     summary = cal_svc.import_overrides_from_payload(
         db_session,
@@ -266,7 +269,7 @@ def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> N
     assert summary.previous_status == "SAMPLE_DEFAULT"
     assert summary.source_document_checksum == sample_digest
 
-    # USER_ATTESTED still fails when require_verified_coverage=True
+    # USER_ATTESTED is strictly refused when require_verified_coverage=True
     attested_blocked = cal_svc.evaluate_session(
         db_session,
         "NSE_CASH",
@@ -277,38 +280,20 @@ def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> N
     assert attested_blocked.verification_status == "USER_ATTESTED"
     assert "USER_ATTESTED" in attested_blocked.reason
 
-    # Verify via explicitly supported document-checksum workflow -> grants VERIFIED
-    ver_summary = cal_svc.verify_calendar(
-        db_session,
-        calendar_code="NSE_CASH",
-        expected_version="2027.1",
-        coverage_start_date=date(2027, 1, 1),
-        coverage_end_date=date(2027, 12, 31),
-        verification_method="OFFICIAL_DOCUMENT_CHECKSUM",
-        source_name="NSE Official Holiday Circular 2027",
-        source_url="https://www.nseindia.com/resources/exchange-communication-holidays",
-        document_reference="NSE/CMTR/2027-01",
-        source_document_checksum=sample_digest,
-        verified_by="compliance-reviewer",
-        reason="Verified overrides against SHA-256 of official NSE circular PDF",
-    )
-    assert ver_summary.verification_status == "VERIFIED"
-    assert ver_summary.previous_status == "USER_ATTESTED"
-
-    # Verification history records full audit trail (seed -> USER_ATTESTED -> VERIFIED)
+    # Verification history records seed -> USER_ATTESTED with full provenance
     history = cal_svc.list_verification_history(db_session, "NSE_CASH")
-    assert [h.new_status for h in history[:2]] == ["VERIFIED", "USER_ATTESTED"]
+    assert history[0].new_status == "USER_ATTESTED"
+    assert history[0].source_document_checksum == sample_digest
 
-    # Now 2027-01-04 open & require_verified_coverage=True passes
+    # Non-enforcing evaluation accurately reflects imported 2027 regular hours & overrides
     open_2027 = cal_svc.evaluate_session(
         db_session,
         "NSE_CASH",
         datetime(2027, 1, 4, 4, 0, tzinfo=UTC),
-        require_verified_coverage=True,
     )
     assert open_2027.is_open is True
     assert open_2027.coverage_known is True
-    assert open_2027.verification_status == "VERIFIED"
+    assert open_2027.verification_status == "USER_ATTESTED"
 
     # Emergency closure blocks trading
     emerg = cal_svc.evaluate_session(
@@ -333,7 +318,23 @@ def test_calendar_fail_closed_coverage_and_2027_import(db_session: Session) -> N
         is False
     )
 
-    # Manual override edit invalidates prior VERIFIED status -> USER_ATTESTED
+    # Even if a DB row is tampered to VERIFIED with caller-like metadata, Phase 2 refuses it
+    cal_row = db_session.get(TradingCalendarModel, "NSE_CASH")
+    assert cal_row is not None
+    cal_row.verification_status = "VERIFIED"
+    cal_row.verification_method = "OFFICIAL_DOCUMENT_CHECKSUM"
+    cal_row.verified_at = datetime.now(UTC)
+    db_session.flush()
+    forged = cal_svc.evaluate_session(
+        db_session,
+        "NSE_CASH",
+        datetime(2027, 1, 4, 4, 0, tzinfo=UTC),
+        require_verified_coverage=True,
+    )
+    assert forged.is_open is False
+    assert "no independent automated exchange verification provider" in forged.reason.lower()
+
+    # Manual override edit invalidates any VERIFIED status back to USER_ATTESTED + history
     cal_svc.upsert_override(
         db_session,
         MarketCalendarOverride(

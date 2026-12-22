@@ -378,29 +378,6 @@ describe("ResearchWorkspace", () => {
             status_change_reason: "Manual import",
             updated_at: "2026-12-22T00:00:00Z",
           },
-          {
-            code: "NYSE_CASH",
-            exchange: "NYSE",
-            timezone: "America/New_York",
-            session_open_local: "09:30:00",
-            session_close_local: "16:00:00",
-            version: "2027.1",
-            coverage_start_date: "2027-01-01",
-            coverage_end_date: "2027-12-31",
-            verification_status: "VERIFIED",
-            source_name: "Official NYSE Calendar Notice 2027",
-            source_url: "https://example.org/nyse-2027",
-            document_reference: "NYSE-2027-CAL",
-            source_document_checksum: "a".repeat(64),
-            verification_method: "OFFICIAL_DOCUMENT_CHECKSUM",
-            verified_at: "2026-12-22T01:00:00Z",
-            verification_expires_at: null,
-            imported_at: "2026-12-22T00:30:00Z",
-            imported_by: "operator",
-            verified_by: "verifier",
-            status_change_reason: "Checksum matched",
-            updated_at: "2026-12-22T01:00:00Z",
-          },
         ]);
       }
       if (url.includes("/research/backtests")) {
@@ -423,9 +400,9 @@ describe("ResearchWorkspace", () => {
       expect(screen.getAllByText("5250.5").length).toBeGreaterThanOrEqual(3);
       expect(screen.getByText("SAMPLE_DEFAULT")).toBeInTheDocument();
       expect(screen.getByText("USER_ATTESTED (Manual)")).toBeInTheDocument();
-      expect(screen.getByText("VERIFIED")).toBeInTheDocument();
+      expect(screen.queryByText("VERIFIED")).not.toBeInTheDocument();
       expect(screen.getByText(/bundled sample default only/i)).toBeInTheDocument();
-      expect(screen.getByText(/manual user-attested schedule requires/i)).toBeInTheDocument();
+      expect(screen.getByText(/manual user-attested schedule only/i)).toBeInTheDocument();
       expect(screen.queryByRole("option", { name: /VERIFIED/i })).not.toBeInTheDocument();
     });
 

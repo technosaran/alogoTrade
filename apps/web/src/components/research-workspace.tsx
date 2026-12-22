@@ -544,7 +544,7 @@ export function ResearchWorkspace() {
                           Cannot satisfy VERIFIED market-hours enforcement:{" "}
                           {cal.verification_status === "SAMPLE_DEFAULT"
                             ? "bundled sample default only (unverified beyond baseline holidays)."
-                            : "manual user-attested schedule requires recorded document verification."}
+                            : "manual user-attested schedule only (no independent exchange verification provider exists in Phase 2)."}
                         </p>
                       ) : null}
                     </li>

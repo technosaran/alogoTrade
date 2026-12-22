@@ -13,8 +13,6 @@ from backend.api.v1.schemas import (
     CalendarStatusResponse,
     CalendarSummaryResponse,
     CalendarVerificationHistoryResponse,
-    CalendarVerifyRequest,
-    CalendarVerifyResponse,
 )
 from backend.core.domain import MarketCalendarOverride
 from backend.core.responses import ApiResponse, build_success_response
@@ -281,76 +279,10 @@ def import_calendar_overrides(
             reason=summary.reason,
             is_verified=False,
             verification_note=(
-                "Manual calendar imports record USER_ATTESTED provenance and cannot satisfy "
-                "VERIFIED market-hours enforcement without recorded verification evidence."
+                "Manual calendar imports record USER_ATTESTED provenance and are refused by "
+                "VERIFIED market-hours enforcement because no automated independent exchange "
+                "calendar verification provider is implemented in Phase 2."
             ),
-        ),
-        request_id=request_id,
-        version=settings.APP_VERSION,
-    )
-
-
-@router.post("/{code}/verify", response_model=ApiResponse[CalendarVerifyResponse])
-def verify_calendar_schedule(
-    code: str,
-    body: CalendarVerifyRequest,
-    session: DbSession,
-    settings: AppSettings,
-    request_id: RequestId,
-) -> ApiResponse[CalendarVerifyResponse]:
-    """Complete the supported evidence-based verification workflow for a calendar."""
-    svc = MarketCalendarService()
-    svc.seed_defaults(session)
-    summary = svc.verify_calendar(
-        session,
-        calendar_code=code.upper(),
-        expected_version=body.expected_version,
-        coverage_start_date=body.coverage_start_date,
-        coverage_end_date=body.coverage_end_date,
-        verification_method=body.verification_method,
-        source_name=body.source_name,
-        source_document_checksum=body.source_document_checksum,
-        source_url=body.source_url,
-        document_reference=body.document_reference,
-        verified_by=body.verified_by,
-        reason=body.reason,
-        verification_expires_at=body.verification_expires_at,
-    )
-    AuditService().record(
-        session,
-        request_id=request_id,
-        event_type="CALENDAR_VERIFIED",
-        entity_type="trading_calendar",
-        entity_id=summary.calendar_code,
-        actor=summary.verified_by,
-        payload={
-            "version": summary.version,
-            "previous_status": summary.previous_status,
-            "verification_status": summary.verification_status,
-            "verification_method": summary.verification_method,
-            "source_name": summary.source_name,
-            "source_document_checksum": summary.source_document_checksum,
-            "document_reference": summary.document_reference,
-            "source_url": summary.source_url,
-        },
-    )
-    return build_success_response(
-        data=CalendarVerifyResponse(
-            calendar_code=summary.calendar_code,
-            version=summary.version,
-            previous_status=summary.previous_status,
-            verification_status=summary.verification_status,
-            coverage_start_date=summary.coverage_start_date,
-            coverage_end_date=summary.coverage_end_date,
-            source_name=summary.source_name,
-            source_url=summary.source_url,
-            document_reference=summary.document_reference,
-            source_document_checksum=summary.source_document_checksum,
-            verification_method=summary.verification_method,
-            verified_at=summary.verified_at,
-            verification_expires_at=summary.verification_expires_at,
-            verified_by=summary.verified_by,
-            reason=summary.reason,
         ),
         request_id=request_id,
         version=settings.APP_VERSION,

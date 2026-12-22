@@ -42,7 +42,7 @@ For each chronological bar `bar[t]`:
 - **OHLC Path Ambiguity When Single-Timeframe Only:** When no lower-timeframe `execution_dataset_id` is supplied, OHLCV bars reveal only Open, High, Low, Close, and Volume; ambiguous `STOP_LIMIT` paths fail closed (`AMBIGUOUS_PATH`) rather than guessing optimistic intrabar ordering.
 - **Volume Participation Approximation:** Without Level-2 order-book depth feeds, fills are capped at `bar.volume * max_participation_rate` with optional linear `volume_impact_bps` impact.
 - **Long-Only 1x Exposure Boundary:** Phase 2 intentionally disables short selling and margin/leverage per architecture safety rules (`1x` cash-settled long-only).
-- **No Unverified Holiday Fabrication:** Default seeded calendars (`SAMPLE_DEFAULT`) contain 2026 baseline holidays only (no official exchange holiday schedule is bundled unless independently sourced and verified). Manual imports (`POST /api/v1/calendars/{code}/import`) always remain `USER_ATTESTED`; only `POST /api/v1/calendars/{code}/verify` with recorded SHA-256 document evidence grants `VERIFIED`.
+- **No Unverified Holiday Fabrication:** Default seeded calendars (`SAMPLE_DEFAULT`) contain 2026 baseline holidays only (no official exchange holiday schedule is bundled unless independently sourced and verified). Manual imports (`POST /api/v1/calendars/{code}/import`) always remain `USER_ATTESTED`; caller-supplied checksums or URLs cannot grant `VERIFIED` status in Phase 2.
 
 ## Testing Guide (Phase 2)
 

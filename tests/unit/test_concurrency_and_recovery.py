@@ -35,14 +35,14 @@ from backend.storage.base import Base
 from backend.storage.models.orders_and_audit import OrderModel
 
 
-def _import_and_verify_nse_2026(session: Session) -> None:
+def _seed_attested_nse_2026(session: Session) -> None:
     cal_svc = MarketCalendarService()
     cal_svc.seed_defaults(session)
     digest = "c" * 64
     cal_svc.import_calendar_schedule(
         session,
         calendar_code="NSE_CASH",
-        version="2026.verified",
+        version="2026.attested",
         coverage_start_date=date(2026, 1, 1),
         coverage_end_date=date(2026, 12, 31),
         overrides=[
@@ -51,26 +51,13 @@ def _import_and_verify_nse_2026(session: Session) -> None:
                 session_date=date(2026, 1, 26),
                 name="Republic Day",
                 is_closed=True,
-                version="2026.verified",
+                version="2026.attested",
             )
         ],
         source_name="NSE 2026 Official Holiday Schedule",
         document_reference="NSE/CAL/2026",
         source_document_checksum=digest,
         actor="test-setup",
-    )
-    cal_svc.verify_calendar(
-        session,
-        calendar_code="NSE_CASH",
-        expected_version="2026.verified",
-        coverage_start_date=date(2026, 1, 1),
-        coverage_end_date=date(2026, 12, 31),
-        verification_method="OFFICIAL_DOCUMENT_CHECKSUM",
-        source_name="NSE 2026 Official Holiday Schedule",
-        document_reference="NSE/CAL/2026",
-        source_document_checksum=digest,
-        verified_by="test-verifier",
-        reason="Verified 2026 NSE calendar fixture",
     )
 
 
@@ -95,11 +82,12 @@ def test_concurrent_buy_submissions_cannot_overspend_cash() -> None:
             session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
             with session_factory() as setup_session:
-                _import_and_verify_nse_2026(setup_session)
+                _seed_attested_nse_2026(setup_session)
                 FeeScheduleService().seed_defaults(setup_session)
                 policy = RiskPolicyService().seed_default_policy(setup_session)
                 policy.max_order_notional = Decimal("50000")
                 policy.max_position_pct = Decimal("1.0")
+                policy.enforce_market_hours = False
                 inst_svc = InstrumentService()
                 inst = inst_svc.register_instrument(
                     setup_session,
@@ -179,9 +167,10 @@ def test_transaction_rollback_leaves_clean_ledger_on_adapter_crash() -> None:
             session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
             with session_factory() as setup_session:
-                _import_and_verify_nse_2026(setup_session)
+                _seed_attested_nse_2026(setup_session)
                 FeeScheduleService().seed_defaults(setup_session)
-                RiskPolicyService().seed_default_policy(setup_session)
+                rb_policy = RiskPolicyService().seed_default_policy(setup_session)
+                rb_policy.enforce_market_hours = False
                 inst_svc = InstrumentService()
                 inst = inst_svc.register_instrument(
                     setup_session,
@@ -261,11 +250,12 @@ def test_concurrent_partial_fills_and_every_journal_entry_balances() -> None:
             session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
             with session_factory() as setup_session:
-                _import_and_verify_nse_2026(setup_session)
+                _seed_attested_nse_2026(setup_session)
                 FeeScheduleService().seed_defaults(setup_session)
                 policy = RiskPolicyService().seed_default_policy(setup_session)
                 policy.max_order_notional = Decimal("50000")
                 policy.max_position_pct = Decimal("1.0")
+                policy.enforce_market_hours = False
                 inst_svc = InstrumentService()
                 inst = inst_svc.register_instrument(
                     setup_session,

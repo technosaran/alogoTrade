@@ -25,7 +25,9 @@ VALID_VERIFICATION_STATUSES: frozenset[str] = frozenset(
     {"SAMPLE_DEFAULT", "USER_ATTESTED", "VERIFIED"}
 )
 MANUAL_IMPORT_ALLOWED_STATUSES: frozenset[str] = frozenset({"USER_ATTESTED", "SAMPLE_DEFAULT"})
-SUPPORTED_VERIFICATION_METHODS: frozenset[str] = frozenset({"OFFICIAL_DOCUMENT_CHECKSUM"})
+# Phase 2 does not integrate a paid or authenticated automated exchange calendar
+# verification feed; caller-supplied checksums/URLs cannot grant VERIFIED status.
+SUPPORTED_VERIFICATION_METHODS: frozenset[str] = frozenset()
 
 _UNVERIFIED_CALENDAR_SOURCES: frozenset[str] = frozenset(
     {
@@ -227,27 +229,6 @@ class CalendarImportSummary:
     verification_method: str | None
     imported_at: datetime
     imported_by: str
-    reason: str
-
-
-@dataclass(frozen=True, slots=True)
-class CalendarVerificationSummary:
-    """Result of completing an explicitly supported calendar verification workflow."""
-
-    calendar_code: str
-    version: str
-    previous_status: str
-    verification_status: str
-    coverage_start_date: date
-    coverage_end_date: date
-    source_name: str
-    source_url: str | None
-    document_reference: str | None
-    source_document_checksum: str
-    verification_method: str
-    verified_at: datetime
-    verification_expires_at: datetime | None
-    verified_by: str
     reason: str
 
 
@@ -893,157 +874,6 @@ class MarketCalendarService:
             verification_source=verification_source,
         )
 
-    def verify_calendar(
-        self,
-        session: Session,
-        *,
-        calendar_code: str,
-        expected_version: str,
-        coverage_start_date: date,
-        coverage_end_date: date,
-        verification_method: str,
-        source_name: str,
-        source_document_checksum: str,
-        verified_by: str,
-        reason: str,
-        source_url: str | None = None,
-        document_reference: str | None = None,
-        verification_expires_at: datetime | None = None,
-    ) -> CalendarVerificationSummary:
-        """Grant VERIFIED status only via supported workflow with recorded document evidence."""
-        cal = self.get_calendar(session, calendar_code)
-        if cal.verification_status not in {"USER_ATTESTED", "VERIFIED"}:
-            raise DomainValidationError(
-                f"Cannot verify '{cal.code}' while status is '{cal.verification_status}'. "
-                "Import a complete holiday/session schedule first so it becomes 'USER_ATTESTED'."
-            )
-
-        clean_method = verification_method.strip().upper()
-        if clean_method not in SUPPORTED_VERIFICATION_METHODS:
-            raise DomainValidationError(
-                f"Unsupported verification_method '{verification_method}'; "
-                f"supported methods: {sorted(SUPPORTED_VERIFICATION_METHODS)}."
-            )
-
-        clean_version = expected_version.strip()
-        if clean_version != cal.version:
-            raise DomainValidationError(
-                f"Verification version mismatch for '{cal.code}': expected '{cal.version}', "
-                f"got '{clean_version}'."
-            )
-        if coverage_start_date > coverage_end_date:
-            raise DomainValidationError("coverage_start_date cannot exceed coverage_end_date.")
-        if (
-            cal.coverage_start_date != coverage_start_date
-            or cal.coverage_end_date != coverage_end_date
-        ):
-            raise DomainValidationError(
-                f"Verification coverage [{coverage_start_date}, {coverage_end_date}] must match "
-                f"calendar declared coverage [{cal.coverage_start_date}, {cal.coverage_end_date}]."
-            )
-
-        override_count = int(
-            session.execute(
-                select(func.count(CalendarOverrideModel.id)).where(
-                    CalendarOverrideModel.calendar_code == cal.code
-                )
-            ).scalar_one()
-        )
-        if override_count < 1:
-            raise DomainValidationError(
-                f"Cannot verify calendar '{cal.code}' with zero persisted "
-                "holiday/session overrides."
-            )
-
-        clean_source = source_name.strip()
-        if len(clean_source) < 3 or clean_source.lower() in _UNVERIFIED_CALENDAR_SOURCES:
-            raise DomainValidationError(
-                "Verification requires an identifiable official source_name."
-            )
-        clean_checksum = validate_sha256_checksum(source_document_checksum)
-        if clean_checksum is None:
-            raise DomainValidationError(
-                "Verification requires a 64-character SHA-256 source_document_checksum."
-            )
-        clean_url = validate_source_url(source_url)
-        clean_doc_ref = (document_reference or "").strip() or None
-        if clean_url is None and clean_doc_ref is None:
-            raise DomainValidationError(
-                "Verification requires at least one of document_reference or valid source_url."
-            )
-        clean_actor = verified_by.strip()
-        if len(clean_actor) < 3 or clean_actor.lower() in _UNVERIFIED_CALENDAR_SOURCES:
-            raise DomainValidationError(
-                "verified_by must identify the verifying operator or verification runner."
-            )
-        clean_reason = reason.strip()
-        if len(clean_reason) < 5:
-            raise DomainValidationError("Verification reason must be at least 5 characters.")
-
-        now_utc = datetime.now(UTC)
-        exp_utc: datetime | None = None
-        if verification_expires_at is not None:
-            if verification_expires_at.tzinfo is None:
-                raise DomainValidationError(
-                    "verification_expires_at must be a timezone-aware timestamp."
-                )
-            exp_utc = verification_expires_at.astimezone(UTC)
-            if exp_utc <= now_utc:
-                raise DomainValidationError("verification_expires_at must be in the future.")
-
-        prev_status = cal.verification_status
-        cal.verification_status = "VERIFIED"
-        cal.source_name = clean_source
-        cal.source_url = clean_url
-        cal.document_reference = clean_doc_ref
-        cal.source_document_checksum = clean_checksum
-        cal.verification_method = clean_method
-        cal.verified_at = now_utc
-        cal.verification_expires_at = exp_utc
-        cal.verified_by = clean_actor
-        cal.status_change_reason = clean_reason
-        cal.updated_at = now_utc
-
-        session.add(
-            CalendarVerificationHistoryModel(
-                calendar_code=cal.code,
-                calendar_version=cal.version,
-                previous_status=prev_status,
-                new_status="VERIFIED",
-                coverage_start_date=cal.coverage_start_date,
-                coverage_end_date=cal.coverage_end_date,
-                source_name=clean_source,
-                source_url=clean_url,
-                document_reference=clean_doc_ref,
-                source_document_checksum=clean_checksum,
-                verification_method=clean_method,
-                actor=clean_actor,
-                reason=clean_reason,
-                imported_at=cal.imported_at,
-                verified_at=now_utc,
-                verification_expires_at=exp_utc,
-                recorded_at=now_utc,
-            )
-        )
-        session.flush()
-        return CalendarVerificationSummary(
-            calendar_code=cal.code,
-            version=cal.version,
-            previous_status=prev_status,
-            verification_status="VERIFIED",
-            coverage_start_date=coverage_start_date,
-            coverage_end_date=coverage_end_date,
-            source_name=clean_source,
-            source_url=clean_url,
-            document_reference=clean_doc_ref,
-            source_document_checksum=clean_checksum,
-            verification_method=clean_method,
-            verified_at=now_utc,
-            verification_expires_at=exp_utc,
-            verified_by=clean_actor,
-            reason=clean_reason,
-        )
-
     def check_verified_evidence(
         self,
         session: Session,
@@ -1051,7 +881,7 @@ class MarketCalendarService:
         *,
         as_of_utc: datetime,
     ) -> tuple[bool, str]:
-        """Verify that a calendar is genuinely VERIFIED with valid, non-expired evidence."""
+        """Refuse to treat sample or manual calendars as independently verified."""
         if cal.verification_status == "SAMPLE_DEFAULT":
             return (
                 False,
@@ -1062,14 +892,20 @@ class MarketCalendarService:
             return (
                 False,
                 f"Calendar '{cal.code}' has verification_status='USER_ATTESTED' "
-                "(manual import only, not independently verified) and cannot satisfy VERIFIED "
-                "market-hours enforcement.",
+                "(manual import only; caller-supplied metadata/checksums do not constitute "
+                "independent verification) and cannot satisfy VERIFIED market-hours enforcement.",
             )
         if cal.verification_status != "VERIFIED":
             return (
                 False,
                 f"Calendar '{cal.code}' has unrecognized verification_status="
                 f"'{cal.verification_status}'; failing closed.",
+            )
+        if not SUPPORTED_VERIFICATION_METHODS:
+            return (
+                False,
+                f"Calendar '{cal.code}' cannot be trusted as VERIFIED: no independent "
+                "automated exchange verification provider is enabled in Phase 2; failing closed.",
             )
         if (
             cal.coverage_start_date is None

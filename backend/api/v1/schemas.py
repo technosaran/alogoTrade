@@ -172,38 +172,6 @@ class CalendarImportResponse(BaseModel):
     verification_note: str
 
 
-class CalendarVerifyRequest(BaseModel):
-    expected_version: str = Field(min_length=1, max_length=32)
-    coverage_start_date: date
-    coverage_end_date: date
-    verification_method: Literal["OFFICIAL_DOCUMENT_CHECKSUM"] = "OFFICIAL_DOCUMENT_CHECKSUM"
-    source_name: str = Field(min_length=3, max_length=255)
-    source_document_checksum: str = Field(min_length=64, max_length=80)
-    source_url: str | None = Field(default=None, max_length=512)
-    document_reference: str | None = Field(default=None, max_length=255)
-    verified_by: str = Field(min_length=3, max_length=128)
-    reason: str = Field(min_length=5, max_length=500)
-    verification_expires_at: datetime | None = None
-
-
-class CalendarVerifyResponse(BaseModel):
-    calendar_code: str
-    version: str
-    previous_status: str
-    verification_status: str
-    coverage_start_date: date
-    coverage_end_date: date
-    source_name: str
-    source_url: str | None
-    document_reference: str | None
-    source_document_checksum: str
-    verification_method: str
-    verified_at: datetime
-    verification_expires_at: datetime | None
-    verified_by: str
-    reason: str
-
-
 class IngestMarketDataRequest(BaseModel):
     instrument_id: uuid.UUID
     provider: Literal["csv", "stooq_eod"] = "csv"
