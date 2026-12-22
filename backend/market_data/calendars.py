@@ -1135,3 +1135,79 @@ class MarketCalendarService:
             verified_at=verified_at_utc,
             verification_expires_at=expires_at_utc,
         )
+
+    def compute_day_order_expiry_utc(
+        self,
+        session: Session,
+        calendar_code: str,
+        *,
+        submitted_at_utc: datetime,
+    ) -> datetime:
+        """Compute exact UTC expiration timestamp for a DAY order on the instrument's calendar.
+
+        Converts ``submitted_at_utc`` into the exchange's IANA timezone (DST-aware).
+        If the submission falls on an active trading session before its local session close,
+        the order expires at that session's close (respecting EARLY_CLOSE / SPECIAL_SESSION
+        overrides). Otherwise, it scans forward up to 30 calendar days to the next active
+        trading session's close, falling back to that date's regular session close if beyond.
+        """
+        if submitted_at_utc.tzinfo is None:
+            raise DomainValidationError("submitted_at_utc must be timezone-aware.")
+        utc_ts = submitted_at_utc.astimezone(UTC)
+        cal = self.get_calendar(session, calendar_code)
+        tz = validate_timezone_name(cal.timezone)
+        local_dt = utc_ts.astimezone(tz)
+        local_date = local_dt.date()
+        local_time = local_dt.time().replace(tzinfo=None)
+
+        overrides = {
+            row.session_date: row
+            for row in session.execute(
+                select(CalendarOverrideModel).where(
+                    CalendarOverrideModel.calendar_code == cal.code,
+                    CalendarOverrideModel.session_date >= local_date,
+                    CalendarOverrideModel.session_date <= local_date + timedelta(days=30),
+                )
+            )
+            .scalars()
+            .all()
+        }
+
+        for offset_days in range(31):
+            candidate_date = local_date + timedelta(days=offset_days)
+            ov = overrides.get(candidate_date)
+            if ov is not None:
+                if ov.is_closed:
+                    continue
+                close_local = ov.close_local or cal.session_close_local
+            else:
+                if candidate_date.weekday() not in cal.trading_weekdays:
+                    continue
+                close_local = cal.session_close_local
+
+            if offset_days == 0 and local_time >= close_local:
+                continue
+
+            close_local_dt = datetime(
+                candidate_date.year,
+                candidate_date.month,
+                candidate_date.day,
+                close_local.hour,
+                close_local.minute,
+                close_local.second,
+                tzinfo=tz,
+            )
+            return close_local_dt.astimezone(UTC)
+
+        fallback_dt = datetime(
+            local_date.year,
+            local_date.month,
+            local_date.day,
+            cal.session_close_local.hour,
+            cal.session_close_local.minute,
+            cal.session_close_local.second,
+            tzinfo=tz,
+        )
+        if fallback_dt.astimezone(UTC) <= utc_ts:
+            fallback_dt = fallback_dt + timedelta(days=1)
+        return fallback_dt.astimezone(UTC)

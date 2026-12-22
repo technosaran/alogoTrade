@@ -32,6 +32,7 @@ def _serialize_order(order: OrderModel, *, idempotent_replay: bool = False) -> O
         id=order.id,
         account_id=order.account_id,
         instrument_id=order.instrument_id,
+        paper_session_id=order.paper_session_id,
         idempotency_key=order.idempotency_key,
         client_order_id=order.client_order_id,
         environment=order.environment,
@@ -43,10 +44,14 @@ def _serialize_order(order: OrderModel, *, idempotent_replay: bool = False) -> O
         filled_quantity=order.filled_quantity,
         limit_price=order.limit_price,
         stop_price=order.stop_price,
+        stop_triggered=order.stop_triggered,
         status=order.status,
         rejection_reason=order.rejection_reason,
         fee_schedule_code=order.fee_schedule_code,
         reserved_cash_amount=order.reserved_cash_amount,
+        eligible_after_ts=order.eligible_after_ts,
+        last_evaluated_bar_ts=order.last_evaluated_bar_ts,
+        expires_at_utc=order.expires_at_utc,
         idempotent_replay=idempotent_replay,
         created_at=order.created_at,
         updated_at=order.updated_at,
@@ -84,6 +89,8 @@ def submit_order(
         environment=body.environment,
         simulate_fill=body.simulate_fill,
         request_id=request_id,
+        paper_session_id=body.paper_session_id,
+        eligible_after_ts=body.eligible_after_ts,
     )
     payload = build_success_response(
         data=_serialize_order(result.order, idempotent_replay=result.idempotent_replay),
@@ -100,14 +107,17 @@ def list_orders(
     settings: AppSettings,
     request_id: RequestId,
     account_id: uuid.UUID | None = None,
+    paper_session_id: uuid.UUID | None = None,
     order_status: Annotated[str | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ApiResponse[list[OrderResponse]]:
-    """List OMS orders with optional account and status filters."""
+    """List OMS orders with optional account, session, and status filters."""
     stmt = select(OrderModel)
     if account_id is not None:
         stmt = stmt.where(OrderModel.account_id == account_id)
+    if paper_session_id is not None:
+        stmt = stmt.where(OrderModel.paper_session_id == paper_session_id)
     if order_status is not None:
         stmt = stmt.where(OrderModel.status == order_status.strip().upper())
     stmt = stmt.order_by(OrderModel.created_at.desc()).limit(limit).offset(offset)
@@ -165,6 +175,28 @@ def cancel_order(
 ) -> ApiResponse[OrderResponse]:
     """Cancel an active or partially filled order and release unexecuted cash."""
     order = OrderManagementService(settings=settings).cancel_order(
+        session,
+        order_id=order_id,
+        reason=body.reason,
+        request_id=request_id,
+    )
+    return build_success_response(
+        data=_serialize_order(order),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post("/{order_id}/expire", response_model=ApiResponse[OrderResponse])
+def expire_order(
+    order_id: uuid.UUID,
+    body: CancelOrderRequest,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[OrderResponse]:
+    """Expire an open or partially filled order and release remaining reserved cash."""
+    order = OrderManagementService(settings=settings).expire_order(
         session,
         order_id=order_id,
         reason=body.reason,

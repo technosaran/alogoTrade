@@ -17,6 +17,8 @@ from backend.core.config import Settings
 from backend.core.domain import AssetClass, MarketRegion, OrderSide, OrderStatus, OrderType
 from backend.execution.fees import FeeScheduleService
 from backend.execution.oms import OrderManagementService
+from backend.execution.paper_engine import PaperTradingEngine
+from backend.execution.reconciliation import ExecutionReconciliationService
 from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.market_data.instruments import InstrumentService
@@ -346,7 +348,134 @@ def test_live_postgresql_connectivity() -> None:
             )
             assert after_hist_cnt == before_hist_cnt
 
-        # Verify 0007 -> 0006 -> 0005 -> 0004 -> 0003 downgrade & 0006 legacy COMPLETE upgrade
+        # Phase 3 PostgreSQL tests: paper session, resting fill, concurrent cancel-vs-fill,
+        # immutability triggers on paper_session_events & execution_reconciliation_runs
+        p3_settings = Settings(
+            _env_file=None,
+            DATABASE_URL=db_url,
+            TRADING_MODE="paper",
+            LIVE_TRADING_ENABLED=False,
+            PAPER_ALLOW_EOD_FILLS=True,
+            PAPER_MAX_BAR_AGE_HOURS=8760,
+            PAPER_SLIPPAGE_BPS=Decimal("0"),
+            PAPER_MAX_PARTICIPATION_RATE=Decimal("0.10"),
+        )
+        with manager.get_session_factory()() as p3_sess:
+            p3_engine = PaperTradingEngine(settings=p3_settings)
+            p3_oms = OrderManagementService(settings=p3_settings)
+            p3_bar_ts = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+            p3_bar_ts2 = datetime(2026, 6, 16, 10, 0, tzinfo=UTC)
+            inst_obj = InstrumentService().get_instrument(p3_sess, inst_id)
+            inst_spec = InstrumentService().to_spec(inst_obj)
+            p3_batch1 = CsvMarketDataProvider().parse_csv_text(
+                (
+                    "timestamp,open,high,low,close,volume\n"
+                    f"{p3_bar_ts.isoformat()},100,102,99,101,5000\n"
+                ),
+                inst_spec,
+                timeframe="1d",
+            )
+            MarketDataIngestionService().ingest_batch(p3_sess, inst_id, p3_batch1)
+            p3_sess.flush()
+
+            ps = p3_engine.create_session(
+                p3_sess,
+                name="PG Phase 3 Session",
+                account_id=acct_id,
+                instrument_id=inst_id,
+                timeframe="1d",
+            )
+            p3_engine.start_session(p3_sess, ps.id)
+            p3_ord = p3_oms.submit_order(
+                p3_sess,
+                account_id=acct_id,
+                instrument_id=inst_id,
+                idempotency_key=f"pg-p3-rest-{uuid.uuid4()}",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("2"),
+                limit_price=Decimal("97.00"),
+                paper_session_id=ps.id,
+                simulate_fill=False,
+                as_of_utc=p3_bar_ts,
+                eligible_after_ts=p3_bar_ts,
+            )
+            p3_batch2 = CsvMarketDataProvider().parse_csv_text(
+                (
+                    "timestamp,open,high,low,close,volume\n"
+                    f"{p3_bar_ts2.isoformat()},100,102,95,98,5000\n"
+                ),
+                inst_spec,
+                timeframe="1d",
+            )
+            MarketDataIngestionService().ingest_batch(p3_sess, inst_id, p3_batch2)
+            p3_sess.flush()
+            p3_bars = MarketDataIngestionService().query_bars(
+                p3_sess, inst_id, timeframe="1d", limit=10
+            )
+            p3_bar1 = sorted(p3_bars, key=lambda b: b.bar_timestamp)[-1]
+            p3_sess.commit()
+
+            # Concurrent bar processing & order cancellation on the same order
+            ps_id = ps.id
+            ord_id = p3_ord.order.id
+            bar1_id = p3_bar1.id
+
+            def race_process_bar() -> str:
+                with manager.get_session_factory()() as r_sess:
+                    try:
+                        res = PaperTradingEngine(settings=p3_settings).process_market_bar_event(
+                            r_sess,
+                            paper_session_id=ps_id,
+                            bar_id=bar1_id,
+                            as_of_utc=p3_bar_ts2,
+                        )
+                        r_sess.commit()
+                        return f"BAR:{res.orders_filled}"
+                    except Exception as exc:
+                        r_sess.rollback()
+                        return f"BAR_ERR:{type(exc).__name__}"
+
+            def race_cancel_order() -> str:
+                with manager.get_session_factory()() as r_sess:
+                    try:
+                        cancelled = OrderManagementService(settings=p3_settings).cancel_order(
+                            r_sess, order_id=ord_id, reason="PG race cancel"
+                        )
+                        r_sess.commit()
+                        return f"CANCEL:{cancelled.status}"
+                    except Exception as exc:
+                        r_sess.rollback()
+                        return f"CANCEL_ERR:{type(exc).__name__}"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_bar = pool.submit(race_process_bar)
+                f_can = pool.submit(race_cancel_order)
+                bar_outcome = f_bar.result()
+                can_outcome = f_can.result()
+
+            assert bar_outcome.startswith("BAR:") or can_outcome.startswith("CANCEL:")
+
+        with manager.get_session_factory()() as p3_rec_sess:
+            rep = ExecutionReconciliationService(settings=p3_settings).reconcile_account(
+                p3_rec_sess, account_id=acct_id, as_of_utc=p3_bar_ts2
+            )
+            p3_rec_sess.commit()
+            assert rep.status == "BALANCED"
+
+        with manager.get_engine().connect() as p3_conn:
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                p3_conn.execute(text("UPDATE paper_session_events SET summary = 'TAMPERED'"))
+                p3_conn.commit()
+            p3_conn.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                p3_conn.execute(text("DELETE FROM execution_reconciliation_runs"))
+                p3_conn.commit()
+            p3_conn.rollback()
+
+        # Verify 0008 -> 0007 -> 0006 -> 0005 -> 0004 -> 0003 downgrade & re-upgrade
+        command.downgrade(alembic_cfg, "0007_calendar_verification")
+        command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "0006_phase2_precision")
         with manager.get_engine().begin() as leg_conn:
             leg_conn.execute(

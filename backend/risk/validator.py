@@ -26,11 +26,20 @@ from backend.monitoring.audit import AuditService
 from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.models.instruments import InstrumentModel
+from backend.storage.models.market_data import OhlcvBarModel
 from backend.storage.models.orders_and_audit import (
     OrderModel,
     RiskEvaluationModel,
 )
 from backend.storage.models.portfolio import PortfolioAccountModel, PositionModel
+
+
+def _ensure_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 class PreTradeRiskValidator:
@@ -69,7 +78,7 @@ class PreTradeRiskValidator:
 
         Returns (RiskDecision, estimated_cash_reserve_needed).
         """
-        now_utc = (evaluated_at or datetime.now(UTC)).astimezone(UTC)
+        now_utc = _ensure_utc(evaluated_at) or datetime.now(UTC)
 
         if (
             self._settings.LIVE_TRADING_ENABLED
@@ -431,3 +440,214 @@ class PreTradeRiskValidator:
             rule_results=checks,
         )
         return decision, reserve_needed
+
+    def revalidate_resting_order(
+        self,
+        session: Session,
+        *,
+        order: OrderModel,
+        account: PortfolioAccountModel,
+        instrument: InstrumentModel,
+        reference_bar: OhlcvBarModel | None,
+        fee_schedule: FeeSchedule,
+        request_id: str,
+        evaluated_at: datetime | None = None,
+    ) -> RiskDecision:
+        """Re-run pre-trade risk gates before a resting paper order executes on a new bar.
+
+        Unlike initial submission, cash already reserved on this specific BUY order is
+        credited toward available buying power for its remaining unfilled quantity.
+        """
+        now_utc = _ensure_utc(evaluated_at) or datetime.now(UTC)
+        if (
+            self._settings.LIVE_TRADING_ENABLED
+            or order.environment == ExecutionEnvironment.LIVE.value
+        ):
+            raise LiveTradingDisabledError("Live execution is strictly disabled.")
+
+        policy = self._policies.get_active_policy(session)
+        checks: dict[str, dict[str, object]] = {}
+        rejection_reason: str | None = None
+
+        def record_check(name: str, passed: bool, detail: str) -> None:
+            nonlocal rejection_reason
+            checks[name] = {"passed": passed, "detail": detail}
+            if not passed and rejection_reason is None:
+                rejection_reason = detail
+
+        record_check(
+            "trading_mode",
+            self._settings.TRADING_MODE == "paper",
+            f"TRADING_MODE is '{self._settings.TRADING_MODE}'; must be 'paper' to execute.",
+        )
+        record_check(
+            "instrument_active",
+            instrument.is_active,
+            f"Instrument {instrument.exchange}:{instrument.symbol} is inactive.",
+        )
+
+        if policy.enforce_market_hours:
+            cal_at = (
+                reference_bar.bar_timestamp.astimezone(UTC)
+                if reference_bar is not None and reference_bar.bar_timestamp.tzinfo is not None
+                else now_utc
+            )
+            cal_status = self._calendars.evaluate_session(
+                session,
+                instrument.calendar_code,
+                at_utc=cal_at,
+                require_verified_coverage=True,
+            )
+            record_check("market_hours", cal_status.is_open, cal_status.reason)
+        else:
+            record_check("market_hours", True, "Market hours check disabled by active policy.")
+
+        remaining_qty = order.quantity - order.filled_quantity
+        ref_price: Decimal | None = None
+        if order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
+            ref_price = order.limit_price
+        elif reference_bar is not None and reference_bar.close > ZERO:
+            ref_price = reference_bar.close
+        elif order.stop_price is not None and order.stop_price > ZERO:
+            ref_price = order.stop_price
+
+        if ref_price is None or ref_price <= ZERO:
+            record_check(
+                "price_availability",
+                False,
+                "No valid reference or limit price available to re-validate resting order.",
+            )
+            remaining_notional = ZERO
+            required_reserve = ZERO
+        else:
+            record_check("price_availability", True, f"Valuation price={ref_price}")
+            remaining_notional = round_money(remaining_qty * ref_price)
+            slip_buffer = round_money(
+                remaining_notional * self._settings.PAPER_SLIPPAGE_BPS / Decimal("10000")
+            )
+            fee_est = FeeScheduleService.calculate_fees(
+                fee_schedule,
+                side=OrderSide(order.side),
+                notional=round_money(remaining_notional + slip_buffer),
+                slippage_cost=slip_buffer,
+            )
+            required_reserve = round_money(
+                remaining_notional + slip_buffer + fee_est.total_fees_and_taxes
+            )
+
+        record_check(
+            "max_order_notional",
+            ref_price is not None and remaining_notional <= policy.max_order_notional,
+            (f"Remaining notional {remaining_notional} exceeds max {policy.max_order_notional}."),
+        )
+
+        if order.side == OrderSide.BUY.value:
+            effective_buying_power = round_money(
+                account.cash_balance - account.reserved_cash + order.reserved_cash_amount
+            )
+            record_check(
+                "buying_power",
+                ref_price is not None and effective_buying_power >= required_reserve,
+                (
+                    f"Insufficient cash at execution: available_plus_order_reserve="
+                    f"{effective_buying_power}, required={required_reserve}."
+                ),
+            )
+        else:
+            pos = session.execute(
+                select(PositionModel).where(
+                    PositionModel.account_id == account.id,
+                    PositionModel.instrument_id == instrument.id,
+                )
+            ).scalar_one_or_none()
+            held_qty = pos.quantity if pos is not None else ZERO
+            record_check(
+                "long_only_sell_inventory",
+                held_qty >= remaining_qty,
+                (
+                    f"Insufficient held inventory at execution: held={held_qty}, "
+                    f"remaining={remaining_qty}."
+                ),
+            )
+
+        acct_tz_name = getattr(account, "reporting_timezone", "UTC")
+        tz = validate_timezone_name(acct_tz_name)
+        local_now = now_utc.astimezone(tz)
+        local_day_start = datetime(local_now.year, local_now.month, local_now.day, tzinfo=tz)
+        local_day_end = local_day_start + timedelta(days=1)
+        today_total_realized, has_realized_activity = self._portfolio.calculate_daily_realized_pnl(
+            session,
+            account.id,
+            day_start_utc=local_day_start.astimezone(UTC),
+            day_end_utc=local_day_end.astimezone(UTC),
+        )
+        daily_loss_ok = True
+        if has_realized_activity and today_total_realized <= -abs(policy.max_daily_loss):
+            daily_loss_ok = order.side == OrderSide.SELL.value
+        scope = getattr(policy, "daily_loss_scope", "ACCOUNT")
+        record_check(
+            "daily_loss_circuit_breaker",
+            daily_loss_ok,
+            (
+                f"[{scope}] Daily realized P&L {today_total_realized} within limit "
+                f"-{policy.max_daily_loss}."
+                if daily_loss_ok
+                else f"[{scope}] Daily realized loss limit breached ({today_total_realized} "
+                f"<= -{policy.max_daily_loss}); resting BUY order blocked."
+            ),
+        )
+
+        approved = rejection_reason is None
+        summary_reason = (
+            "Resting order pre-execution risk checks passed." if approved else str(rejection_reason)
+        )
+        eval_model = RiskEvaluationModel(
+            order_id=order.id,
+            policy_id=policy.id,
+            approved=approved,
+            reason=summary_reason,
+            rule_results=checks,
+            evaluated_at=now_utc,
+        )
+        session.add(eval_model)
+        session.flush()
+
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type=("RESTING_RISK_APPROVED" if approved else "RESTING_RISK_REJECTED"),
+            entity_type="order",
+            entity_id=str(order.id),
+            actor="risk_validator",
+            payload={"approved": approved, "reason": summary_reason, "policy_id": str(policy.id)},
+            occurred_at=now_utc,
+        )
+
+        validated_order: ValidatedOrder | None = None
+        if approved:
+            spec = InstrumentService.to_spec(instrument)
+            from backend.core.domain import OrderIntent, TimeInForce
+
+            validated_order = ValidatedOrder(
+                intent=OrderIntent(
+                    strategy_id=order.strategy_id,
+                    instrument=spec.instrument_id,
+                    side=OrderSide(order.side),
+                    quantity=order.quantity,
+                    order_type=OrderType(order.order_type),
+                    limit_price=order.limit_price,
+                    stop_price=order.stop_price,
+                    time_in_force=TimeInForce(order.time_in_force),
+                    idempotency_key=order.idempotency_key,
+                ),
+                validation_id=str(eval_model.id),
+                approved_at=now_utc,
+                environment=ExecutionEnvironment.PAPER,
+            )
+
+        return RiskDecision(
+            approved=approved,
+            reason=summary_reason,
+            validated_order=validated_order,
+            rule_results=checks,
+        )

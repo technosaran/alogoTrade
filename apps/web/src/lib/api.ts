@@ -77,14 +77,26 @@ export interface OrderItem {
   id: string;
   account_id: string;
   instrument_id: string;
+  paper_session_id?: string | null;
+  idempotency_key?: string;
   client_order_id: string;
   side: string;
   order_type: string;
+  time_in_force?: string;
   quantity: string;
   filled_quantity: string;
+  limit_price?: string | null;
+  stop_price?: string | null;
+  stop_triggered?: boolean;
   status: string;
   rejection_reason: string | null;
+  fee_schedule_code?: string | null;
+  reserved_cash_amount?: string;
+  eligible_after_ts?: string | null;
+  last_evaluated_bar_ts?: string | null;
+  expires_at_utc?: string | null;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface RiskPolicyItem {
@@ -124,7 +136,11 @@ export function getApiBaseUrl(): string {
 
 export async function requestEndpoint<T>(
   path: string,
-  options?: { method?: "GET" | "POST"; body?: unknown },
+  options?: {
+    method?: "GET" | "POST" | "PUT";
+    body?: unknown;
+    headers?: Record<string, string>;
+  },
 ): Promise<BackendCheckResult<T>> {
   const url = `${getApiBaseUrl()}${path}`;
   try {
@@ -133,6 +149,7 @@ export async function requestEndpoint<T>(
       headers: {
         Accept: "application/json",
         ...(options?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(options?.headers ?? {}),
       },
       ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       cache: "no-store",

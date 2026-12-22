@@ -10,7 +10,25 @@ from backend.core.exceptions import DomainValidationError
 from backend.storage.models.orders_and_audit import OrderModel, OrderStateTransitionModel
 
 ALLOWED_ORDER_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
-    OrderStatus.PENDING_RISK: frozenset({OrderStatus.RISK_REJECTED, OrderStatus.APPROVED}),
+    OrderStatus.CREATED: frozenset(
+        {
+            OrderStatus.VALIDATED,
+            OrderStatus.PENDING_RISK,
+            OrderStatus.RISK_REJECTED,
+            OrderStatus.FAILED,
+        }
+    ),
+    OrderStatus.VALIDATED: frozenset(
+        {
+            OrderStatus.PENDING_RISK,
+            OrderStatus.APPROVED,
+            OrderStatus.RISK_REJECTED,
+            OrderStatus.FAILED,
+        }
+    ),
+    OrderStatus.PENDING_RISK: frozenset(
+        {OrderStatus.RISK_REJECTED, OrderStatus.APPROVED, OrderStatus.FAILED}
+    ),
     OrderStatus.APPROVED: frozenset({OrderStatus.SUBMITTED, OrderStatus.FAILED}),
     OrderStatus.SUBMITTED: frozenset({OrderStatus.ACKNOWLEDGED, OrderStatus.FAILED}),
     OrderStatus.ACKNOWLEDGED: frozenset(
@@ -30,13 +48,23 @@ ALLOWED_ORDER_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
             OrderStatus.EXPIRED,
         }
     ),
-    OrderStatus.CANCEL_REQUESTED: frozenset({OrderStatus.CANCELLED, OrderStatus.FILLED}),
+    OrderStatus.CANCEL_REQUESTED: frozenset(
+        {OrderStatus.CANCELLED, OrderStatus.FILLED, OrderStatus.EXPIRED}
+    ),
     OrderStatus.RISK_REJECTED: frozenset(),
     OrderStatus.FILLED: frozenset(),
     OrderStatus.CANCELLED: frozenset(),
     OrderStatus.EXPIRED: frozenset(),
     OrderStatus.FAILED: frozenset(),
 }
+
+
+def _ensure_utc(value: datetime | None) -> datetime:
+    if value is None:
+        return datetime.now(UTC)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 class OrderStateMachine:
@@ -51,7 +79,7 @@ class OrderStateMachine:
         occurred_at: datetime | None = None,
     ) -> OrderStateTransitionModel:
         """Record the initial creation transition into PENDING_RISK."""
-        ts = (occurred_at or datetime.now(UTC)).astimezone(UTC)
+        ts = _ensure_utc(occurred_at)
         transition = OrderStateTransitionModel(
             order_id=order.id,
             from_status=None,
@@ -83,7 +111,7 @@ class OrderStateMachine:
                 code="INVALID_ORDER_TRANSITION",
             )
 
-        ts = (occurred_at or datetime.now(UTC)).astimezone(UTC)
+        ts = _ensure_utc(occurred_at)
         order.status = to_status.value
         order.updated_at = ts
         if to_status in {OrderStatus.RISK_REJECTED, OrderStatus.FAILED} and reason:

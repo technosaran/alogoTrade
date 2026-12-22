@@ -42,6 +42,9 @@ export default function RootLayout({
                   <Link href="/research" className="text-muted-foreground transition-colors hover:text-foreground">
                     Research & Backtests
                   </Link>
+                  <Link href="/paper" className="text-muted-foreground transition-colors hover:text-foreground">
+                    Paper Trading
+                  </Link>
                   <ThemeToggle />
                 </nav>
               </div>

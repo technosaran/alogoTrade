@@ -1,44 +1,49 @@
 # Personal Quantitative Algorithmic Trading System
 
-**Phase 0: Foundation** — Local-first, zero-cost, modular foundation for a personal algorithmic trading platform targeting Indian and global markets.
+**Phase 0–3: Foundation, Core Engine, Strategy Research & Paper Trading** — Local-first, zero-cost, modular algorithmic trading platform targeting Indian (NSE/BSE) and global financial markets.
 
-> **Safety Notice:** Phase 0 implements only the core application, database, frontend shell, architecture boundaries, and verification tooling. Live trading, broker connectivity, and automated order routing are **disabled** (`TRADING_MODE=disabled`, `LIVE_TRADING_ENABLED=false`).
+> **Safety Notice:** Live broker connectivity and real-money execution remain **strictly disabled** (`LIVE_TRADING_ENABLED=false`). Paper execution is isolated from both live trading and historical backtesting, operating deterministically on persisted OHLCV market data.
 
 ## Repository Structure
 
 ```text
 personal-quant-trading-system/
-├── apps/web/                 # Next.js + TypeScript + Tailwind + shadcn/ui shell
+├── apps/web/                 # Next.js + TypeScript + Tailwind UI (/, /research, /paper)
 ├── backend/
-│   ├── api/                  # FastAPI entry point, middleware, v1 endpoints
-│   ├── core/                 # Settings validation, domain models, Protocol ports, errors
-│   ├── storage/              # SQLAlchemy 2.x engine/session lifecycle + Alembic migrations
-│   ├── monitoring/           # Structured JSON logging + health/readiness probes
-│   ├── market_data/          # MarketDataProvider boundary (Phase 1+)
-│   ├── research/             # Quantitative research boundary (Phase 1+)
-│   ├── strategies/           # Strategy boundary (Phase 1+)
-│   ├── backtesting/          # BacktestEngine boundary (Phase 1+)
-│   ├── portfolio/            # PortfolioLedger boundary (Phase 2+)
-│   ├── risk/                 # RiskValidator pre-trade gate boundary (Phase 2+)
-│   ├── execution/            # Paper & Live ExecutionAdapter boundary (Phase 3+)
-│   └── notifications/        # NotificationChannel boundary (Phase 2+)
-├── infrastructure/           # Dockerfiles, PostgreSQL init SQL, deployment notes
-├── tests/                    # Unit, integration, and end-to-end tests
-├── scripts/                  # Local dev and DB check utilities
-└── docs/                     # Architecture, ADRs, security baseline, operations
+│   ├── api/v1/               # FastAPI versioned endpoints (orders, paper-trading, research, etc.)
+│   ├── core/                 # Settings validation, Decimal money, domain models, Protocol ports
+│   ├── storage/              # SQLAlchemy 2.x models, UTC sessions, Alembic migrations (0001–0008)
+│   ├── monitoring/           # Structured JSON logging with redaction, audit log, health/readiness
+│   ├── market_data/          # Offline CSV + Stooq adapters, versioned historical datasets, calendars
+│   ├── research/             # Zero-lookahead technical indicators & research analytics
+│   ├── strategies/           # Allowlisted deterministic strategy framework (no eval/exec)
+│   ├── backtesting/          # Deterministic historical backtest simulation & strategy comparison
+│   ├── portfolio/            # Immutable double-entry accounting ledger, reserves, dated realized P&L
+│   ├── risk/                 # Fail-closed PreTradeRiskValidator & resting-order revalidation
+│   └── execution/            # OMS state machine, PaperExecutionAdapter, PaperTradingEngine, Reconciliation
+├── infrastructure/           # Dockerfiles, PostgreSQL init SQL, CI workflows
+├── tests/                    # Unit, PostgreSQL integration/migration, and end-to-end API tests
+├── scripts/                  # Local dev, backup/restore, and DB check utilities
+└── docs/                     # Architecture, security baseline, research & paper trading guides
 ```
 
 ## Quick Start
 
-See [Local Development Guide](docs/operations/local-development.md) for full setup instructions.
+See [Local Development Guide](docs/operations/local-development.md) for full Python, PostgreSQL, Docker Compose, and Next.js setup instructions.
 
-### Key Endpoints
-- `GET /api/v1/health` — Application liveness check
-- `GET /api/v1/ready` — Dependency readiness check (verifies PostgreSQL when configured)
+### Key Endpoints & Pages
+- `GET /api/v1/health` & `GET /api/v1/ready` — Liveness & PostgreSQL readiness checks
+- `POST /api/v1/orders`, `POST /api/v1/orders/{id}/cancel`, `POST /api/v1/orders/{id}/expire` — Idempotent Paper OMS
+- `POST /api/v1/paper-trading/sessions` (+ `/start`, `/pause`, `/resume`, `/stop`, `/process-bar`, `/process-pending`) — Persistent Paper Trading Sessions
+- `POST /api/v1/paper-trading/reconciliation/{account_id}` (+ `/recover`) — Accounting & Execution Recovery
+- Frontend UI: `/` (Foundation Status), `/research` (Backtesting & Datasets), `/paper` (Paper Trading & Reconciliation Workspace)
 
 ### Documentation
 - [System Overview](docs/architecture/system-overview.md)
 - [Module Boundaries](docs/architecture/module-boundaries.md)
+- [Paper Trading, Execution Recovery & Reconciliation](docs/operations/paper-trading.md)
+- [OHLC Paper Execution Assumptions](docs/operations/paper-execution.md)
+- [Backtesting Methodology](docs/research/backtesting-methodology.md)
 - [Initial Technology Decisions](docs/decisions/initial-technology-decisions.md)
 - [Security Baseline](docs/security/security-baseline.md)
 - [Local Development](docs/operations/local-development.md)

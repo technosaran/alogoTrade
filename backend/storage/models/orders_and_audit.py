@@ -115,6 +115,7 @@ class OrderModel(Base):
         CheckConstraint("filled_quantity >= 0", name="filled_qty_non_negative"),
         CheckConstraint("filled_quantity <= quantity", name="filled_lte_qty"),
         Index("ix_orders_account_status", "account_id", "status"),
+        Index("ix_orders_session_status", "paper_session_id", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
@@ -127,6 +128,11 @@ class OrderModel(Base):
         Uuid(),
         ForeignKey("instruments.id", ondelete="RESTRICT"),
         nullable=False,
+    )
+    paper_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("paper_trading_sessions.id", ondelete="RESTRICT"),
+        nullable=True,
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     client_order_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
@@ -142,12 +148,20 @@ class OrderModel(Base):
     )
     limit_price: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
     stop_price: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
+    stop_triggered: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     rejection_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     fee_schedule_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reserved_cash_amount: Mapped[Decimal] = mapped_column(
         MONEY_NUMERIC, nullable=False, default=Decimal("0")
     )
+    eligible_after_ts: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_evaluated_bar_ts: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    expires_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

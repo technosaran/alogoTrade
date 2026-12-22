@@ -1,0 +1,1036 @@
+"""Phase 3 deterministic, event-driven paper trading session engine."""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_DOWN, Decimal
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.core.config import Settings
+from backend.core.domain import (
+    TERMINAL_ORDER_STATUSES,
+    ExecutionEnvironment,
+    MarketBar,
+    OrderSide,
+    OrderStatus,
+    PaperSessionStatus,
+    TimeInForce,
+)
+from backend.core.exceptions import (
+    ConflictError,
+    DomainValidationError,
+    LiveTradingDisabledError,
+    ResourceNotFoundError,
+)
+from backend.core.money import ZERO, format_decimal, quantize_to_step, round_money
+from backend.execution.fees import FeeScheduleService
+from backend.execution.oms import OrderManagementService
+from backend.execution.paper_adapter import PaperExecutionAdapter
+from backend.execution.state_machine import OrderStateMachine
+from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.ingestion import (
+    SUPPORTED_BAR_TIMEFRAMES,
+    MarketDataIngestionService,
+    validate_execution_bar,
+)
+from backend.market_data.instruments import InstrumentService
+from backend.monitoring.audit import AuditService
+from backend.portfolio.ledger import PortfolioAccountingService
+from backend.risk.validator import PreTradeRiskValidator
+from backend.storage.models.instruments import InstrumentModel
+from backend.storage.models.market_data import OhlcvBarModel
+from backend.storage.models.orders_and_audit import OrderModel
+from backend.storage.models.paper_trading import PaperSessionEventModel, PaperTradingSessionModel
+from backend.storage.models.portfolio import PortfolioAccountModel, PositionModel
+from backend.strategies.base import StrategyContext
+from backend.strategies.registry import StrategyRegistry
+
+_TIMEFRAME_EXPECTED_DELTAS: dict[str, timedelta] = {
+    "1m": timedelta(minutes=1),
+    "5m": timedelta(minutes=5),
+    "15m": timedelta(minutes=15),
+    "1h": timedelta(hours=1),
+    "1d": timedelta(days=1),
+}
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class BarProcessingResult:
+    """Structured result of processing one persisted market-data bar event."""
+
+    session_id: uuid.UUID
+    bar_id: int
+    bar_timestamp: datetime
+    status: str  # PROCESSED | IDEMPOTENT_REPLAY | STALE_DATA | NO_LIQUIDITY
+    idempotent_replay: bool
+    gap_detected: bool
+    orders_evaluated: int
+    orders_filled: int
+    orders_expired: int
+    strategy_orders_submitted: int
+    summary: str
+    order_outcomes: list[dict[str, object]]
+
+
+class PaperTradingEngine:
+    """Coordinates persistent paper trading sessions and chronological market-data events."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        instruments: InstrumentService | None = None,
+        ingestion: MarketDataIngestionService | None = None,
+        portfolio: PortfolioAccountingService | None = None,
+        fees: FeeScheduleService | None = None,
+        calendars: MarketCalendarService | None = None,
+        audit: AuditService | None = None,
+        risk_validator: PreTradeRiskValidator | None = None,
+        paper_adapter: PaperExecutionAdapter | None = None,
+        oms: OrderManagementService | None = None,
+    ) -> None:
+        self._settings = settings
+        self._instruments = instruments or InstrumentService()
+        self._ingestion = ingestion or MarketDataIngestionService(self._instruments)
+        self._portfolio = portfolio or PortfolioAccountingService(self._ingestion)
+        self._fees = fees or FeeScheduleService()
+        self._calendars = calendars or MarketCalendarService()
+        self._audit = audit or AuditService()
+        self._risk = risk_validator or PreTradeRiskValidator(
+            settings=settings,
+            calendar_service=self._calendars,
+            ingestion_service=self._ingestion,
+            audit_service=self._audit,
+            portfolio_service=self._portfolio,
+        )
+        self._adapter = paper_adapter or PaperExecutionAdapter(settings)
+        self._oms = oms or OrderManagementService(
+            settings=settings,
+            instruments=self._instruments,
+            ingestion=self._ingestion,
+            portfolio=self._portfolio,
+            fees=self._fees,
+            calendars=self._calendars,
+            risk_validator=self._risk,
+            paper_adapter=self._adapter,
+            audit=self._audit,
+        )
+
+    def _assert_paper_runtime_safe(self) -> None:
+        if self._settings.LIVE_TRADING_ENABLED:
+            raise LiveTradingDisabledError("LIVE_TRADING_ENABLED must remain false.")
+        if self._settings.TRADING_MODE != "paper":
+            raise DomainValidationError(
+                f"TRADING_MODE is '{self._settings.TRADING_MODE}'; "
+                "must be 'paper' to manage active paper trading sessions."
+            )
+
+    def _lock_session(
+        self, session: Session, paper_session_id: uuid.UUID
+    ) -> PaperTradingSessionModel:
+        stmt = select(PaperTradingSessionModel).where(
+            PaperTradingSessionModel.id == paper_session_id
+        )
+        if session.get_bind().dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        row = session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            raise ResourceNotFoundError(f"Paper trading session '{paper_session_id}' not found.")
+        return row
+
+    def create_session(
+        self,
+        session: Session,
+        *,
+        name: str,
+        account_id: uuid.UUID,
+        instrument_id: uuid.UUID,
+        strategy_id: str = "manual-paper",
+        strategy_params: dict[str, object] | None = None,
+        timeframe: str = "1d",
+        slippage_bps: Decimal | None = None,
+        max_participation_rate: Decimal | None = None,
+        fee_schedule_code: str | None = None,
+        request_id: str = "system",
+    ) -> PaperTradingSessionModel:
+        """Create a persistent paper trading session bound to an account and instrument."""
+        self._assert_paper_runtime_safe()
+        clean_name = name.strip()
+        if not clean_name:
+            raise DomainValidationError("Session name cannot be empty.")
+
+        account = session.get(PortfolioAccountModel, account_id)
+        if account is None:
+            raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
+        if account.environment != ExecutionEnvironment.PAPER.value:
+            raise DomainValidationError("Paper sessions may only bind to PAPER portfolio accounts.")
+
+        instrument = self._instruments.get_instrument(session, instrument_id)
+        spec = self._instruments.to_spec(instrument)
+        if account.base_currency.upper() != instrument.currency.upper():
+            raise DomainValidationError(
+                f"Account currency {account.base_currency} != instrument {instrument.currency}."
+            )
+
+        clean_tf = timeframe.strip()
+        if clean_tf not in SUPPORTED_BAR_TIMEFRAMES:
+            raise DomainValidationError(
+                f"Unsupported timeframe '{timeframe}'; expected one of "
+                f"{sorted(SUPPORTED_BAR_TIMEFRAMES)}."
+            )
+
+        clean_strategy = strategy_id.strip().lower()
+        normalized_params: dict[str, object] = {}
+        if clean_strategy != "manual-paper":
+            strat = StrategyRegistry.create(clean_strategy, dict(strategy_params or {}))
+            strat.validate_compatibility(spec, clean_tf)
+            normalized_params = {
+                k: format_decimal(v) if isinstance(v, Decimal) else v
+                for k, v in strat.params.items()
+            }
+
+        resolved_fee = self._fees.resolve_for_instrument(
+            session,
+            schedule_code=fee_schedule_code,
+            region=spec.instrument_id.region,
+            exchange=spec.instrument_id.exchange,
+            segment=spec.segment,
+            currency=spec.instrument_id.currency,
+            as_of_date=datetime.now(UTC).date(),
+        )
+
+        eff_slip = slippage_bps if slippage_bps is not None else self._settings.PAPER_SLIPPAGE_BPS
+        eff_part = (
+            max_participation_rate
+            if max_participation_rate is not None
+            else self._settings.PAPER_MAX_PARTICIPATION_RATE
+        )
+        if eff_slip < ZERO:
+            raise DomainValidationError("slippage_bps cannot be negative.")
+        if eff_part <= ZERO or eff_part > Decimal("1"):
+            raise DomainValidationError("max_participation_rate must be in (0, 1].")
+
+        now_utc = datetime.now(UTC)
+        paper_sess = PaperTradingSessionModel(
+            name=clean_name,
+            account_id=account.id,
+            instrument_id=instrument.id,
+            strategy_id=clean_strategy,
+            strategy_params=normalized_params,
+            timeframe=clean_tf,
+            status=PaperSessionStatus.CREATED.value,
+            slippage_bps=eff_slip,
+            max_participation_rate=eff_part,
+            fee_schedule_code=resolved_fee.schedule_id,
+            last_processed_bar_ts=None,
+            processed_bars_count=0,
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        session.add(paper_sess)
+        session.flush()
+
+        session.add(
+            PaperSessionEventModel(
+                paper_session_id=paper_sess.id,
+                event_type="SESSION_CREATED",
+                idempotency_key=f"CREATED:{paper_sess.id}",
+                summary=(
+                    f"Created paper trading session '{clean_name}' ({clean_strategy}, {clean_tf})."
+                ),
+                details_json={
+                    "strategy_id": clean_strategy,
+                    "timeframe": clean_tf,
+                    "fee_schedule_code": resolved_fee.schedule_id,
+                },
+                occurred_at=now_utc,
+            )
+        )
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="PAPER_SESSION_CREATED",
+            entity_type="paper_session",
+            entity_id=str(paper_sess.id),
+            actor="paper_engine",
+            payload={
+                "account_id": str(account.id),
+                "instrument_id": str(instrument.id),
+                "strategy_id": clean_strategy,
+                "timeframe": clean_tf,
+            },
+            occurred_at=now_utc,
+        )
+        session.flush()
+        return paper_sess
+
+    def start_session(
+        self,
+        session: Session,
+        paper_session_id: uuid.UUID,
+        *,
+        request_id: str = "system",
+    ) -> PaperTradingSessionModel:
+        """Start a newly created paper trading session."""
+        self._assert_paper_runtime_safe()
+        paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.status == PaperSessionStatus.STOPPED.value:
+            raise ConflictError("Stopped paper trading session cannot be restarted.")
+        if paper_sess.status == PaperSessionStatus.PAUSED.value:
+            raise ConflictError("Paused session must use resume_session.")
+        if paper_sess.status == PaperSessionStatus.RUNNING.value:
+            return paper_sess
+
+        now_utc = datetime.now(UTC)
+        paper_sess.status = PaperSessionStatus.RUNNING.value
+        paper_sess.started_at = paper_sess.started_at or now_utc
+        paper_sess.updated_at = now_utc
+        session.add(
+            PaperSessionEventModel(
+                paper_session_id=paper_sess.id,
+                event_type="SESSION_STARTED",
+                idempotency_key=f"STARTED:{paper_sess.id}:{uuid.uuid4().hex[:12]}",
+                summary="Paper trading session started.",
+                details_json={},
+                occurred_at=now_utc,
+            )
+        )
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="PAPER_SESSION_STARTED",
+            entity_type="paper_session",
+            entity_id=str(paper_sess.id),
+            actor="paper_engine",
+            payload={"status": paper_sess.status},
+            occurred_at=now_utc,
+        )
+        session.flush()
+        return paper_sess
+
+    def pause_session(
+        self,
+        session: Session,
+        paper_session_id: uuid.UUID,
+        *,
+        reason: str = "Paused by operator",
+        request_id: str = "system",
+    ) -> PaperTradingSessionModel:
+        """Pause an active RUNNING paper trading session (halting execution)."""
+        paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.status == PaperSessionStatus.PAUSED.value:
+            return paper_sess
+        if paper_sess.status != PaperSessionStatus.RUNNING.value:
+            raise ConflictError(
+                f"Cannot pause session in status {paper_sess.status}; must be RUNNING."
+            )
+        now_utc = datetime.now(UTC)
+        paper_sess.status = PaperSessionStatus.PAUSED.value
+        paper_sess.paused_at = now_utc
+        paper_sess.updated_at = now_utc
+        session.add(
+            PaperSessionEventModel(
+                paper_session_id=paper_sess.id,
+                event_type="SESSION_PAUSED",
+                idempotency_key=f"PAUSED:{paper_sess.id}:{uuid.uuid4().hex[:12]}",
+                summary=reason,
+                details_json={},
+                occurred_at=now_utc,
+            )
+        )
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="PAPER_SESSION_PAUSED",
+            entity_type="paper_session",
+            entity_id=str(paper_sess.id),
+            actor="paper_engine",
+            payload={"reason": reason},
+            occurred_at=now_utc,
+        )
+        session.flush()
+        return paper_sess
+
+    def resume_session(
+        self,
+        session: Session,
+        paper_session_id: uuid.UUID,
+        *,
+        reason: str = "Resumed by operator",
+        request_id: str = "system",
+    ) -> PaperTradingSessionModel:
+        """Resume a PAUSED paper trading session."""
+        self._assert_paper_runtime_safe()
+        paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.status == PaperSessionStatus.RUNNING.value:
+            return paper_sess
+        if paper_sess.status != PaperSessionStatus.PAUSED.value:
+            raise ConflictError(
+                f"Cannot resume session in status {paper_sess.status}; must be PAUSED."
+            )
+        now_utc = datetime.now(UTC)
+        paper_sess.status = PaperSessionStatus.RUNNING.value
+        paper_sess.updated_at = now_utc
+        session.add(
+            PaperSessionEventModel(
+                paper_session_id=paper_sess.id,
+                event_type="SESSION_RESUMED",
+                idempotency_key=f"RESUMED:{paper_sess.id}:{uuid.uuid4().hex[:12]}",
+                summary=reason,
+                details_json={},
+                occurred_at=now_utc,
+            )
+        )
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="PAPER_SESSION_RESUMED",
+            entity_type="paper_session",
+            entity_id=str(paper_sess.id),
+            actor="paper_engine",
+            payload={"reason": reason},
+            occurred_at=now_utc,
+        )
+        session.flush()
+        return paper_sess
+
+    def stop_session(
+        self,
+        session: Session,
+        paper_session_id: uuid.UUID,
+        *,
+        cancel_open_orders: bool = False,
+        reason: str = "Stopped by operator",
+        request_id: str = "system",
+    ) -> PaperTradingSessionModel:
+        """Stop a paper trading session cleanly and optionally cancel resting orders."""
+        paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.status == PaperSessionStatus.STOPPED.value:
+            return paper_sess
+
+        now_utc = datetime.now(UTC)
+        cancelled_ids: list[str] = []
+        if cancel_open_orders:
+            terminal_vals = [s.value for s in TERMINAL_ORDER_STATUSES]
+            open_orders = list(
+                session.execute(
+                    select(OrderModel)
+                    .where(
+                        OrderModel.paper_session_id == paper_sess.id,
+                        OrderModel.status.notin_(terminal_vals),
+                    )
+                    .order_by(OrderModel.created_at.asc(), OrderModel.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            for ord_row in open_orders:
+                self._oms.cancel_order(
+                    session,
+                    order_id=ord_row.id,
+                    reason=f"Session stopped: {reason}",
+                    request_id=request_id,
+                    cancelled_at=now_utc,
+                )
+                cancelled_ids.append(str(ord_row.id))
+
+        paper_sess.status = PaperSessionStatus.STOPPED.value
+        paper_sess.stopped_at = now_utc
+        paper_sess.updated_at = now_utc
+        session.add(
+            PaperSessionEventModel(
+                paper_session_id=paper_sess.id,
+                event_type="SESSION_STOPPED",
+                idempotency_key=f"STOPPED:{paper_sess.id}:{uuid.uuid4().hex[:12]}",
+                summary=reason,
+                details_json={"cancelled_open_orders": cancelled_ids},
+                occurred_at=now_utc,
+            )
+        )
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="PAPER_SESSION_STOPPED",
+            entity_type="paper_session",
+            entity_id=str(paper_sess.id),
+            actor="paper_engine",
+            payload={"reason": reason, "cancelled_orders": len(cancelled_ids)},
+            occurred_at=now_utc,
+        )
+        session.flush()
+        return paper_sess
+
+    def list_sessions(
+        self,
+        session: Session,
+        *,
+        account_id: uuid.UUID | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[PaperTradingSessionModel]:
+        stmt = select(PaperTradingSessionModel)
+        if account_id is not None:
+            stmt = stmt.where(PaperTradingSessionModel.account_id == account_id)
+        if status is not None:
+            stmt = stmt.where(PaperTradingSessionModel.status == status.strip().upper())
+        stmt = stmt.order_by(PaperTradingSessionModel.created_at.desc()).limit(limit).offset(offset)
+        return list(session.execute(stmt).scalars().all())
+
+    def list_session_events(
+        self,
+        session: Session,
+        paper_session_id: uuid.UUID,
+        *,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[PaperSessionEventModel]:
+        paper_sess = session.get(PaperTradingSessionModel, paper_session_id)
+        if paper_sess is None:
+            raise ResourceNotFoundError(f"Paper trading session '{paper_session_id}' not found.")
+        return list(
+            session.execute(
+                select(PaperSessionEventModel)
+                .where(PaperSessionEventModel.paper_session_id == paper_session_id)
+                .order_by(PaperSessionEventModel.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+
+    def process_market_bar_event(
+        self,
+        session: Session,
+        *,
+        paper_session_id: uuid.UUID,
+        bar_id: int,
+        as_of_utc: datetime | None = None,
+        generate_strategy_signal: bool = True,
+        request_id: str = "system",
+    ) -> BarProcessingResult:
+        """Process one chronological, idempotent market-data bar event for a RUNNING session."""
+        self._assert_paper_runtime_safe()
+        paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.status != PaperSessionStatus.RUNNING.value:
+            raise ConflictError(
+                f"Paper session '{paper_sess.id}' is {paper_sess.status}; "
+                "must be RUNNING to execute market-data events.",
+                code="SESSION_NOT_RUNNING",
+            )
+
+        bar = session.get(OhlcvBarModel, bar_id)
+        if bar is None:
+            raise ResourceNotFoundError(f"Market bar '{bar_id}' not found.")
+        if bar.instrument_id != paper_sess.instrument_id:
+            raise DomainValidationError(
+                "Market bar instrument does not match paper session instrument."
+            )
+        if bar.timeframe != paper_sess.timeframe:
+            raise DomainValidationError(
+                f"Market bar timeframe '{bar.timeframe}' does not match session "
+                f"timeframe '{paper_sess.timeframe}'."
+            )
+
+        bar_ts = _ensure_utc(bar.bar_timestamp)
+        event_key = f"BAR:{bar.id}:{bar_ts.isoformat()}"
+        existing_evt = session.execute(
+            select(PaperSessionEventModel).where(
+                PaperSessionEventModel.paper_session_id == paper_sess.id,
+                PaperSessionEventModel.idempotency_key == event_key,
+            )
+        ).scalar_one_or_none()
+        if existing_evt is not None:
+            raw_sig_cnt = existing_evt.details_json.get("strategy_orders_submitted", 0)
+            sig_cnt = raw_sig_cnt if isinstance(raw_sig_cnt, int) else 0
+            raw_outcomes = existing_evt.details_json.get("order_outcomes", [])
+            replay_outcomes = list(raw_outcomes) if isinstance(raw_outcomes, list) else []
+            return BarProcessingResult(
+                session_id=paper_sess.id,
+                bar_id=bar.id,
+                bar_timestamp=bar_ts,
+                status="IDEMPOTENT_REPLAY",
+                idempotent_replay=True,
+                gap_detected=bool(existing_evt.details_json.get("gap_detected", False)),
+                orders_evaluated=existing_evt.orders_evaluated,
+                orders_filled=existing_evt.orders_filled,
+                orders_expired=existing_evt.orders_expired,
+                strategy_orders_submitted=sig_cnt,
+                summary=existing_evt.summary,
+                order_outcomes=replay_outcomes,
+            )
+
+        if paper_sess.last_processed_bar_ts is not None:
+            last_ts = _ensure_utc(paper_sess.last_processed_bar_ts)
+            if bar_ts <= last_ts:
+                raise ConflictError(
+                    f"Out-of-order market bar {bar_ts.isoformat()} <= last processed "
+                    f"{last_ts.isoformat()}.",
+                    code="OUT_OF_ORDER_BAR",
+                )
+
+        instrument = self._instruments.get_instrument(session, paper_sess.instrument_id)
+        eval_now = _ensure_utc(as_of_utc) if as_of_utc is not None else datetime.now(UTC)
+
+        bar_ok, bar_status, bar_reason = validate_execution_bar(
+            bar,
+            instrument_timezone=instrument.timezone,
+            as_of_utc=eval_now,
+            settings=self._settings,
+            expected_timeframe=paper_sess.timeframe,
+        )
+        if bar_status in {"FUTURE_DATA", "INVALID_DATA"}:
+            raise DomainValidationError(bar_reason)
+        if not bar_ok:
+            stale_evt = PaperSessionEventModel(
+                paper_session_id=paper_sess.id,
+                event_type="BAR_STALE",
+                bar_id=bar.id,
+                bar_timestamp=bar_ts,
+                idempotency_key=f"STALE:{bar.id}:{bar_ts.isoformat()}:{eval_now.isoformat()}",
+                orders_evaluated=0,
+                orders_filled=0,
+                orders_expired=0,
+                summary=bar_reason,
+                details_json={"status": bar_status, "as_of_utc": eval_now.isoformat()},
+                occurred_at=eval_now,
+            )
+            session.add(stale_evt)
+            session.flush()
+            return BarProcessingResult(
+                session_id=paper_sess.id,
+                bar_id=bar.id,
+                bar_timestamp=bar_ts,
+                status=bar_status,
+                idempotent_replay=False,
+                gap_detected=False,
+                orders_evaluated=0,
+                orders_filled=0,
+                orders_expired=0,
+                strategy_orders_submitted=0,
+                summary=bar_reason,
+                order_outcomes=[],
+            )
+
+        gap_detected = False
+        gap_detail: str | None = None
+        if paper_sess.last_processed_bar_ts is not None:
+            last_ts = _ensure_utc(paper_sess.last_processed_bar_ts)
+            expected_delta = _TIMEFRAME_EXPECTED_DELTAS.get(paper_sess.timeframe, timedelta(days=1))
+            max_normal_delta = expected_delta if paper_sess.timeframe != "1d" else timedelta(days=4)
+            if (bar_ts - last_ts) > max_normal_delta:
+                gap_detected = True
+                gap_detail = (
+                    f"Missing interval gap detected between {last_ts.isoformat()} "
+                    f"and {bar_ts.isoformat()} ({paper_sess.timeframe})."
+                )
+
+        account = self._oms._lock_account(session, paper_sess.account_id)
+        spec = self._instruments.to_spec(instrument)
+        fee_schedule = self._fees.resolve_for_instrument(
+            session,
+            schedule_code=paper_sess.fee_schedule_code,
+            region=spec.instrument_id.region,
+            exchange=spec.instrument_id.exchange,
+            segment=spec.segment,
+            currency=spec.instrument_id.currency,
+            as_of_date=bar_ts.date(),
+        )
+
+        terminal_vals = [s.value for s in TERMINAL_ORDER_STATUSES]
+        open_orders_stmt = (
+            select(OrderModel)
+            .where(
+                OrderModel.paper_session_id == paper_sess.id,
+                OrderModel.status.notin_(terminal_vals),
+            )
+            .order_by(OrderModel.created_at.asc(), OrderModel.id.asc())
+        )
+        if session.get_bind().dialect.name == "postgresql":
+            open_orders_stmt = open_orders_stmt.with_for_update()
+        open_orders = list(session.execute(open_orders_stmt).scalars().all())
+
+        orders_evaluated = 0
+        orders_filled = 0
+        orders_expired = 0
+        order_outcomes: list[dict[str, object]] = []
+
+        for ord_row in open_orders:
+            # 1. Exchange-calendar DAY expiry strictly past session close
+            if (
+                ord_row.time_in_force == TimeInForce.DAY.value
+                and ord_row.expires_at_utc is not None
+                and bar_ts > _ensure_utc(ord_row.expires_at_utc)
+            ):
+                self._oms.expire_order(
+                    session,
+                    order_id=ord_row.id,
+                    reason=(
+                        f"DAY order expired at session close "
+                        f"{_ensure_utc(ord_row.expires_at_utc).isoformat()} before bar "
+                        f"{bar_ts.isoformat()}."
+                    ),
+                    request_id=request_id,
+                    expired_at=bar_ts,
+                )
+                orders_evaluated += 1
+                orders_expired += 1
+                order_outcomes.append(
+                    {
+                        "order_id": str(ord_row.id),
+                        "outcome": "EXPIRED",
+                        "reason": "DAY close passed",
+                    }
+                )
+                continue
+
+            # 2. Zero-lookahead eligibility check
+            if ord_row.eligible_after_ts is not None and bar_ts <= _ensure_utc(
+                ord_row.eligible_after_ts
+            ):
+                order_outcomes.append(
+                    {
+                        "order_id": str(ord_row.id),
+                        "outcome": "DEFERRED_NOT_ELIGIBLE",
+                        "reason": (
+                            f"Bar {bar_ts.isoformat()} <= eligible_after_ts "
+                            f"{_ensure_utc(ord_row.eligible_after_ts).isoformat()}."
+                        ),
+                    }
+                )
+                continue
+
+            orders_evaluated += 1
+
+            # 3. Pre-execution risk re-validation
+            risk_decision = self._risk.revalidate_resting_order(
+                session,
+                order=ord_row,
+                account=account,
+                instrument=instrument,
+                reference_bar=bar,
+                fee_schedule=fee_schedule,
+                request_id=request_id,
+                evaluated_at=eval_now,
+            )
+            if not risk_decision.approved or risk_decision.validated_order is None:
+                if ord_row.reserved_cash_amount > ZERO:
+                    released = self._portfolio.release_reserved_cash(
+                        session,
+                        ord_row.account_id,
+                        ord_row.id,
+                        ord_row.reserved_cash_amount,
+                        reason=f"Pre-execution risk rejected: {risk_decision.reason}",
+                    )
+                    ord_row.reserved_cash_amount = round_money(
+                        ord_row.reserved_cash_amount - released
+                    )
+                target_fail_state = (
+                    OrderStatus.EXPIRED
+                    if ord_row.status == OrderStatus.PARTIALLY_FILLED.value
+                    else OrderStatus.FAILED
+                )
+                OrderStateMachine.transition(
+                    session,
+                    ord_row,
+                    target_fail_state,
+                    reason=f"Risk check failed before execution: {risk_decision.reason}",
+                    occurred_at=bar_ts,
+                )
+                order_outcomes.append(
+                    {
+                        "order_id": str(ord_row.id),
+                        "outcome": "RISK_REJECTED_AT_EXECUTION",
+                        "reason": risk_decision.reason,
+                    }
+                )
+                continue
+
+            # 4. Conservative OHLC execution evaluation
+            remaining_qty = ord_row.quantity - ord_row.filled_quantity
+            outcome = self._adapter.simulate_fill(
+                order=risk_decision.validated_order,
+                instrument=instrument,
+                remaining_quantity=remaining_qty,
+                reference_bar=bar,
+                fee_schedule=fee_schedule,
+                as_of_utc=eval_now,
+                expected_timeframe=paper_sess.timeframe,
+                stop_already_triggered=ord_row.stop_triggered,
+                slippage_bps_override=paper_sess.slippage_bps,
+                max_participation_rate_override=paper_sess.max_participation_rate,
+                market_fill_on_open=True,
+            )
+            ord_row.last_evaluated_bar_ts = bar_ts
+            if outcome.stop_triggered_now and not ord_row.stop_triggered:
+                ord_row.stop_triggered = True
+
+            if outcome.filled and outcome.fees is not None and outcome.external_fill_id:
+                self._oms.apply_fill(
+                    session,
+                    order_id=ord_row.id,
+                    external_fill_id=outcome.external_fill_id,
+                    fill_quantity=outcome.fill_quantity,
+                    fill_price=outcome.fill_price,
+                    reference_price=outcome.reference_price,
+                    slippage_bps=outcome.slippage_bps,
+                    fees=outcome.fees,
+                    request_id=request_id,
+                    filled_at=bar_ts,
+                )
+                orders_filled += 1
+                order_outcomes.append(
+                    {
+                        "order_id": str(ord_row.id),
+                        "outcome": outcome.status,
+                        "fill_quantity": str(outcome.fill_quantity),
+                        "fill_price": str(outcome.fill_price),
+                    }
+                )
+            else:
+                order_outcomes.append(
+                    {
+                        "order_id": str(ord_row.id),
+                        "outcome": outcome.status,
+                        "reason": outcome.reason,
+                    }
+                )
+
+            if (
+                ord_row.time_in_force == TimeInForce.IOC.value
+                and ord_row.filled_quantity < ord_row.quantity
+                and not OrderStateMachine.is_terminal(ord_row.status)
+            ):
+                self._oms.expire_order(
+                    session,
+                    order_id=ord_row.id,
+                    reason="IOC order remainder expired on evaluation bar.",
+                    request_id=request_id,
+                    expired_at=bar_ts,
+                )
+                orders_expired += 1
+
+        strategy_orders_submitted = 0
+        if paper_sess.strategy_id != "manual-paper" and generate_strategy_signal:
+            strategy_orders_submitted = self._evaluate_strategy_on_bar(
+                session,
+                paper_sess=paper_sess,
+                account=account,
+                instrument=instrument,
+                current_bar=bar,
+                as_of_utc=eval_now,
+                request_id=request_id,
+            )
+
+        paper_sess.last_processed_bar_ts = bar_ts
+        paper_sess.processed_bars_count += 1
+        paper_sess.updated_at = eval_now
+
+        summary = (
+            f"Processed bar {bar.id} ({bar_ts.isoformat()}): "
+            f"evaluated={orders_evaluated}, filled={orders_filled}, "
+            f"expired={orders_expired}, strategy_signals={strategy_orders_submitted}."
+        )
+        if gap_detail:
+            summary = f"{summary} Warning: {gap_detail}"
+
+        session.add(
+            PaperSessionEventModel(
+                paper_session_id=paper_sess.id,
+                event_type="BAR_PROCESSED",
+                bar_id=bar.id,
+                bar_timestamp=bar_ts,
+                idempotency_key=event_key,
+                orders_evaluated=orders_evaluated,
+                orders_filled=orders_filled,
+                orders_expired=orders_expired,
+                summary=summary[:500],
+                details_json={
+                    "gap_detected": gap_detected,
+                    "gap_detail": gap_detail,
+                    "strategy_orders_submitted": strategy_orders_submitted,
+                    "order_outcomes": order_outcomes,
+                },
+                occurred_at=eval_now,
+            )
+        )
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="PAPER_BAR_PROCESSED",
+            entity_type="paper_session",
+            entity_id=str(paper_sess.id),
+            actor="paper_engine",
+            payload={
+                "bar_id": bar.id,
+                "bar_timestamp": bar_ts.isoformat(),
+                "orders_filled": orders_filled,
+                "gap_detected": gap_detected,
+            },
+            occurred_at=eval_now,
+        )
+        session.flush()
+        return BarProcessingResult(
+            session_id=paper_sess.id,
+            bar_id=bar.id,
+            bar_timestamp=bar_ts,
+            status="PROCESSED",
+            idempotent_replay=False,
+            gap_detected=gap_detected,
+            orders_evaluated=orders_evaluated,
+            orders_filled=orders_filled,
+            orders_expired=orders_expired,
+            strategy_orders_submitted=strategy_orders_submitted,
+            summary=summary,
+            order_outcomes=order_outcomes,
+        )
+
+    def _evaluate_strategy_on_bar(
+        self,
+        session: Session,
+        *,
+        paper_sess: PaperTradingSessionModel,
+        account: PortfolioAccountModel,
+        instrument: InstrumentModel,
+        current_bar: OhlcvBarModel,
+        as_of_utc: datetime,
+        request_id: str,
+    ) -> int:
+        bar_ts = _ensure_utc(current_bar.bar_timestamp)
+        # Strict zero-lookahead query: only bars <= current_bar.bar_timestamp
+        hist_rows = list(
+            session.execute(
+                select(OhlcvBarModel)
+                .where(
+                    OhlcvBarModel.instrument_id == instrument.id,
+                    OhlcvBarModel.timeframe == paper_sess.timeframe,
+                    OhlcvBarModel.bar_timestamp <= bar_ts,
+                )
+                .order_by(OhlcvBarModel.bar_timestamp.asc())
+            )
+            .scalars()
+            .all()
+        )
+        spec = self._instruments.to_spec(instrument)
+        market_bars = [
+            MarketBar(
+                instrument=spec.instrument_id,
+                timestamp=_ensure_utc(row.bar_timestamp),
+                open=row.open,
+                high=row.high,
+                low=row.low,
+                close=row.close,
+                volume=row.volume,
+            )
+            for row in hist_rows
+        ]
+        pos = session.execute(
+            select(PositionModel).where(
+                PositionModel.account_id == account.id,
+                PositionModel.instrument_id == instrument.id,
+            )
+        ).scalar_one_or_none()
+        held_qty = pos.quantity if pos is not None else ZERO
+        avail_cash = round_money(account.cash_balance - account.reserved_cash)
+        equity = round_money(account.cash_balance + (held_qty * current_bar.close))
+
+        strategy = StrategyRegistry.create(paper_sess.strategy_id, paper_sess.strategy_params)
+        decision = strategy.evaluate_bar(
+            StrategyContext(
+                instrument=spec,
+                timeframe=paper_sess.timeframe,
+                bars_up_to_now=market_bars,
+                position_quantity=held_qty,
+                available_cash=avail_cash,
+                equity_value=equity,
+            )
+        )
+        if decision.action == "HOLD":
+            return 0
+
+        if decision.action == "BUY":
+            if held_qty > ZERO:
+                return 0
+            target_alloc = min(decision.target_allocation_pct or Decimal("0.20"), Decimal("0.25"))
+            budget = round_money(equity * target_alloc)
+            usable = min(budget, avail_cash)
+            if usable <= ZERO:
+                return 0
+            raw_qty = usable / current_bar.close
+            qty = quantize_to_step(raw_qty, instrument.lot_size, rounding=ROUND_DOWN)
+            if qty <= ZERO:
+                return 0
+            side = OrderSide.BUY
+        else:
+            if held_qty <= ZERO:
+                return 0
+            qty = quantize_to_step(held_qty, instrument.lot_size, rounding=ROUND_DOWN)
+            if qty <= ZERO:
+                return 0
+            side = OrderSide.SELL
+
+        idem_key = f"SIG:{paper_sess.id}:{current_bar.id}:{side.value}"
+        res = self._oms.submit_order(
+            session,
+            account_id=account.id,
+            instrument_id=instrument.id,
+            idempotency_key=idem_key,
+            side=side,
+            order_type=decision.order_type,
+            quantity=qty,
+            limit_price=decision.limit_price,
+            stop_price=decision.stop_price,
+            time_in_force=TimeInForce.DAY,
+            strategy_id=paper_sess.strategy_id,
+            fee_schedule_code=paper_sess.fee_schedule_code,
+            reference_timeframe=paper_sess.timeframe,
+            simulate_fill=False,  # Next-bar (t+1) execution only: zero same-bar lookahead
+            request_id=request_id,
+            as_of_utc=as_of_utc,
+            paper_session_id=paper_sess.id,
+            eligible_after_ts=bar_ts,
+        )
+        return 0 if res.idempotent_replay else 1
+
+    def process_pending_bars(
+        self,
+        session: Session,
+        *,
+        paper_session_id: uuid.UUID,
+        as_of_utc: datetime | None = None,
+        limit: int = 500,
+        request_id: str = "system",
+    ) -> list[BarProcessingResult]:
+        """Process all chronologically newer persisted bars for a RUNNING session."""
+        paper_sess = session.get(PaperTradingSessionModel, paper_session_id)
+        if paper_sess is None:
+            raise ResourceNotFoundError(f"Paper trading session '{paper_session_id}' not found.")
+        stmt = select(OhlcvBarModel).where(
+            OhlcvBarModel.instrument_id == paper_sess.instrument_id,
+            OhlcvBarModel.timeframe == paper_sess.timeframe,
+        )
+        if paper_sess.last_processed_bar_ts is not None:
+            stmt = stmt.where(OhlcvBarModel.bar_timestamp > paper_sess.last_processed_bar_ts)
+        stmt = stmt.order_by(OhlcvBarModel.bar_timestamp.asc()).limit(limit)
+        bars = list(session.execute(stmt).scalars().all())
+        results: list[BarProcessingResult] = []
+        for bar in bars:
+            results.append(
+                self.process_market_bar_event(
+                    session,
+                    paper_session_id=paper_session_id,
+                    bar_id=bar.id,
+                    as_of_utc=as_of_utc,
+                    request_id=request_id,
+                )
+            )
+        return results

@@ -314,6 +314,8 @@ class SubmitOrderRequest(BaseModel):
     reference_timeframe: Literal["1m", "5m", "15m", "1h", "1d"] | None = None
     environment: ExecutionEnvironment = ExecutionEnvironment.PAPER
     simulate_fill: bool = True
+    paper_session_id: uuid.UUID | None = None
+    eligible_after_ts: datetime | None = None
 
 
 class CancelOrderRequest(BaseModel):
@@ -324,6 +326,7 @@ class OrderResponse(BaseModel):
     id: uuid.UUID
     account_id: uuid.UUID
     instrument_id: uuid.UUID
+    paper_session_id: uuid.UUID | None = None
     idempotency_key: str
     client_order_id: str
     environment: str
@@ -335,10 +338,14 @@ class OrderResponse(BaseModel):
     filled_quantity: StrictDecimal
     limit_price: StrictDecimal | None
     stop_price: StrictDecimal | None
+    stop_triggered: bool = False
     status: str
     rejection_reason: str | None
     fee_schedule_code: str | None
     reserved_cash_amount: StrictDecimal
+    eligible_after_ts: datetime | None = None
+    last_evaluated_bar_ts: datetime | None = None
+    expires_at_utc: datetime | None = None
     idempotent_replay: bool = False
     created_at: datetime
     updated_at: datetime
@@ -686,3 +693,108 @@ class BacktestComparisonResponse(BaseModel):
     execution_model: str
     risk_free_rate: StrictDecimal
     runs: list[BacktestComparisonItemResponse]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Paper Trading Sessions, Event Execution & Reconciliation Schemas
+# ---------------------------------------------------------------------------
+
+
+class CreatePaperSessionRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    account_id: uuid.UUID
+    instrument_id: uuid.UUID
+    strategy_id: str = Field(default="manual-paper", min_length=1, max_length=64)
+    strategy_params: dict[str, object] = Field(default_factory=dict)
+    timeframe: Literal["1m", "5m", "15m", "1h", "1d"] = "1d"
+    slippage_bps: StrictDecimal | None = None
+    max_participation_rate: StrictDecimal | None = None
+    fee_schedule_code: str | None = Field(default=None, max_length=64)
+
+
+class PaperSessionStopRequest(BaseModel):
+    reason: str = Field(default="Stopped by operator", min_length=1, max_length=255)
+    cancel_open_orders: bool = False
+
+
+class PaperSessionTransitionRequest(BaseModel):
+    reason: str = Field(default="Operator action", min_length=1, max_length=255)
+
+
+class ProcessMarketBarRequest(BaseModel):
+    bar_id: int = Field(ge=1)
+    as_of_utc: datetime | None = None
+    generate_strategy_signal: bool = True
+
+
+class ProcessPendingBarsRequest(BaseModel):
+    as_of_utc: datetime | None = None
+    limit: int = Field(default=500, ge=1, le=2000)
+
+
+class PaperSessionResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    account_id: uuid.UUID
+    instrument_id: uuid.UUID
+    strategy_id: str
+    strategy_params: dict[str, object]
+    timeframe: str
+    status: str
+    slippage_bps: StrictDecimal
+    max_participation_rate: StrictDecimal
+    fee_schedule_code: str | None
+    last_processed_bar_ts: datetime | None
+    processed_bars_count: int
+    started_at: datetime | None
+    paused_at: datetime | None
+    stopped_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PaperSessionEventResponse(BaseModel):
+    id: int
+    paper_session_id: uuid.UUID
+    event_type: str
+    bar_id: int | None
+    bar_timestamp: datetime | None
+    idempotency_key: str
+    orders_evaluated: int
+    orders_filled: int
+    orders_expired: int
+    summary: str
+    details_json: dict[str, object]
+    occurred_at: datetime
+
+
+class BarProcessingResponse(BaseModel):
+    session_id: uuid.UUID
+    bar_id: int
+    bar_timestamp: datetime
+    status: str
+    idempotent_replay: bool
+    gap_detected: bool
+    orders_evaluated: int
+    orders_filled: int
+    orders_expired: int
+    strategy_orders_submitted: int
+    summary: str
+    order_outcomes: list[dict[str, object]]
+
+
+class ReconciliationRunResponse(BaseModel):
+    id: uuid.UUID
+    account_id: uuid.UUID
+    status: str
+    orders_inspected: int
+    fills_inspected: int
+    positions_inspected: int
+    sessions_inspected: int
+    ledger_balance: StrictDecimal
+    cash_balance: StrictDecimal
+    reserved_cash: StrictDecimal
+    discrepancy_count: int
+    discrepancies: list[dict[str, object]]
+    actions_taken: list[dict[str, object]]
+    occurred_at: datetime

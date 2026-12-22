@@ -16,6 +16,11 @@ from backend.storage.models.orders_and_audit import (
     RiskEvaluationModel,
     RiskPolicyModel,
 )
+from backend.storage.models.paper_trading import (
+    ExecutionReconciliationRunModel,
+    PaperSessionEventModel,
+    PaperTradingSessionModel,
+)
 from backend.storage.models.portfolio import (
     JournalEntryModel,
     LedgerPostingModel,
@@ -39,6 +44,7 @@ __all__ = [
     "BacktestTradeModel",
     "CalendarOverrideModel",
     "CalendarVerificationHistoryModel",
+    "ExecutionReconciliationRunModel",
     "FeeScheduleModel",
     "HistoricalDatasetBarModel",
     "HistoricalDatasetModel",
@@ -50,6 +56,8 @@ __all__ = [
     "OrderFillModel",
     "OrderModel",
     "OrderStateTransitionModel",
+    "PaperSessionEventModel",
+    "PaperTradingSessionModel",
     "PortfolioAccountModel",
     "PositionModel",
     "RiskEvaluationModel",

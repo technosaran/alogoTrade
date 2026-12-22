@@ -17,6 +17,7 @@ from backend.core.domain import (
     OrderSide,
     OrderStatus,
     OrderType,
+    PaperSessionStatus,
     TimeInForce,
 )
 from backend.core.exceptions import (
@@ -29,6 +30,7 @@ from backend.core.money import ZERO, format_decimal, round_money
 from backend.execution.fees import FeeScheduleService
 from backend.execution.paper_adapter import PaperExecutionAdapter
 from backend.execution.state_machine import OrderStateMachine
+from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.market_data.instruments import InstrumentService
 from backend.monitoring.audit import AuditService
@@ -40,7 +42,16 @@ from backend.storage.models.orders_and_audit import (
     OrderStateTransitionModel,
     RiskEvaluationModel,
 )
+from backend.storage.models.paper_trading import PaperTradingSessionModel
 from backend.storage.models.portfolio import PortfolioAccountModel
+
+
+def _ensure_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +73,10 @@ def compute_order_request_hash(
     limit_price: Decimal | None,
     stop_price: Decimal | None,
     time_in_force: TimeInForce,
+    paper_session_id: uuid.UUID | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest of order parameters for idempotency checks."""
-    canonical = {
+    canonical: dict[str, object] = {
         "account_id": str(account_id),
         "instrument_id": str(instrument_id),
         "side": side.value,
@@ -74,6 +86,8 @@ def compute_order_request_hash(
         "stop_price": format_decimal(stop_price) if stop_price is not None else None,
         "time_in_force": time_in_force.value,
     }
+    if paper_session_id is not None:
+        canonical["paper_session_id"] = str(paper_session_id)
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -89,6 +103,7 @@ class OrderManagementService:
         ingestion: MarketDataIngestionService | None = None,
         portfolio: PortfolioAccountingService | None = None,
         fees: FeeScheduleService | None = None,
+        calendars: MarketCalendarService | None = None,
         risk_validator: PreTradeRiskValidator | None = None,
         paper_adapter: PaperExecutionAdapter | None = None,
         audit: AuditService | None = None,
@@ -98,9 +113,11 @@ class OrderManagementService:
         self._ingestion = ingestion or MarketDataIngestionService(self._instruments)
         self._portfolio = portfolio or PortfolioAccountingService(self._ingestion)
         self._fees = fees or FeeScheduleService()
+        self._calendars = calendars or MarketCalendarService()
         self._audit = audit or AuditService()
         self._risk = risk_validator or PreTradeRiskValidator(
             settings=settings,
+            calendar_service=self._calendars,
             ingestion_service=self._ingestion,
             audit_service=self._audit,
         )
@@ -144,6 +161,8 @@ class OrderManagementService:
         simulate_fill: bool = True,
         request_id: str = "system",
         as_of_utc: datetime | None = None,
+        paper_session_id: uuid.UUID | None = None,
+        eligible_after_ts: datetime | None = None,
     ) -> OrderSubmissionResult:
         """Validate, risk-check, reserve cash, and submit an idempotent paper order."""
         if environment == ExecutionEnvironment.LIVE or self._settings.LIVE_TRADING_ENABLED:
@@ -164,6 +183,7 @@ class OrderManagementService:
             limit_price=limit_price,
             stop_price=stop_price,
             time_in_force=time_in_force,
+            paper_session_id=paper_session_id,
         )
 
         existing = session.execute(
@@ -181,10 +201,36 @@ class OrderManagementService:
                 risk_approved=existing.status != OrderStatus.RISK_REJECTED.value,
             )
 
-        now_utc = (as_of_utc or datetime.now(UTC)).astimezone(UTC)
+        now_utc = _ensure_utc(as_of_utc) or datetime.now(UTC)
         account = self._lock_account(session, account_id)
         instrument = self._instruments.get_instrument(session, instrument_id)
         spec = self._instruments.to_spec(instrument)
+
+        paper_sess: PaperTradingSessionModel | None = None
+        if paper_session_id is not None:
+            paper_sess = session.get(PaperTradingSessionModel, paper_session_id)
+            if paper_sess is None:
+                raise ResourceNotFoundError(
+                    f"Paper trading session '{paper_session_id}' not found."
+                )
+            if paper_sess.account_id != account.id or paper_sess.instrument_id != instrument.id:
+                raise DomainValidationError(
+                    "Order account/instrument does not match target paper trading session."
+                )
+            if paper_sess.status == PaperSessionStatus.STOPPED.value:
+                raise ConflictError(
+                    "Cannot submit orders into a STOPPED paper trading session.",
+                    code="SESSION_STOPPED",
+                )
+            if simulate_fill and paper_sess.status == PaperSessionStatus.PAUSED.value:
+                raise ConflictError(
+                    "Cannot immediately execute fill while paper trading session is PAUSED.",
+                    code="SESSION_PAUSED",
+                )
+            if fee_schedule_code is None and paper_sess.fee_schedule_code is not None:
+                fee_schedule_code = paper_sess.fee_schedule_code
+            if reference_timeframe is None:
+                reference_timeframe = paper_sess.timeframe
 
         fee_schedule = self._fees.resolve_for_instrument(
             session,
@@ -196,9 +242,29 @@ class OrderManagementService:
             as_of_date=now_utc.date(),
         )
 
+        expires_at_utc: datetime | None = None
+        if time_in_force == TimeInForce.DAY:
+            expires_at_utc = self._calendars.compute_day_order_expiry_utc(
+                session,
+                instrument.calendar_code,
+                submitted_at_utc=now_utc,
+            )
+
+        effective_eligible_after: datetime | None
+        if eligible_after_ts is not None:
+            effective_eligible_after = _ensure_utc(eligible_after_ts)
+        elif paper_sess is not None and paper_sess.last_processed_bar_ts is not None:
+            sess_bar_ts = _ensure_utc(paper_sess.last_processed_bar_ts)
+            effective_eligible_after = (
+                max(now_utc, sess_bar_ts) if sess_bar_ts is not None else now_utc
+            )
+        else:
+            effective_eligible_after = now_utc
+
         order = OrderModel(
             account_id=account.id,
             instrument_id=instrument.id,
+            paper_session_id=paper_session_id,
             idempotency_key=clean_key,
             client_order_id=f"CLI-{uuid.uuid4().hex[:20]}",
             request_hash=req_hash,
@@ -211,15 +277,35 @@ class OrderManagementService:
             filled_quantity=ZERO,
             limit_price=limit_price,
             stop_price=stop_price,
-            status=OrderStatus.PENDING_RISK.value,
+            stop_triggered=False,
+            status=OrderStatus.CREATED.value,
             fee_schedule_code=fee_schedule.schedule_id,
             reserved_cash_amount=ZERO,
+            eligible_after_ts=effective_eligible_after,
+            last_evaluated_bar_ts=None,
+            expires_at_utc=expires_at_utc,
             created_at=now_utc,
             updated_at=now_utc,
         )
         session.add(order)
         session.flush()
-        OrderStateMachine.record_initial(session, order, occurred_at=now_utc)
+        OrderStateMachine.record_initial(
+            session, order, reason="Order created", occurred_at=now_utc
+        )
+        OrderStateMachine.transition(
+            session,
+            order,
+            OrderStatus.VALIDATED,
+            reason="Order structure and instrument parameters validated",
+            occurred_at=now_utc,
+        )
+        OrderStateMachine.transition(
+            session,
+            order,
+            OrderStatus.PENDING_RISK,
+            reason="Queued for independent pre-trade risk validation",
+            occurred_at=now_utc,
+        )
 
         decision, reserve_needed = self._risk.evaluate_order(
             session,
@@ -260,7 +346,7 @@ class OrderManagementService:
             reason="Dispatched to paper execution adapter",
             occurred_at=now_utc,
         )
-        receipt = self._adapter.submit_order(decision.validated_order)
+        receipt = self._adapter.submit_order(decision.validated_order, submitted_at=now_utc)
         OrderStateMachine.transition(
             session,
             order,
@@ -284,7 +370,14 @@ class OrderManagementService:
                 fee_schedule=fee_schedule,
                 as_of_utc=now_utc,
                 expected_timeframe=reference_timeframe,
+                stop_already_triggered=order.stop_triggered,
+                slippage_bps_override=paper_sess.slippage_bps if paper_sess is not None else None,
+                max_participation_rate_override=(
+                    paper_sess.max_participation_rate if paper_sess is not None else None
+                ),
             )
+            if outcome.stop_triggered_now and not order.stop_triggered:
+                order.stop_triggered = True
             if outcome.filled and outcome.fees is not None and outcome.external_fill_id:
                 self.apply_fill(
                     session,
@@ -297,6 +390,21 @@ class OrderManagementService:
                     fees=outcome.fees,
                     request_id=request_id,
                     filled_at=now_utc,
+                )
+            if (
+                time_in_force == TimeInForce.IOC
+                and order.filled_quantity < order.quantity
+                and not OrderStateMachine.is_terminal(order.status)
+            ):
+                self.expire_order(
+                    session,
+                    order_id=order.id,
+                    reason=(
+                        f"IOC order unfilled remainder expired immediately ({outcome.status}: "
+                        f"{outcome.reason})."
+                    ),
+                    request_id=request_id,
+                    expired_at=now_utc,
                 )
 
         self._audit.record(
@@ -347,8 +455,16 @@ class OrderManagementService:
             raise DomainValidationError(
                 f"Overfill rejected: {order.filled_quantity} + {fill_quantity} > {order.quantity}."
             )
+        if (
+            order.status == OrderStatus.CANCEL_REQUESTED.value
+            and order.filled_quantity + fill_quantity < order.quantity
+        ):
+            raise ConflictError(
+                "Cannot record partial fill while order cancellation is in progress.",
+                code="CANCEL_IN_PROGRESS",
+            )
 
-        now_utc = (filled_at or datetime.now(UTC)).astimezone(UTC)
+        now_utc = _ensure_utc(filled_at) or datetime.now(UTC)
         instrument = self._instruments.get_instrument(session, order.instrument_id)
         fill_id = uuid.uuid4()
 
@@ -448,7 +564,7 @@ class OrderManagementService:
                 code="ORDER_TERMINAL",
             )
 
-        now_utc = (cancelled_at or datetime.now(UTC)).astimezone(UTC)
+        now_utc = _ensure_utc(cancelled_at) or datetime.now(UTC)
         OrderStateMachine.transition(
             session,
             order,
@@ -501,7 +617,7 @@ class OrderManagementService:
                 f"Cannot expire order in terminal status {order.status}.",
                 code="ORDER_TERMINAL",
             )
-        now_utc = (expired_at or datetime.now(UTC)).astimezone(UTC)
+        now_utc = _ensure_utc(expired_at) or datetime.now(UTC)
         if order.reserved_cash_amount > ZERO:
             released = self._portfolio.release_reserved_cash(
                 session,
@@ -514,6 +630,16 @@ class OrderManagementService:
 
         OrderStateMachine.transition(
             session, order, OrderStatus.EXPIRED, reason=reason, occurred_at=now_utc
+        )
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="ORDER_EXPIRED",
+            entity_type="order",
+            entity_id=str(order.id),
+            actor="oms",
+            payload={"reason": reason, "filled_quantity": str(order.filled_quantity)},
+            occurred_at=now_utc,
         )
         return order
 

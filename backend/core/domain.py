@@ -61,6 +61,8 @@ class ExecutionEnvironment(StrEnum):
 class OrderStatus(StrEnum):
     """Order Management System (OMS) lifecycle states."""
 
+    CREATED = "CREATED"
+    VALIDATED = "VALIDATED"
     PENDING_RISK = "PENDING_RISK"
     RISK_REJECTED = "RISK_REJECTED"
     APPROVED = "APPROVED"
@@ -72,6 +74,15 @@ class OrderStatus(StrEnum):
     CANCELLED = "CANCELLED"
     EXPIRED = "EXPIRED"
     FAILED = "FAILED"
+
+
+class PaperSessionStatus(StrEnum):
+    """Lifecycle states for persistent Phase 3 paper trading sessions."""
+
+    CREATED = "CREATED"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    STOPPED = "STOPPED"
 
 
 TERMINAL_ORDER_STATUSES: frozenset[OrderStatus] = frozenset(
