@@ -1,7 +1,7 @@
 """Phase 3 deterministic, event-driven paper trading session engine."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 import uuid
 
@@ -29,7 +29,11 @@ from backend.execution.fees import FeeScheduleService
 from backend.execution.oms import OrderManagementService
 from backend.execution.paper_adapter import PaperExecutionAdapter
 from backend.execution.state_machine import OrderStateMachine
-from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.calendars import (
+    MarketCalendarService,
+    is_order_expired_at,
+    validate_timezone_name,
+)
 from backend.market_data.ingestion import (
     SUPPORTED_BAR_TIMEFRAMES,
     MarketDataIngestionService,
@@ -39,6 +43,7 @@ from backend.market_data.instruments import InstrumentService
 from backend.monitoring.audit import AuditService
 from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.validator import PreTradeRiskValidator
+from backend.storage.models.calendars import CalendarOverrideModel, TradingCalendarModel
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.market_data import OhlcvBarModel
 from backend.storage.models.orders_and_audit import OrderModel
@@ -46,6 +51,8 @@ from backend.storage.models.paper_trading import PaperSessionEventModel, PaperTr
 from backend.storage.models.portfolio import PortfolioAccountModel, PositionModel
 from backend.strategies.base import StrategyContext
 from backend.strategies.registry import StrategyRegistry
+
+GAP_POLICIES: frozenset[str] = frozenset({"REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"})
 
 _TIMEFRAME_EXPECTED_DELTAS: dict[str, timedelta] = {
     "1m": timedelta(minutes=1),
@@ -69,7 +76,7 @@ class BarProcessingResult:
     session_id: uuid.UUID
     bar_id: int
     bar_timestamp: datetime
-    status: str  # PROCESSED | IDEMPOTENT_REPLAY | STALE_DATA | NO_LIQUIDITY
+    status: str  # PROCESSED | IDEMPOTENT_REPLAY | GAP_BLOCKED | STALE_DATA | NO_LIQUIDITY
     idempotent_replay: bool
     gap_detected: bool
     orders_evaluated: int
@@ -78,6 +85,8 @@ class BarProcessingResult:
     strategy_orders_submitted: int
     summary: str
     order_outcomes: list[dict[str, object]]
+    gap_policy: str = "REJECT_INCOMPLETE"
+    execution_decision: str = "EXECUTED"
 
 
 class PaperTradingEngine:
@@ -159,6 +168,7 @@ class PaperTradingEngine:
         slippage_bps: Decimal | None = None,
         max_participation_rate: Decimal | None = None,
         fee_schedule_code: str | None = None,
+        gap_policy: str = "REJECT_INCOMPLETE",
         request_id: str = "system",
     ) -> PaperTradingSessionModel:
         """Create a persistent paper trading session bound to an account and instrument."""
@@ -166,6 +176,12 @@ class PaperTradingEngine:
         clean_name = name.strip()
         if not clean_name:
             raise DomainValidationError("Session name cannot be empty.")
+
+        clean_gap_policy = gap_policy.strip().upper()
+        if clean_gap_policy not in GAP_POLICIES:
+            raise DomainValidationError(
+                f"Invalid gap_policy '{gap_policy}'; expected one of {sorted(GAP_POLICIES)}."
+            )
 
         account = session.get(PortfolioAccountModel, account_id)
         if account is None:
@@ -230,6 +246,7 @@ class PaperTradingEngine:
             slippage_bps=eff_slip,
             max_participation_rate=eff_part,
             fee_schedule_code=resolved_fee.schedule_id,
+            gap_policy=clean_gap_policy,
             last_processed_bar_ts=None,
             processed_bars_count=0,
             created_at=now_utc,
@@ -244,12 +261,14 @@ class PaperTradingEngine:
                 event_type="SESSION_CREATED",
                 idempotency_key=f"CREATED:{paper_sess.id}",
                 summary=(
-                    f"Created paper trading session '{clean_name}' ({clean_strategy}, {clean_tf})."
+                    f"Created paper trading session '{clean_name}' "
+                    f"({clean_strategy}, {clean_tf}, gap_policy={clean_gap_policy})."
                 ),
                 details_json={
                     "strategy_id": clean_strategy,
                     "timeframe": clean_tf,
                     "fee_schedule_code": resolved_fee.schedule_id,
+                    "gap_policy": clean_gap_policy,
                 },
                 occurred_at=now_utc,
             )
@@ -567,6 +586,10 @@ class PaperTradingEngine:
                 strategy_orders_submitted=sig_cnt,
                 summary=existing_evt.summary,
                 order_outcomes=replay_outcomes,
+                gap_policy=str(existing_evt.details_json.get("gap_policy", paper_sess.gap_policy)),
+                execution_decision=str(
+                    existing_evt.details_json.get("execution_decision", "IDEMPOTENT_REPLAY")
+                ),
             )
 
         if paper_sess.last_processed_bar_ts is not None:
@@ -619,20 +642,17 @@ class PaperTradingEngine:
                 strategy_orders_submitted=0,
                 summary=bar_reason,
                 order_outcomes=[],
+                gap_policy=paper_sess.gap_policy,
+                execution_decision="BLOCKED_STALE",
             )
 
-        gap_detected = False
-        gap_detail: str | None = None
-        if paper_sess.last_processed_bar_ts is not None:
-            last_ts = _ensure_utc(paper_sess.last_processed_bar_ts)
-            expected_delta = _TIMEFRAME_EXPECTED_DELTAS.get(paper_sess.timeframe, timedelta(days=1))
-            max_normal_delta = expected_delta if paper_sess.timeframe != "1d" else timedelta(days=4)
-            if (bar_ts - last_ts) > max_normal_delta:
-                gap_detected = True
-                gap_detail = (
-                    f"Missing interval gap detected between {last_ts.isoformat()} "
-                    f"and {bar_ts.isoformat()} ({paper_sess.timeframe})."
-                )
+        gap_detected, gap_detail, gap_metadata = self._detect_interval_gap(
+            session,
+            cal=self._calendars.get_calendar(session, instrument.calendar_code),
+            timeframe=paper_sess.timeframe,
+            last_bar_ts=paper_sess.last_processed_bar_ts,
+            current_bar_ts=bar_ts,
+        )
 
         account = self._oms._lock_account(session, paper_sess.account_id)
         spec = self._instruments.to_spec(instrument)
@@ -659,25 +679,144 @@ class PaperTradingEngine:
             open_orders_stmt = open_orders_stmt.with_for_update()
         open_orders = list(session.execute(open_orders_stmt).scalars().all())
 
+        # Fail-closed gap safety: under REJECT_INCOMPLETE, expire overdue DAY orders at/after
+        # expiry boundary but preserve all active orders untouched without new fills or signals.
+        if gap_detected and paper_sess.gap_policy == "REJECT_INCOMPLETE":
+            blocked_evaluated = 0
+            blocked_expired = 0
+            blocked_outcomes: list[dict[str, object]] = []
+            affected_order_ids: list[str] = []
+
+            for ord_row in open_orders:
+                affected_order_ids.append(str(ord_row.id))
+                if ord_row.time_in_force == TimeInForce.DAY.value and is_order_expired_at(
+                    ord_row.expires_at_utc, bar_ts
+                ):
+                    self._oms.expire_order(
+                        session,
+                        order_id=ord_row.id,
+                        reason=(
+                            f"DAY order expired at session close "
+                            f"{_ensure_utc(ord_row.expires_at_utc).isoformat()} "
+                            f"(bar {bar_ts.isoformat()})."
+                            if ord_row.expires_at_utc is not None
+                            else "DAY order expired."
+                        ),
+                        request_id=request_id,
+                        expired_at=bar_ts,
+                    )
+                    blocked_evaluated += 1
+                    blocked_expired += 1
+                    blocked_outcomes.append(
+                        {
+                            "order_id": str(ord_row.id),
+                            "outcome": "EXPIRED",
+                            "reason": "DAY expiry boundary reached",
+                        }
+                    )
+                else:
+                    blocked_outcomes.append(
+                        {
+                            "order_id": str(ord_row.id),
+                            "outcome": "DEFERRED_GAP_BLOCKED",
+                            "reason": gap_detail or "Market-data gap blocks execution.",
+                        }
+                    )
+
+            last_ts_tag = (
+                _ensure_utc(paper_sess.last_processed_bar_ts).isoformat()
+                if paper_sess.last_processed_bar_ts is not None
+                else "NONE"
+            )
+            gap_key = f"GAP_BLOCKED:{bar.id}:{last_ts_tag}:{bar_ts.isoformat()}"
+            block_summary = (
+                f"Blocked bar {bar.id} ({bar_ts.isoformat()}) under "
+                f"gap_policy='REJECT_INCOMPLETE': {gap_detail}"
+            )
+            existing_gap_evt = session.execute(
+                select(PaperSessionEventModel).where(
+                    PaperSessionEventModel.paper_session_id == paper_sess.id,
+                    PaperSessionEventModel.idempotency_key == gap_key,
+                )
+            ).scalar_one_or_none()
+            if existing_gap_evt is None:
+                session.add(
+                    PaperSessionEventModel(
+                        paper_session_id=paper_sess.id,
+                        event_type="BAR_GAP_BLOCKED",
+                        bar_id=bar.id,
+                        bar_timestamp=bar_ts,
+                        idempotency_key=gap_key,
+                        orders_evaluated=blocked_evaluated,
+                        orders_filled=0,
+                        orders_expired=blocked_expired,
+                        summary=block_summary[:500],
+                        details_json={
+                            "gap_detected": True,
+                            "gap_detail": gap_detail,
+                            "gap_metadata": gap_metadata,
+                            "gap_policy": paper_sess.gap_policy,
+                            "execution_decision": "BLOCKED",
+                            "affected_order_ids": affected_order_ids,
+                            "order_outcomes": blocked_outcomes,
+                            "strategy_orders_submitted": 0,
+                        },
+                        occurred_at=eval_now,
+                    )
+                )
+                self._audit.record(
+                    session,
+                    request_id=request_id,
+                    event_type="PAPER_BAR_GAP_BLOCKED",
+                    entity_type="paper_session",
+                    entity_id=str(paper_sess.id),
+                    actor="paper_engine",
+                    payload={
+                        "bar_id": bar.id,
+                        "bar_timestamp": bar_ts.isoformat(),
+                        "gap_policy": paper_sess.gap_policy,
+                        "gap_detail": gap_detail or "",
+                        "affected_orders": len(affected_order_ids),
+                    },
+                    occurred_at=eval_now,
+                )
+                session.flush()
+            return BarProcessingResult(
+                session_id=paper_sess.id,
+                bar_id=bar.id,
+                bar_timestamp=bar_ts,
+                status="GAP_BLOCKED",
+                idempotent_replay=existing_gap_evt is not None,
+                gap_detected=True,
+                orders_evaluated=blocked_evaluated,
+                orders_filled=0,
+                orders_expired=blocked_expired,
+                strategy_orders_submitted=0,
+                summary=block_summary,
+                order_outcomes=blocked_outcomes,
+                gap_policy=paper_sess.gap_policy,
+                execution_decision="BLOCKED",
+            )
+
         orders_evaluated = 0
         orders_filled = 0
         orders_expired = 0
         order_outcomes: list[dict[str, object]] = []
 
         for ord_row in open_orders:
-            # 1. Exchange-calendar DAY expiry strictly past session close
-            if (
-                ord_row.time_in_force == TimeInForce.DAY.value
-                and ord_row.expires_at_utc is not None
-                and bar_ts > _ensure_utc(ord_row.expires_at_utc)
+            # 1. Exchange-calendar DAY expiry with inclusive boundary (>= expires_at_utc)
+            if ord_row.time_in_force == TimeInForce.DAY.value and is_order_expired_at(
+                ord_row.expires_at_utc, bar_ts
             ):
                 self._oms.expire_order(
                     session,
                     order_id=ord_row.id,
                     reason=(
                         f"DAY order expired at session close "
-                        f"{_ensure_utc(ord_row.expires_at_utc).isoformat()} before bar "
-                        f"{bar_ts.isoformat()}."
+                        f"{_ensure_utc(ord_row.expires_at_utc).isoformat()} "
+                        f"(bar {bar_ts.isoformat()})."
+                        if ord_row.expires_at_utc is not None
+                        else "DAY order expired."
                     ),
                     request_id=request_id,
                     expired_at=bar_ts,
@@ -688,7 +827,7 @@ class PaperTradingEngine:
                     {
                         "order_id": str(ord_row.id),
                         "outcome": "EXPIRED",
-                        "reason": "DAY close passed",
+                        "reason": "DAY close boundary reached",
                     }
                 )
                 continue
@@ -835,13 +974,14 @@ class PaperTradingEngine:
         paper_sess.processed_bars_count += 1
         paper_sess.updated_at = eval_now
 
+        exec_decision = "ALLOWED_EXPLICIT_GAP" if gap_detected else "EXECUTED"
         summary = (
             f"Processed bar {bar.id} ({bar_ts.isoformat()}): "
             f"evaluated={orders_evaluated}, filled={orders_filled}, "
             f"expired={orders_expired}, strategy_signals={strategy_orders_submitted}."
         )
         if gap_detail:
-            summary = f"{summary} Warning: {gap_detail}"
+            summary = f"{summary} Warning (gap_policy={paper_sess.gap_policy}): {gap_detail}"
 
         session.add(
             PaperSessionEventModel(
@@ -857,6 +997,10 @@ class PaperTradingEngine:
                 details_json={
                     "gap_detected": gap_detected,
                     "gap_detail": gap_detail,
+                    "gap_metadata": gap_metadata,
+                    "gap_policy": paper_sess.gap_policy,
+                    "execution_decision": exec_decision,
+                    "affected_order_ids": [str(o.id) for o in open_orders],
                     "strategy_orders_submitted": strategy_orders_submitted,
                     "order_outcomes": order_outcomes,
                 },
@@ -875,6 +1019,8 @@ class PaperTradingEngine:
                 "bar_timestamp": bar_ts.isoformat(),
                 "orders_filled": orders_filled,
                 "gap_detected": gap_detected,
+                "gap_policy": paper_sess.gap_policy,
+                "execution_decision": exec_decision,
             },
             occurred_at=eval_now,
         )
@@ -892,7 +1038,181 @@ class PaperTradingEngine:
             strategy_orders_submitted=strategy_orders_submitted,
             summary=summary,
             order_outcomes=order_outcomes,
+            gap_policy=paper_sess.gap_policy,
+            execution_decision=exec_decision,
         )
+
+    @staticmethod
+    def _detect_interval_gap(
+        session: Session,
+        *,
+        cal: TradingCalendarModel,
+        timeframe: str,
+        last_bar_ts: datetime | None,
+        current_bar_ts: datetime,
+    ) -> tuple[bool, str | None, dict[str, object]]:
+        """Detect genuine missing trading bars vs normal weekends/holidays using declared calendars.
+
+        Never invents or assumes calendar coverage: if coverage bounds are absent or do not
+        cover [last_local_date, current_local_date], treats interval as unknown coverage gap.
+        """
+        if last_bar_ts is None:
+            return False, None, {"type": "FIRST_BAR"}
+
+        last_utc = _ensure_utc(last_bar_ts)
+        cur_utc = _ensure_utc(current_bar_ts)
+        tz = validate_timezone_name(cal.timezone)
+        last_local = last_utc.astimezone(tz)
+        cur_local = cur_utc.astimezone(tz)
+        last_date = last_local.date()
+        cur_date = cur_local.date()
+
+        if (
+            cal.coverage_start_date is None
+            or cal.coverage_end_date is None
+            or last_date < cal.coverage_start_date
+            or cur_date > cal.coverage_end_date
+        ):
+            reason = (
+                f"Calendar '{cal.code}' coverage "
+                f"({cal.coverage_start_date}..{cal.coverage_end_date}) does not cover "
+                f"[{last_date.isoformat()}..{cur_date.isoformat()}]; failing closed on unknown "
+                "holiday/session schedule."
+            )
+            return (
+                True,
+                reason,
+                {
+                    "type": "UNKNOWN_CALENDAR_COVERAGE",
+                    "calendar_code": cal.code,
+                    "interval_start": last_utc.isoformat(),
+                    "interval_end": cur_utc.isoformat(),
+                },
+            )
+
+        overrides = {
+            row.session_date: row
+            for row in session.execute(
+                select(CalendarOverrideModel).where(
+                    CalendarOverrideModel.calendar_code == cal.code,
+                    CalendarOverrideModel.session_date >= last_date,
+                    CalendarOverrideModel.session_date <= cur_date,
+                )
+            )
+            .scalars()
+            .all()
+        }
+        trading_weekdays = set(cal.trading_weekdays)
+
+        def _session_bounds(day: date) -> tuple[bool, datetime | None, datetime | None]:
+            ov = overrides.get(day)
+            if ov is not None:
+                if ov.is_closed:
+                    return False, None, None
+                open_t = ov.open_local or cal.session_open_local
+                close_t = ov.close_local or cal.session_close_local
+            else:
+                if day.weekday() not in trading_weekdays:
+                    return False, None, None
+                open_t = cal.session_open_local
+                close_t = cal.session_close_local
+            open_dt = datetime(
+                day.year, day.month, day.day, open_t.hour, open_t.minute, open_t.second, tzinfo=tz
+            ).astimezone(UTC)
+            close_dt = datetime(
+                day.year,
+                day.month,
+                day.day,
+                close_t.hour,
+                close_t.minute,
+                close_t.second,
+                tzinfo=tz,
+            ).astimezone(UTC)
+            return True, open_dt, close_dt
+
+        if timeframe == "1d":
+            missing_dates: list[str] = []
+            probe = last_date + timedelta(days=1)
+            while probe < cur_date:
+                is_open, _, _ = _session_bounds(probe)
+                if is_open:
+                    missing_dates.append(probe.isoformat())
+                probe += timedelta(days=1)
+            if missing_dates:
+                reason = (
+                    f"Missing daily session bar(s) between {last_date.isoformat()} and "
+                    f"{cur_date.isoformat()}: {missing_dates[:5]}."
+                )
+                return (
+                    True,
+                    reason,
+                    {
+                        "type": "MISSING_DAILY_SESSION",
+                        "missing_dates": missing_dates,
+                        "missing_count": len(missing_dates),
+                    },
+                )
+            return False, None, {"type": "NONE"}
+
+        step = _TIMEFRAME_EXPECTED_DELTAS[timeframe]
+        if last_date == cur_date:
+            is_open, open_dt, close_dt = _session_bounds(last_date)
+            diff = cur_utc - last_utc
+            if is_open and diff > step:
+                missing_slots: list[str] = []
+                slot = last_utc + step
+                while slot < cur_utc:
+                    if open_dt is not None and close_dt is not None and open_dt <= slot <= close_dt:
+                        missing_slots.append(slot.isoformat())
+                    slot += step
+                if missing_slots:
+                    reason = (
+                        f"Missing {len(missing_slots)} {timeframe} bar(s) between "
+                        f"{last_utc.isoformat()} and {cur_utc.isoformat()}."
+                    )
+                    return (
+                        True,
+                        reason,
+                        {
+                            "type": "MISSING_INTRADAY_BARS",
+                            "missing_count": len(missing_slots),
+                            "missing_slots": missing_slots[:10],
+                        },
+                    )
+            return False, None, {"type": "NONE"}
+
+        # Multi-day intraday jump: verify trailing slots of last_date, intermediate open days,
+        # and leading slots of cur_date. Normal weekends/holidays pass cleanly with 0 gaps!
+        missing_dates_intra: list[str] = []
+        last_open, _, last_close_dt = _session_bounds(last_date)
+        if last_open and last_close_dt is not None and (last_close_dt - last_utc) > step:
+            missing_dates_intra.append(f"{last_date.isoformat()} (trailing)")
+
+        probe = last_date + timedelta(days=1)
+        while probe < cur_date:
+            mid_open, _, _ = _session_bounds(probe)
+            if mid_open:
+                missing_dates_intra.append(probe.isoformat())
+            probe += timedelta(days=1)
+
+        cur_open, cur_open_dt, _ = _session_bounds(cur_date)
+        if cur_open and cur_open_dt is not None and (cur_utc - cur_open_dt) > step:
+            missing_dates_intra.append(f"{cur_date.isoformat()} (opening)")
+
+        if missing_dates_intra:
+            reason = (
+                f"Missing {timeframe} interval(s) across trading sessions: "
+                f"{missing_dates_intra[:5]}."
+            )
+            return (
+                True,
+                reason,
+                {
+                    "type": "MISSING_INTRADAY_SESSIONS",
+                    "missing_windows": missing_dates_intra,
+                },
+            )
+        return False, None, {"type": "NONE"}
 
     def _evaluate_strategy_on_bar(
         self,
@@ -978,6 +1298,7 @@ class PaperTradingEngine:
                 return 0
             side = OrderSide.SELL
 
+        signal_tif = TimeInForce.GTC if paper_sess.timeframe == "1d" else TimeInForce.DAY
         idem_key = f"SIG:{paper_sess.id}:{current_bar.id}:{side.value}"
         res = self._oms.submit_order(
             session,
@@ -989,7 +1310,7 @@ class PaperTradingEngine:
             quantity=qty,
             limit_price=decision.limit_price,
             stop_price=decision.stop_price,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=signal_tif,
             strategy_id=paper_sess.strategy_id,
             fee_schedule_code=paper_sess.fee_schedule_code,
             reference_timeframe=paper_sess.timeframe,
@@ -1024,13 +1345,14 @@ class PaperTradingEngine:
         bars = list(session.execute(stmt).scalars().all())
         results: list[BarProcessingResult] = []
         for bar in bars:
-            results.append(
-                self.process_market_bar_event(
-                    session,
-                    paper_session_id=paper_session_id,
-                    bar_id=bar.id,
-                    as_of_utc=as_of_utc,
-                    request_id=request_id,
-                )
+            res = self.process_market_bar_event(
+                session,
+                paper_session_id=paper_session_id,
+                bar_id=bar.id,
+                as_of_utc=as_of_utc,
+                request_id=request_id,
             )
+            results.append(res)
+            if res.status in {"GAP_BLOCKED", "STALE_DATA"}:
+                break
         return results

@@ -710,6 +710,7 @@ class CreatePaperSessionRequest(BaseModel):
     slippage_bps: StrictDecimal | None = None
     max_participation_rate: StrictDecimal | None = None
     fee_schedule_code: str | None = Field(default=None, max_length=64)
+    gap_policy: Literal["REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"] = "REJECT_INCOMPLETE"
 
 
 class PaperSessionStopRequest(BaseModel):
@@ -744,6 +745,7 @@ class PaperSessionResponse(BaseModel):
     slippage_bps: StrictDecimal
     max_participation_rate: StrictDecimal
     fee_schedule_code: str | None
+    gap_policy: str = "REJECT_INCOMPLETE"
     last_processed_bar_ts: datetime | None
     processed_bars_count: int
     started_at: datetime | None
@@ -781,6 +783,41 @@ class BarProcessingResponse(BaseModel):
     strategy_orders_submitted: int
     summary: str
     order_outcomes: list[dict[str, object]]
+    gap_policy: str = "REJECT_INCOMPLETE"
+    execution_decision: str = "EXECUTED"
+
+
+class ApplyPortfolioCorporateActionRequest(BaseModel):
+    instrument_id: uuid.UUID
+    action_type: Literal["SPLIT", "DIVIDEND"]
+    ex_date: date
+    effective_at: datetime | None = None
+    ratio: StrictDecimal
+    rounding_mode: Literal["ROUND_DOWN", "ROUND_HALF_UP", "EXACT"] = "ROUND_DOWN"
+    source: str = Field(default="manual_user_entry", min_length=1, max_length=128)
+    note: str = Field(default="", max_length=500)
+    is_manual_override: bool = True
+
+
+class PortfolioCorporateActionResponse(BaseModel):
+    id: uuid.UUID
+    account_id: uuid.UUID
+    instrument_id: uuid.UUID
+    idempotency_key: str
+    action_type: str
+    ex_date: date
+    effective_at: datetime
+    ratio: StrictDecimal
+    rounding_mode: str
+    pre_action_quantity: StrictDecimal
+    post_action_quantity: StrictDecimal
+    applied_cash_amount: StrictDecimal
+    applied_to_position: bool
+    source: str
+    note: str
+    is_manual_override: bool
+    verification_status: str
+    created_at: datetime
 
 
 class ReconciliationRunResponse(BaseModel):

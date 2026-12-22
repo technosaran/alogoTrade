@@ -135,6 +135,9 @@ export function PaperTradingWorkspace() {
   const [sessTimeframe, setSessTimeframe] = React.useState("1d");
   const [sessSlippageBps, setSessSlippageBps] = React.useState("5");
   const [sessParticipationRate, setSessParticipationRate] = React.useState("0.10");
+  const [sessGapPolicy, setSessGapPolicy] = React.useState<
+    "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT"
+  >("REJECT_INCOMPLETE");
 
   // Bar processor manual inputs
   const [selectedBarId, setSelectedBarId] = React.useState<string>("");
@@ -361,6 +364,7 @@ export function PaperTradingWorkspace() {
         timeframe: sessTimeframe,
         slippage_bps: sessSlippageBps,
         max_participation_rate: sessParticipationRate,
+        gap_policy: sessGapPolicy,
       });
       if (!res.ok || !res.payload?.data) {
         return {
@@ -737,6 +741,21 @@ export function PaperTradingWorkspace() {
                   onChange={(e) => setSessParticipationRate(e.target.value)}
                 />
               </div>
+              <select
+                aria-label="Session Gap Policy"
+                className="rounded-md border border-border bg-background px-2.5 py-1.5 text-sm sm:col-span-2"
+                value={sessGapPolicy}
+                onChange={(e) =>
+                  setSessGapPolicy(e.target.value as "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT")
+                }
+              >
+                <option value="REJECT_INCOMPLETE">
+                  REJECT_INCOMPLETE (Fail-Closed on Missing Bars)
+                </option>
+                <option value="ALLOW_GAPS_EXPLICIT">
+                  ALLOW_GAPS_EXPLICIT (Permit Explicit Gap Replay)
+                </option>
+              </select>
               <Button
                 type="submit"
                 size="sm"
@@ -779,6 +798,8 @@ export function PaperTradingWorkspace() {
                       </div>
                       <div className="mt-1 text-muted-foreground">
                         Bars Processed: <span className="font-mono">{sess.processed_bars_count}</span>
+                        {" • Gap Policy: "}
+                        <span className="font-mono">{sess.gap_policy ?? "REJECT_INCOMPLETE"}</span>
                         {sess.last_processed_bar_ts
                           ? ` • Last Bar: ${sess.last_processed_bar_ts}`
                           : " • No bars processed yet"}

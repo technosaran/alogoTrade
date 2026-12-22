@@ -232,6 +232,19 @@ class CalendarImportSummary:
     reason: str
 
 
+def is_order_expired_at(expires_at_utc: datetime | None, at_utc: datetime) -> bool:
+    """Inclusive expiry boundary: expired whenever ``at_utc >= expires_at_utc``."""
+    if expires_at_utc is None:
+        return False
+    exp_utc = (
+        expires_at_utc.replace(tzinfo=UTC)
+        if expires_at_utc.tzinfo is None
+        else expires_at_utc.astimezone(UTC)
+    )
+    eval_utc = at_utc.replace(tzinfo=UTC) if at_utc.tzinfo is None else at_utc.astimezone(UTC)
+    return eval_utc >= exp_utc
+
+
 def validate_timezone_name(tz_name: str) -> ZoneInfo:
     """Validate an IANA timezone name."""
     try:

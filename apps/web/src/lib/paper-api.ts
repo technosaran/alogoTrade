@@ -17,6 +17,7 @@ export interface PaperSessionItem {
   slippage_bps: string;
   max_participation_rate: string;
   fee_schedule_code: string | null;
+  gap_policy?: string;
   last_processed_bar_ts: string | null;
   processed_bars_count: number;
   started_at: string | null;
@@ -54,6 +55,8 @@ export interface BarProcessingResultItem {
   strategy_orders_submitted: number;
   summary: string;
   order_outcomes: Array<Record<string, unknown>>;
+  gap_policy?: string;
+  execution_decision?: string;
 }
 
 export interface OrderTransitionItem {
@@ -171,6 +174,7 @@ export function createPaperSession(body: {
   timeframe: string;
   slippage_bps?: string;
   max_participation_rate?: string;
+  gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
 }): Promise<BackendCheckResult<PaperSessionItem>> {
   return requestEndpoint<PaperSessionItem>("/api/v1/paper-trading/sessions", {
     method: "POST",

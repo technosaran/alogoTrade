@@ -25,6 +25,7 @@ from backend.storage.models.portfolio import (
     JournalEntryModel,
     LedgerPostingModel,
     PortfolioAccountModel,
+    PortfolioCorporateActionModel,
     PositionModel,
 )
 from backend.storage.models.research import (
@@ -59,6 +60,7 @@ __all__ = [
     "PaperSessionEventModel",
     "PaperTradingSessionModel",
     "PortfolioAccountModel",
+    "PortfolioCorporateActionModel",
     "PositionModel",
     "RiskEvaluationModel",
     "RiskPolicyModel",

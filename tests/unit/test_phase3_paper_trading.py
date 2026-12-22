@@ -6,7 +6,8 @@ from decimal import Decimal
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.core.config import Settings
@@ -35,8 +36,9 @@ from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.base import Base
 from backend.storage.models.market_data import OhlcvBarModel
-from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+from backend.storage.models.orders_and_audit import AuditEventModel, OrderFillModel, OrderModel
 from backend.storage.models.paper_trading import PaperSessionEventModel
+from backend.storage.models.portfolio import PortfolioCorporateActionModel
 
 
 @pytest.fixture()
@@ -108,6 +110,7 @@ def _setup_paper_fixture(
         reporting_timezone=timezone,
     )
     db_session.flush()
+    db_session.commit()
     return account.id, inst.id
 
 
@@ -130,6 +133,7 @@ def _ingest_bars(
     )
     MarketDataIngestionService().ingest_batch(db_session, instrument_id, batch)
     db_session.flush()
+    db_session.commit()
     return list(
         db_session.execute(
             select(OhlcvBarModel)
@@ -516,6 +520,7 @@ def test_stale_future_missing_gap_and_risk_gate_on_resting_orders(db_session: Se
         account_id=account_id,
         instrument_id=inst_id,
         timeframe="15m",
+        gap_policy="ALLOW_GAPS_EXPLICIT",
     )
     engine.start_session(db_session, sess.id)
 
@@ -574,6 +579,7 @@ def test_stale_future_missing_gap_and_risk_gate_on_resting_orders(db_session: Se
     policy = RiskPolicyService().get_active_policy(db_session)
     policy.enforce_market_hours = True
     db_session.flush()
+    db_session.commit()
 
     r_blocked = engine.process_market_bar_event(
         db_session,
@@ -692,6 +698,7 @@ def test_reconciliation_detects_discrepancies_and_recovery_repairs_safely(
     )
     db_session.add(stuck_pre)
     db_session.flush()
+    db_session.commit()
     OrderStateMachine.record_initial(db_session, stuck_pre, occurred_at=bars[0].bar_timestamp)
 
     # 2. Simulate interrupted CANCEL_REQUESTED order with cash reserved
@@ -714,6 +721,7 @@ def test_reconciliation_detects_discrepancies_and_recovery_repairs_safely(
     )
     db_session.add(stuck_cancel)
     db_session.flush()
+    db_session.commit()
     OrderStateMachine.record_initial(db_session, stuck_cancel, occurred_at=bars[0].bar_timestamp)
     res_amt = portfolio.reserve_cash(db_session, account_id, stuck_cancel.id, Decimal("300"))
     stuck_cancel.reserved_cash_amount = res_amt
@@ -771,3 +779,474 @@ def test_reconciliation_detects_discrepancies_and_recovery_repairs_safely(
         PaperTradingEngine(settings=live_settings).create_session(
             db_session, name="Blocked Live", account_id=account_id, instrument_id=inst_id
         )
+
+
+def test_gap_policy_fail_closed_weekends_unknown_calendar_and_explicit_mode(
+    db_session: Session,
+) -> None:
+    """Missing bars fail closed under REJECT_INCOMPLETE; weekends/holidays pass."""
+    settings = _paper_settings(PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=120, PAPER_MAX_BAR_AGE_HOURS=240)
+    account_id, inst_id = _setup_paper_fixture(db_session, initial_cash=Decimal("100000"))
+    engine = PaperTradingEngine(settings=settings)
+    oms = OrderManagementService(settings=settings)
+
+    # 1. Default session uses REJECT_INCOMPLETE
+    sess = engine.create_session(
+        db_session,
+        name="FailClosed Gap Session",
+        account_id=account_id,
+        instrument_id=inst_id,
+        strategy_id="sma_crossover",
+        strategy_params={"fast_period": 2, "slow_period": 3, "allocation_pct": "0.20"},
+        timeframe="15m",
+    )
+    assert sess.gap_policy == "REJECT_INCOMPLETE"
+    engine.start_session(db_session, sess.id)
+
+    b_open = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[("2026-06-12T09:15:00+05:30", "100", "101", "99", "100", "1000")],
+    )[0]
+    engine.process_market_bar_event(
+        db_session, paper_session_id=sess.id, bar_id=b_open.id, as_of_utc=b_open.bar_timestamp
+    )
+
+    sub_resting = oms.submit_order(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        idempotency_key=f"gap-preserve-{uuid.uuid4()}",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=Decimal("5"),
+        limit_price=Decimal("98.00"),
+        time_in_force=TimeInForce.GTC,
+        paper_session_id=sess.id,
+        simulate_fill=False,
+        as_of_utc=b_open.bar_timestamp,
+    )
+
+    # Bar at 10:00 leaves 09:30 & 09:45 missing -> MUST fail closed (GAP_BLOCKED)
+    b_skip = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[("2026-06-12T10:00:00+05:30", "97.00", "98.00", "96.00", "97.50", "1000")],
+    )[-1]
+    res_block = engine.process_market_bar_event(
+        db_session, paper_session_id=sess.id, bar_id=b_skip.id, as_of_utc=b_skip.bar_timestamp
+    )
+    assert res_block.status == "GAP_BLOCKED"
+    assert res_block.gap_detected is True
+    assert res_block.gap_policy == "REJECT_INCOMPLETE"
+    assert res_block.execution_decision == "BLOCKED"
+    assert res_block.orders_filled == 0
+    assert res_block.strategy_orders_submitted == 0
+    assert res_block.order_outcomes[0]["outcome"] == "DEFERRED_GAP_BLOCKED"
+
+    # Pending order safely preserved, session clock not corrupted
+    db_session.refresh(sub_resting.order)
+    db_session.refresh(sess)
+    assert sub_resting.order.status == OrderStatus.ACKNOWLEDGED.value
+    assert sess.last_processed_bar_ts is not None
+    gap_events = [
+        e
+        for e in engine.list_session_events(db_session, sess.id)
+        if e.event_type == "BAR_GAP_BLOCKED"
+    ]
+    assert len(gap_events) == 1
+    assert gap_events[0].details_json["execution_decision"] == "BLOCKED"
+    assert gap_events[0].details_json["gap_policy"] == "REJECT_INCOMPLETE"
+
+    # 2. Normal weekend + exchange holiday closures are NOT treated as gaps under REJECT_INCOMPLETE
+    MarketCalendarService().upsert_override(
+        db_session,
+        MarketCalendarOverride(
+            calendar_code="NSE_CASH",
+            session_date=date(2026, 6, 15),  # Monday holiday
+            name="Test NSE Closure",
+            override_type="HOLIDAY",
+            is_closed=True,
+        ),
+    )
+    sess_daily = engine.create_session(
+        db_session,
+        name="Weekend Holiday Safe Session",
+        account_id=account_id,
+        instrument_id=inst_id,
+        timeframe="1d",
+        gap_policy="REJECT_INCOMPLETE",
+    )
+    engine.start_session(db_session, sess_daily.id)
+    daily_bars = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="1d",
+        rows=[
+            ("2026-06-12T15:30:00+05:30", "100", "101", "99", "100", "1000"),  # Friday
+            # Sat 13, Sun 14 (weekend) + Mon 15 (holiday) skipped cleanly -> Tue 16 arrives!
+            ("2026-06-16T15:30:00+05:30", "100", "102", "99", "101", "1000"),  # Tuesday
+        ],
+    )
+    r_fri = engine.process_market_bar_event(
+        db_session,
+        paper_session_id=sess_daily.id,
+        bar_id=daily_bars[0].id,
+        as_of_utc=daily_bars[0].bar_timestamp,
+    )
+    r_tue = engine.process_market_bar_event(
+        db_session,
+        paper_session_id=sess_daily.id,
+        bar_id=daily_bars[1].id,
+        as_of_utc=daily_bars[1].bar_timestamp,
+    )
+    assert r_fri.status == "PROCESSED"
+    assert r_tue.status == "PROCESSED"
+    assert r_tue.gap_detected is False
+
+    # 3. Unknown calendar year (2027, outside 2026 declared coverage) MUST fail closed!
+    bar_2027 = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="1d",
+        rows=[("2027-01-04T15:30:00+05:30", "101", "103", "100", "102", "1000")],
+    )[-1]
+    r_2027 = engine.process_market_bar_event(
+        db_session,
+        paper_session_id=sess_daily.id,
+        bar_id=bar_2027.id,
+        as_of_utc=bar_2027.bar_timestamp,
+    )
+    assert r_2027.status == "GAP_BLOCKED"
+    assert r_2027.gap_detected is True
+
+    # 4. Explicit ALLOW_GAPS_EXPLICIT session permits execution with recorded evidence
+    sess_explicit = engine.create_session(
+        db_session,
+        name="Explicit Gap Allowed Session",
+        account_id=account_id,
+        instrument_id=inst_id,
+        timeframe="15m",
+        gap_policy="ALLOW_GAPS_EXPLICIT",
+    )
+    engine.start_session(db_session, sess_explicit.id)
+    engine.process_market_bar_event(
+        db_session,
+        paper_session_id=sess_explicit.id,
+        bar_id=b_skip.id,
+        as_of_utc=b_skip.bar_timestamp,
+    )
+    sub_exp = oms.submit_order(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        idempotency_key=f"gap-allow-{uuid.uuid4()}",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=Decimal("5"),
+        limit_price=Decimal("98.00"),
+        time_in_force=TimeInForce.GTC,
+        paper_session_id=sess_explicit.id,
+        simulate_fill=False,
+        as_of_utc=b_skip.bar_timestamp,
+    )
+    assert sub_exp.risk_approved is True
+    b_skip2 = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[("2026-06-12T11:00:00+05:30", "100", "101", "96", "97", "1000")],
+    )[-1]
+    r_allow = engine.process_market_bar_event(
+        db_session,
+        paper_session_id=sess_explicit.id,
+        bar_id=b_skip2.id,
+        as_of_utc=b_skip2.bar_timestamp,
+    )
+    assert r_allow.status == "PROCESSED"
+    assert r_allow.gap_detected is True
+    assert r_allow.gap_policy == "ALLOW_GAPS_EXPLICIT"
+    assert r_allow.execution_decision == "ALLOWED_EXPLICIT_GAP"
+    assert r_allow.orders_filled == 1
+    db_session.refresh(sub_exp.order)
+    assert sub_exp.order.status == OrderStatus.FILLED.value
+
+
+def test_day_expiry_exact_boundary_microseconds_and_partial_fill_reserve_release(
+    db_session: Session,
+) -> None:
+    """Verify strict [submitted, expires_at_utc) boundary and partial-fill cash release."""
+    settings = _paper_settings(
+        PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=120,
+        PAPER_MAX_PARTICIPATION_RATE=Decimal("0.10"),  # max 4 qty on vol=40
+        PAPER_SLIPPAGE_BPS=Decimal("0"),
+    )
+    account_id, inst_id = _setup_paper_fixture(db_session, initial_cash=Decimal("100000"))
+    engine = PaperTradingEngine(settings=settings)
+    oms = OrderManagementService(settings=settings)
+    portfolio = PortfolioAccountingService()
+    rec = ExecutionReconciliationService(settings=settings)
+
+    t0 = datetime(2026, 6, 15, 4, 30, tzinfo=UTC)  # 10:00 IST -> expires 15:30 IST = 10:00:00Z
+    bar_init = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[("2026-06-15T10:00:00+05:30", "100.00", "101.00", "99.00", "100.00", "1000")],
+    )[0]
+    sess = engine.create_session(
+        db_session,
+        name="Boundary Expiry",
+        account_id=account_id,
+        instrument_id=inst_id,
+        timeframe="15m",
+        gap_policy="ALLOW_GAPS_EXPLICIT",
+    )
+    engine.start_session(db_session, sess.id)
+    engine.process_market_bar_event(
+        db_session, paper_session_id=sess.id, bar_id=bar_init.id, as_of_utc=bar_init.bar_timestamp
+    )
+
+    sub = oms.submit_order(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        idempotency_key=f"day-boundary-{uuid.uuid4()}",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=Decimal("10"),
+        limit_price=Decimal("98.00"),
+        time_in_force=TimeInForce.DAY,
+        paper_session_id=sess.id,
+        simulate_fill=False,
+        as_of_utc=t0,
+    )
+    exp_utc = sub.order.expires_at_utc
+    assert exp_utc == datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+
+    # 1. One microsecond BEFORE expiry: bar executes partial fill (qty=4 on vol=40)!
+    one_us_before = exp_utc - timedelta(microseconds=1)
+    bar_before = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[(one_us_before.isoformat(), "98.00", "99.00", "97.00", "98.00", "40")],
+    )[-1]
+    res_before = engine.process_market_bar_event(
+        db_session, paper_session_id=sess.id, bar_id=bar_before.id, as_of_utc=one_us_before
+    )
+    assert res_before.orders_filled == 1
+    db_session.refresh(sub.order)
+    assert sub.order.status == OrderStatus.PARTIALLY_FILLED.value
+    assert sub.order.filled_quantity == Decimal("4")
+    remaining_reserve_after_partial = sub.order.reserved_cash_amount
+    assert remaining_reserve_after_partial > ZERO
+
+    # Reconciliation 1us before expiry sees NO overdue DAY order and BALANCED cash/reserves!
+    rep_before = rec.reconcile_account(db_session, account_id=account_id, as_of_utc=one_us_before)
+    assert rep_before.status == "BALANCED"
+
+    # Reconciliation at exact equality (expires_at_utc) detects OVERDUE_DAY_ORDER!
+    rep_at_eq = rec.reconcile_account(db_session, account_id=account_id, as_of_utc=exp_utc)
+    assert any(d["code"] == "OVERDUE_DAY_ORDER" for d in rep_at_eq.discrepancies)
+
+    # 2. Exact equality in bar execution expires without fill and releases remaining reserve
+    bar_eq = _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[(exp_utc.isoformat(), "97.00", "98.00", "96.00", "97.00", "1000")],
+    )[-1]
+    res_eq = engine.process_market_bar_event(
+        db_session, paper_session_id=sess.id, bar_id=bar_eq.id, as_of_utc=exp_utc
+    )
+    assert res_eq.orders_expired == 1
+    assert res_eq.orders_filled == 0
+    db_session.refresh(sub.order)
+    assert sub.order.status == OrderStatus.EXPIRED.value
+    assert sub.order.filled_quantity == Decimal("4")
+    assert sub.order.reserved_cash_amount == ZERO
+    snap = portfolio.get_account_snapshot(db_session, account_id)
+    assert snap.reserved_cash == ZERO
+    assert snap.positions[0].quantity == Decimal("4")
+    assert (
+        rec.reconcile_account(
+            db_session, account_id=account_id, as_of_utc=exp_utc + timedelta(microseconds=1)
+        ).status
+        == "BALANCED"
+    )
+
+
+def test_corporate_action_aware_reconciliation_splits_dividends_and_anomalies(
+    db_session: Session,
+) -> None:
+    """Reconciliation tracks fills + chronological splits/dividends and flags anomalies."""
+    settings = _paper_settings(PAPER_MAX_BAR_AGE_HOURS=240, PAPER_SLIPPAGE_BPS=Decimal("0"))
+    account_id, inst_id = _setup_paper_fixture(db_session, initial_cash=Decimal("100000"))
+    portfolio = PortfolioAccountingService()
+    oms = OrderManagementService(settings=settings)
+    rec = ExecutionReconciliationService(settings=settings)
+    _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="1d",
+        rows=[("2026-06-15T15:30:00+05:30", "100", "105", "95", "100", "50000")],
+    )
+
+    # Fill 1 (t1): BUY 10 @ 100
+    t1 = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+    oms.submit_order(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        idempotency_key=f"ca-buy1-{uuid.uuid4()}",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("10"),
+        simulate_fill=True,
+        as_of_utc=t1,
+    )
+
+    # Corporate Action 1 (t2): 2:1 SPLIT -> 10->20 shares, avg 100->50 (cost 1000 invariant)
+    t2 = datetime(2026, 6, 20, 4, 0, tzinfo=UTC)
+    ca_split1 = portfolio.apply_corporate_action(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        action_type="SPLIT",
+        ex_date=date(2026, 6, 20),
+        effective_at=t2,
+        ratio=Decimal("2"),
+        rounding_mode="ROUND_DOWN",
+        idempotency_key=f"ca-split1-{uuid.uuid4()}",
+        source="manual_nse_corporate_action_csv",
+        note="2:1 split",
+    )
+    assert ca_split1.verification_status == "UNVERIFIED_MANUAL"
+    assert ca_split1.is_manual_override is True
+    assert ca_split1.post_action_quantity == Decimal("20")
+
+    # Fill 2 (t3, AFTER first split): BUY 5 @ 55 (new bar at 55) -> 25 shares, book cost 1275
+    _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="1d",
+        rows=[("2026-06-22T15:30:00+05:30", "55", "56", "54", "55", "50000")],
+    )
+    t3 = datetime(2026, 6, 22, 10, 0, tzinfo=UTC)
+    oms.submit_order(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        idempotency_key=f"ca-buy2-{uuid.uuid4()}",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("5"),
+        simulate_fill=True,
+        as_of_utc=t3,
+    )
+
+    # Corporate Action 2 (t4): Cash DIVIDEND @ 2.50/share on 25 shares -> INCOME:DIVIDEND
+    t4 = datetime(2026, 6, 25, 4, 0, tzinfo=UTC)
+    ca_div = portfolio.apply_corporate_action(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        action_type="DIVIDEND",
+        ex_date=date(2026, 6, 25),
+        effective_at=t4,
+        ratio=Decimal("2.50"),
+        idempotency_key=f"ca-div-{uuid.uuid4()}",
+        source="manual_dividend_notice",
+    )
+    assert ca_div.applied_cash_amount == Decimal("62.50")
+
+    # Corporate Action 3 (t5): Fractional 3:2 SPLIT (25*1.5=37.5 -> ROUND_DOWN -> 37 shares)
+    t5 = datetime(2026, 6, 28, 4, 0, tzinfo=UTC)
+    ca_split2 = portfolio.apply_corporate_action(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        action_type="SPLIT",
+        ex_date=date(2026, 6, 28),
+        effective_at=t5,
+        ratio=Decimal("1.5"),
+        rounding_mode="ROUND_DOWN",
+        idempotency_key=f"ca-split2-{uuid.uuid4()}",
+        source="manual_bonus_issue",
+    )
+    assert ca_split2.post_action_quantity == Decimal("37")
+
+    rep_ok = rec.reconcile_account(db_session, account_id=account_id, as_of_utc=t5)
+    assert rep_ok.status == "BALANCED"
+    assert rep_ok.discrepancy_count == 0
+
+    # Inject unapplied/missing corporate action record -> MUST flag UNAPPLIED_CORPORATE_ACTION
+    missing_ca = PortfolioCorporateActionModel(
+        account_id=account_id,
+        instrument_id=inst_id,
+        idempotency_key=f"ca-unapplied-{uuid.uuid4()}",
+        action_type="SPLIT",
+        ex_date=date(2026, 7, 1),
+        effective_at=datetime(2026, 7, 1, 4, 0, tzinfo=UTC),
+        ratio=Decimal("2"),
+        rounding_mode="ROUND_DOWN",
+        pre_action_quantity=Decimal("37"),
+        post_action_quantity=Decimal("74"),
+        applied_cash_amount=ZERO,
+        applied_to_position=False,
+        source="manual_pending_split",
+        note="",
+        is_manual_override=True,
+        verification_status="UNVERIFIED_MANUAL",
+    )
+    db_session.add(missing_ca)
+    db_session.flush()
+    db_session.commit()
+
+    rep_bad = rec.reconcile_account(
+        db_session, account_id=account_id, as_of_utc=datetime(2026, 7, 2, 0, 0, tzinfo=UTC)
+    )
+    assert rep_bad.status == "DISCREPANCIES_FOUND"
+    assert any(d["code"] == "UNAPPLIED_CORPORATE_ACTION" for d in rep_bad.discrepancies)
+
+
+def test_database_level_audit_immutability_in_sqlite(db_session: Session) -> None:
+    """Direct SQL UPDATE and DELETE on immutable audit tables fail at SQLite DB level."""
+    account_id, inst_id = _setup_paper_fixture(db_session)
+    engine = PaperTradingEngine(settings=_paper_settings())
+    sess = engine.create_session(
+        db_session, name="Immutability Check", account_id=account_id, instrument_id=inst_id
+    )
+    ExecutionReconciliationService(settings=_paper_settings()).reconcile_account(
+        db_session, account_id=account_id
+    )
+    db_session.add(
+        AuditEventModel(
+            request_id="req-imm",
+            event_type="TEST_EVT",
+            entity_type="paper_session",
+            entity_id=str(sess.id),
+            actor="test",
+            payload={},
+        )
+    )
+    db_session.flush()
+    db_session.commit()
+
+    for tbl, stmt in [
+        ("paper_session_events", "UPDATE paper_session_events SET summary = 'TAMPERED'"),
+        ("paper_session_events", "DELETE FROM paper_session_events"),
+        (
+            "execution_reconciliation_runs",
+            "UPDATE execution_reconciliation_runs SET status = 'FAILED'",
+        ),
+        ("execution_reconciliation_runs", "DELETE FROM execution_reconciliation_runs"),
+        ("audit_events", "UPDATE audit_events SET actor = 'attacker'"),
+        ("audit_events", "DELETE FROM audit_events"),
+    ]:
+        with pytest.raises(IntegrityError, match=tbl):
+            db_session.execute(text(stmt))
+        db_session.rollback()

@@ -15,8 +15,9 @@ from backend.core.money import ZERO, format_decimal, round_money
 from backend.execution.oms import OrderManagementService
 from backend.execution.paper_adapter import PaperExecutionAdapter
 from backend.execution.state_machine import OrderStateMachine
+from backend.market_data.calendars import is_order_expired_at
 from backend.monitoring.audit import AuditService
-from backend.portfolio.ledger import PortfolioAccountingService
+from backend.portfolio.ledger import PortfolioAccountingService, compute_split_quantity
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
 from backend.storage.models.paper_trading import (
@@ -28,6 +29,7 @@ from backend.storage.models.portfolio import (
     JournalEntryModel,
     LedgerPostingModel,
     PortfolioAccountModel,
+    PortfolioCorporateActionModel,
     PositionModel,
 )
 
@@ -118,7 +120,8 @@ class ExecutionReconciliationService:
                 }
             )
 
-        if trial.ledger_available_cash != account.cash_balance:
+        ledger_total_cash = round_money(trial.ledger_available_cash + trial.ledger_reserved_cash)
+        if ledger_total_cash != account.cash_balance:
             discrepancies.append(
                 {
                     "code": "CASH_LEDGER_MISMATCH",
@@ -127,9 +130,9 @@ class ExecutionReconciliationService:
                     "entity_id": str(account.id),
                     "detail": (
                         f"Account cash_balance ({account.cash_balance}) != "
-                        f"ASSET:CASH ({trial.ledger_available_cash})."
+                        f"ASSET:CASH + ASSET:RESERVED_CASH ({ledger_total_cash})."
                     ),
-                    "expected": format_decimal(trial.ledger_available_cash),
+                    "expected": format_decimal(ledger_total_cash),
                     "actual": format_decimal(account.cash_balance),
                 }
             )
@@ -175,7 +178,7 @@ class ExecutionReconciliationService:
             )
 
         fills_by_order: dict[uuid.UUID, list[OrderFillModel]] = {}
-        fill_qty_by_instrument: dict[uuid.UUID, Decimal] = {}
+        fills_by_instrument: dict[uuid.UUID, list[tuple[OrderFillModel, OrderModel]]] = {}
         fill_count_by_instrument: dict[uuid.UUID, int] = {}
 
         fill_journal_refs = {
@@ -224,12 +227,7 @@ class ExecutionReconciliationService:
                         "detail": f"Fill {fill.id} has no matching FILL journal entry.",
                     }
                 )
-            delta = (
-                fill.fill_quantity if parent.side == OrderSide.BUY.value else -fill.fill_quantity
-            )
-            fill_qty_by_instrument[parent.instrument_id] = (
-                fill_qty_by_instrument.get(parent.instrument_id, ZERO) + delta
-            )
+            fills_by_instrument.setdefault(parent.instrument_id, []).append((fill, parent))
             fill_count_by_instrument[parent.instrument_id] = (
                 fill_count_by_instrument.get(parent.instrument_id, 0) + 1
             )
@@ -334,11 +332,10 @@ class ExecutionReconciliationService:
                             ),
                         }
                     )
-                if (
-                    ord_row.time_in_force == TimeInForce.DAY.value
-                    and ord_row.expires_at_utc is not None
-                    and _ensure_utc(ord_row.expires_at_utc) < now_utc
+                if ord_row.time_in_force == TimeInForce.DAY.value and is_order_expired_at(
+                    ord_row.expires_at_utc, now_utc
                 ):
+                    exp_ts = _ensure_utc(ord_row.expires_at_utc) if ord_row.expires_at_utc else None
                     discrepancies.append(
                         {
                             "code": "OVERDUE_DAY_ORDER",
@@ -347,7 +344,7 @@ class ExecutionReconciliationService:
                             "entity_id": str(ord_row.id),
                             "detail": (
                                 f"Active DAY order expired at "
-                                f"{_ensure_utc(ord_row.expires_at_utc).isoformat()}."
+                                f"{exp_ts.isoformat() if exp_ts else 'unknown'}."
                             ),
                         }
                     )
@@ -368,6 +365,35 @@ class ExecutionReconciliationService:
                 }
             )
 
+        corporate_actions = list(
+            session.execute(
+                select(PortfolioCorporateActionModel)
+                .where(PortfolioCorporateActionModel.account_id == account.id)
+                .order_by(
+                    PortfolioCorporateActionModel.effective_at.asc(),
+                    PortfolioCorporateActionModel.ex_date.asc(),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        cas_by_instrument: dict[uuid.UUID, list[PortfolioCorporateActionModel]] = {}
+        for ca in corporate_actions:
+            cas_by_instrument.setdefault(ca.instrument_id, []).append(ca)
+
+        div_entries_by_ref: dict[str, list[JournalEntryModel]] = {}
+        for je in (
+            session.execute(
+                select(JournalEntryModel).where(
+                    JournalEntryModel.account_id == account.id,
+                    JournalEntryModel.reference_type == "CORPORATE_ACTION_DIVIDEND",
+                )
+            )
+            .scalars()
+            .all()
+        ):
+            div_entries_by_ref.setdefault(je.reference_id, []).append(je)
+
         positions = list(
             session.execute(
                 select(PositionModel, InstrumentModel)
@@ -375,11 +401,242 @@ class ExecutionReconciliationService:
                 .where(PositionModel.account_id == account.id)
             ).all()
         )
-        seen_instruments: set[uuid.UUID] = set()
-        for pos, inst in positions:
-            seen_instruments.add(pos.instrument_id)
-            expected_qty = fill_qty_by_instrument.get(pos.instrument_id, ZERO)
-            if pos.quantity != expected_qty:
+        pos_by_instrument = {pos.instrument_id: (pos, inst) for pos, inst in positions}
+        all_instrument_ids = (
+            set(pos_by_instrument.keys())
+            | set(fills_by_instrument.keys())
+            | set(cas_by_instrument.keys())
+        )
+        ca_by_id = {str(ca.id): ca for ca in corporate_actions}
+
+        # Check orphaned dividend journal entries lacking a persisted corporate action
+        for ref_id in div_entries_by_ref:
+            if ref_id not in ca_by_id:
+                discrepancies.append(
+                    {
+                        "code": "ORPHANED_DIVIDEND_LEDGER_ENTRY",
+                        "severity": "HIGH",
+                        "entity_type": "journal_entry",
+                        "entity_id": ref_id,
+                        "detail": (
+                            f"Dividend journal entry references missing corporate action {ref_id}."
+                        ),
+                    }
+                )
+
+        for inst_id in sorted(all_instrument_ids, key=str):
+            pos_pair = pos_by_instrument.get(inst_id)
+            inst = pos_pair[1] if pos_pair is not None else session.get(InstrumentModel, inst_id)
+            if inst is None:
+                continue
+
+            inst_fills = fills_by_instrument.get(inst_id, [])
+            inst_cas = cas_by_instrument.get(inst_id, [])
+
+            # Merge fills & corporate actions chronologically: (utc_ts, 0=CA/1=FILL, id)
+            timeline: list[
+                tuple[
+                    datetime,
+                    int,
+                    str,
+                    tuple[OrderFillModel, OrderModel] | None,
+                    PortfolioCorporateActionModel | None,
+                ]
+            ] = []
+            for f_row, p_row in inst_fills:
+                timeline.append(
+                    (_ensure_utc(f_row.filled_at), 1, str(f_row.id), (f_row, p_row), None)
+                )
+            for ca in inst_cas:
+                timeline.append((_ensure_utc(ca.effective_at), 0, str(ca.id), None, ca))
+            timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+
+            sim_qty = ZERO
+            sim_cost_basis = ZERO
+            sim_avg_price = ZERO
+            seen_ca_keys: set[tuple[str, object]] = set()
+
+            for _ts, _kind, _eid, fill_item, ca_item in timeline:
+                if fill_item is not None:
+                    f_row, p_row = fill_item
+                    if p_row.side == OrderSide.BUY.value:
+                        gross_notional = round_money(f_row.fill_quantity * f_row.fill_price)
+                        sim_cost_basis = round_money(sim_cost_basis + gross_notional)
+                        sim_qty = sim_qty + f_row.fill_quantity
+                        sim_avg_price = (
+                            round_money(sim_cost_basis / sim_qty) if sim_qty > ZERO else ZERO
+                        )
+                    else:
+                        basis_relieved = round_money(f_row.fill_quantity * sim_avg_price)
+                        sim_cost_basis = round_money(sim_cost_basis - basis_relieved)
+                        sim_qty = sim_qty - f_row.fill_quantity
+                        sim_avg_price = (
+                            ZERO if sim_qty <= ZERO else round_money(sim_cost_basis / sim_qty)
+                        )
+                elif ca_item is not None:
+                    ca = ca_item
+                    if not ca.source.strip() or not ca.is_manual_override:
+                        discrepancies.append(
+                            {
+                                "code": "INVALID_CORPORATE_ACTION_PROVENANCE",
+                                "severity": "HIGH",
+                                "entity_type": "corporate_action",
+                                "entity_id": str(ca.id),
+                                "detail": (
+                                    f"Corporate action {ca.id} lacks explicit manual provenance."
+                                ),
+                            }
+                        )
+                    dedup_key = (ca.action_type, ca.ex_date)
+                    if dedup_key in seen_ca_keys:
+                        discrepancies.append(
+                            {
+                                "code": "DUPLICATE_CORPORATE_ACTION",
+                                "severity": "CRITICAL",
+                                "entity_type": "corporate_action",
+                                "entity_id": str(ca.id),
+                                "detail": (
+                                    f"Duplicate {ca.action_type} corporate action on "
+                                    f"{ca.ex_date.isoformat()} for {inst.symbol}."
+                                ),
+                            }
+                        )
+                    seen_ca_keys.add(dedup_key)
+
+                    if not ca.applied_to_position:
+                        discrepancies.append(
+                            {
+                                "code": "UNAPPLIED_CORPORATE_ACTION",
+                                "severity": "CRITICAL",
+                                "entity_type": "corporate_action",
+                                "entity_id": str(ca.id),
+                                "detail": (
+                                    f"{ca.action_type} corporate action on "
+                                    f"{ca.ex_date.isoformat()} for {inst.symbol} has "
+                                    "applied_to_position=False."
+                                ),
+                            }
+                        )
+                        continue
+
+                    if ca.action_type == "SPLIT":
+                        expected_post = compute_split_quantity(
+                            sim_qty,
+                            ca.ratio,
+                            lot_size=inst.lot_size,
+                            rounding_mode=ca.rounding_mode,
+                        )
+                        if (
+                            ca.pre_action_quantity != sim_qty
+                            or ca.post_action_quantity != expected_post
+                        ):
+                            discrepancies.append(
+                                {
+                                    "code": "INCORRECT_CORPORATE_ACTION_QUANTITY",
+                                    "severity": "CRITICAL",
+                                    "entity_type": "corporate_action",
+                                    "entity_id": str(ca.id),
+                                    "detail": (
+                                        f"Split {ca.id} recorded {ca.pre_action_quantity}->"
+                                        f"{ca.post_action_quantity}, expected "
+                                        f"{sim_qty}->{expected_post}."
+                                    ),
+                                    "expected": format_decimal(expected_post),
+                                    "actual": format_decimal(ca.post_action_quantity),
+                                }
+                            )
+                        sim_qty = expected_post
+                        sim_avg_price = (
+                            round_money(sim_cost_basis / sim_qty) if sim_qty > ZERO else ZERO
+                        )
+                    elif ca.action_type == "DIVIDEND":
+                        expected_cash = round_money(sim_qty * ca.ratio)
+                        if ca.applied_cash_amount != expected_cash:
+                            discrepancies.append(
+                                {
+                                    "code": "INCORRECT_CORPORATE_ACTION_CASH",
+                                    "severity": "CRITICAL",
+                                    "entity_type": "corporate_action",
+                                    "entity_id": str(ca.id),
+                                    "detail": (
+                                        f"Dividend {ca.id} applied_cash_amount="
+                                        f"{ca.applied_cash_amount}, expected {expected_cash}."
+                                    ),
+                                    "expected": format_decimal(expected_cash),
+                                    "actual": format_decimal(ca.applied_cash_amount),
+                                }
+                            )
+                        div_entries = div_entries_by_ref.get(str(ca.id), [])
+                        if expected_cash > ZERO and not div_entries:
+                            discrepancies.append(
+                                {
+                                    "code": "MISSING_DIVIDEND_LEDGER_POSTING",
+                                    "severity": "CRITICAL",
+                                    "entity_type": "corporate_action",
+                                    "entity_id": str(ca.id),
+                                    "detail": (
+                                        f"Dividend {ca.id} ({expected_cash}) missing "
+                                        "CORPORATE_ACTION_DIVIDEND journal entry."
+                                    ),
+                                }
+                            )
+                        elif len(div_entries) > 1:
+                            discrepancies.append(
+                                {
+                                    "code": "DUPLICATE_DIVIDEND_LEDGER_POSTING",
+                                    "severity": "CRITICAL",
+                                    "entity_type": "corporate_action",
+                                    "entity_id": str(ca.id),
+                                    "detail": (
+                                        f"Dividend {ca.id} has {len(div_entries)} duplicate "
+                                        "journal entries."
+                                    ),
+                                }
+                            )
+                        elif len(div_entries) == 1:
+                            div_income = Decimal(
+                                session.execute(
+                                    select(
+                                        func.coalesce(func.sum(LedgerPostingModel.amount), 0)
+                                    ).where(
+                                        LedgerPostingModel.journal_entry_id == div_entries[0].id,
+                                        LedgerPostingModel.account_code == "INCOME:DIVIDEND",
+                                        LedgerPostingModel.side == "CREDIT",
+                                    )
+                                ).scalar_one()
+                            )
+                            if round_money(div_income) != expected_cash:
+                                discrepancies.append(
+                                    {
+                                        "code": "INCORRECT_CORPORATE_ACTION_CASH",
+                                        "severity": "CRITICAL",
+                                        "entity_type": "corporate_action",
+                                        "entity_id": str(ca.id),
+                                        "detail": (
+                                            f"Dividend ledger INCOME:DIVIDEND ({div_income}) != "
+                                            f"expected ({expected_cash})."
+                                        ),
+                                    }
+                                )
+
+            pos = pos_pair[0] if pos_pair is not None else None
+            if pos is None:
+                if sim_qty != ZERO:
+                    discrepancies.append(
+                        {
+                            "code": "MISSING_POSITION_RECORD",
+                            "severity": "CRITICAL",
+                            "entity_type": "portfolio_account",
+                            "entity_id": str(account.id),
+                            "detail": (
+                                f"Instrument {inst.symbol} has expected quantity {sim_qty} "
+                                "but no PositionModel row."
+                            ),
+                        }
+                    )
+                continue
+
+            if pos.quantity != sim_qty:
                 discrepancies.append(
                     {
                         "code": "POSITION_FILL_QTY_MISMATCH",
@@ -388,12 +645,13 @@ class ExecutionReconciliationService:
                         "entity_id": str(pos.id),
                         "detail": (
                             f"Position {inst.symbol} quantity ({pos.quantity}) != "
-                            f"net fill quantity ({expected_qty})."
+                            f"corporate-action-adjusted fill quantity ({sim_qty})."
                         ),
-                        "expected": format_decimal(expected_qty),
+                        "expected": format_decimal(sim_qty),
                         "actual": format_decimal(pos.quantity),
                     }
                 )
+
             inv_code = f"ASSET:INVENTORY:{inst.exchange}:{inst.symbol}"
             debits = Decimal(
                 session.execute(
@@ -425,7 +683,7 @@ class ExecutionReconciliationService:
             )
             ledger_inv_cost = round_money(debits - credits)
             book_cost = round_money(pos.quantity * pos.avg_entry_price)
-            fill_cnt = fill_count_by_instrument.get(pos.instrument_id, 0)
+            fill_cnt = fill_count_by_instrument.get(inst_id, 0) + len(inst_cas)
             tolerance = max(Decimal("0.01"), Decimal("0.01") * fill_cnt)
             if abs(ledger_inv_cost - book_cost) > tolerance:
                 discrepancies.append(
@@ -437,21 +695,6 @@ class ExecutionReconciliationService:
                         "detail": (
                             f"Position {inst.symbol} book cost ({book_cost}) deviates from "
                             f"ledger {inv_code} ({ledger_inv_cost})."
-                        ),
-                    }
-                )
-
-        for inst_id, fill_net in fill_qty_by_instrument.items():
-            if inst_id not in seen_instruments and fill_net != ZERO:
-                discrepancies.append(
-                    {
-                        "code": "MISSING_POSITION_RECORD",
-                        "severity": "CRITICAL",
-                        "entity_type": "portfolio_account",
-                        "entity_id": str(account.id),
-                        "detail": (
-                            f"Instrument {inst_id} has net fill quantity {fill_net} "
-                            "but no PositionModel row."
                         ),
                     }
                 )
@@ -493,7 +736,7 @@ class ExecutionReconciliationService:
 
         return (
             account,
-            trial.ledger_available_cash,
+            ledger_total_cash,
             len(orders),
             len(fills),
             len(positions),
@@ -699,12 +942,11 @@ class ExecutionReconciliationService:
                     )
                 continue
 
-            # 4. Expire overdue active DAY orders
+            # 4. Expire overdue active DAY orders using inclusive boundary (>= expires_at_utc)
             if (
                 ord_row.status not in terminal_vals
                 and ord_row.time_in_force == TimeInForce.DAY.value
-                and ord_row.expires_at_utc is not None
-                and _ensure_utc(ord_row.expires_at_utc) < now_utc
+                and is_order_expired_at(ord_row.expires_at_utc, now_utc)
             ):
                 self._oms.expire_order(
                     session,

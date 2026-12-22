@@ -464,16 +464,28 @@ def test_live_postgresql_connectivity() -> None:
             assert rep.status == "BALANCED"
 
         with manager.get_engine().connect() as p3_conn:
-            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
-                p3_conn.execute(text("UPDATE paper_session_events SET summary = 'TAMPERED'"))
-                p3_conn.commit()
-            p3_conn.rollback()
-            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
-                p3_conn.execute(text("DELETE FROM execution_reconciliation_runs"))
-                p3_conn.commit()
-            p3_conn.rollback()
+            for mut_sql in (
+                "UPDATE paper_session_events SET summary = 'TAMPERED'",
+                "DELETE FROM paper_session_events",
+                "TRUNCATE TABLE paper_session_events",
+                "UPDATE execution_reconciliation_runs SET status = 'FAILED'",
+                "DELETE FROM execution_reconciliation_runs",
+                "TRUNCATE TABLE execution_reconciliation_runs",
+                "UPDATE audit_events SET actor = 'tampered'",
+                "DELETE FROM audit_events",
+                "TRUNCATE TABLE audit_events",
+                "UPDATE order_state_transitions SET reason = 'tampered'",
+                "DELETE FROM order_state_transitions",
+                "TRUNCATE TABLE order_state_transitions",
+            ):
+                with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                    p3_conn.execute(text(mut_sql))
+                    p3_conn.commit()
+                p3_conn.rollback()
 
-        # Verify 0008 -> 0007 -> 0006 -> 0005 -> 0004 -> 0003 downgrade & re-upgrade
+        # Verify 0009 -> 0008 -> 0007 -> 0006 -> ... downgrade & re-upgrade
+        command.downgrade(alembic_cfg, "0008_phase3_paper_trading")
+        command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "0007_calendar_verification")
         command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "0006_phase2_precision")

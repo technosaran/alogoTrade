@@ -10,7 +10,7 @@ The **Personal Quantitative Algorithmic Trading System** is a local-first, zero-
 | FastAPI shell, config validation, structured JSON logging with redaction | **Implemented** | Phase 0 |
 | Health (`/api/v1/health`) and Readiness (`/api/v1/ready`) endpoints | **Implemented** | Phase 0 |
 | Deterministic `Decimal` monetary math & string-encoded DTO contracts | **Implemented** | Phase 1 |
-| PostgreSQL schema & Alembic migrations `0001`–`0008` (ledger triggers, Phase 2 research, Phase 3 paper sessions & reconciliation) | **Implemented** | Phase 1–3 |
+| PostgreSQL schema & Alembic migrations `0001`–`0009` (ledger triggers, Phase 2 research, Phase 3 paper sessions, corporate actions & DB immutability) | **Implemented** | Phase 1–3 |
 | Instrument master & maintainable exchange calendars (2026 sample vs. importable 2027+ fail-closed coverage) | **Implemented** | Phase 1–2 |
 | Offline CSV baseline + versioned Phase 2 historical datasets & gap reports ([Market Data Docs](../operations/market-data.md)) | **Implemented** | Phase 1–2 |
 | Genuine immutable double-entry portfolio ledger (cash reservations, weighted avg cost, dated P&L) | **Implemented** | Phase 1 |

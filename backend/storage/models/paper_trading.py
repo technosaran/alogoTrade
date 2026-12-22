@@ -5,6 +5,7 @@ from decimal import Decimal
 import uuid
 
 from sqlalchemy import (
+    DDL,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -37,6 +38,10 @@ class PaperTradingSessionModel(Base):
             name="paper_session_participation_valid",
         ),
         CheckConstraint("processed_bars_count >= 0", name="paper_session_bars_non_negative"),
+        CheckConstraint(
+            "gap_policy IN ('REJECT_INCOMPLETE', 'ALLOW_GAPS_EXPLICIT')",
+            name="paper_session_gap_policy_valid",
+        ),
         Index("ix_paper_sessions_account_status", "account_id", "status"),
     )
 
@@ -65,6 +70,7 @@ class PaperTradingSessionModel(Base):
         MONEY_NUMERIC, nullable=False, default=Decimal("0.10")
     )
     fee_schedule_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    gap_policy: Mapped[str] = mapped_column(String(32), nullable=False, default="REJECT_INCOMPLETE")
     last_processed_bar_ts: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -181,3 +187,22 @@ def _reject_immutable_mutation(mapper: object, connection: object, target: objec
 for _immutable_cls in (PaperSessionEventModel, ExecutionReconciliationRunModel):
     event.listen(_immutable_cls, "before_update", _reject_immutable_mutation)
     event.listen(_immutable_cls, "before_delete", _reject_immutable_mutation)
+    _tbl = _immutable_cls.__tablename__
+    event.listen(
+        _immutable_cls.__table__,
+        "after_create",
+        DDL(  # type: ignore[no-untyped-call]
+            f"CREATE TRIGGER IF NOT EXISTS trg_{_tbl}_no_update "
+            f"BEFORE UPDATE ON {_tbl} "
+            f"BEGIN SELECT RAISE(ABORT, '{_tbl} records are immutable'); END;"
+        ).execute_if(dialect="sqlite"),
+    )
+    event.listen(
+        _immutable_cls.__table__,
+        "after_create",
+        DDL(  # type: ignore[no-untyped-call]
+            f"CREATE TRIGGER IF NOT EXISTS trg_{_tbl}_no_delete "
+            f"BEFORE DELETE ON {_tbl} "
+            f"BEGIN SELECT RAISE(ABORT, '{_tbl} records are immutable'); END;"
+        ).execute_if(dialect="sqlite"),
+    )

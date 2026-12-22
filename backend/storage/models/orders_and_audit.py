@@ -5,6 +5,7 @@ from decimal import Decimal
 import uuid
 
 from sqlalchemy import (
+    DDL,
     Boolean,
     CheckConstraint,
     Date,
@@ -15,9 +16,11 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     Uuid,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from backend.core.exceptions import ConflictError
 from backend.storage.base import Base
 from backend.storage.models.types import BIGINT_PK_TYPE, JSON_VARIANT_TYPE, MONEY_NUMERIC
 
@@ -291,4 +294,36 @@ class AuditEventModel(Base):
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(UTC),
+    )
+
+
+def _reject_audit_mutation(_mapper: object, _connection: object, target: object) -> None:
+    """Prevent ORM updates or deletes on append-only audit and transition logs."""
+    raise ConflictError(
+        f"{type(target).__name__} records are append-only and cannot be modified or deleted.",
+        code="AUDIT_IMMUTABLE",
+    )
+
+
+for _audit_cls in (OrderStateTransitionModel, AuditEventModel):
+    event.listen(_audit_cls, "before_update", _reject_audit_mutation)
+    event.listen(_audit_cls, "before_delete", _reject_audit_mutation)
+    _tbl = _audit_cls.__tablename__
+    event.listen(
+        _audit_cls.__table__,
+        "after_create",
+        DDL(  # type: ignore[no-untyped-call]
+            f"CREATE TRIGGER IF NOT EXISTS trg_{_tbl}_no_update "
+            f"BEFORE UPDATE ON {_tbl} "
+            f"BEGIN SELECT RAISE(ABORT, '{_tbl} records are immutable'); END;"
+        ).execute_if(dialect="sqlite"),
+    )
+    event.listen(
+        _audit_cls.__table__,
+        "after_create",
+        DDL(  # type: ignore[no-untyped-call]
+            f"CREATE TRIGGER IF NOT EXISTS trg_{_tbl}_no_delete "
+            f"BEFORE DELETE ON {_tbl} "
+            f"BEGIN SELECT RAISE(ABORT, '{_tbl} records are immutable'); END;"
+        ).execute_if(dialect="sqlite"),
     )

@@ -3,15 +3,17 @@
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Header, Query, status
 from sqlalchemy import select
 
 from backend.api.deps import AppSettings, DbSession, RequestId
 from backend.api.v1.schemas import (
     AccountSnapshotResponse,
+    ApplyPortfolioCorporateActionRequest,
     CreateAccountRequest,
     JournalEntryResponse,
     LedgerPostingResponse,
+    PortfolioCorporateActionResponse,
     PositionValuationResponse,
     TrialBalanceResponse,
 )
@@ -204,6 +206,79 @@ def get_account_trial_balance(
             account_reserved_cash=report.account_reserved_cash,
             is_balanced=report.is_balanced,
         ),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post(
+    "/accounts/{account_id}/corporate-actions",
+    response_model=ApiResponse[PortfolioCorporateActionResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+def apply_account_corporate_action(
+    account_id: uuid.UUID,
+    body: ApplyPortfolioCorporateActionRequest,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[PortfolioCorporateActionResponse]:
+    """Apply a manual-provenance SPLIT or DIVIDEND corporate action to a portfolio position."""
+    ca = PortfolioAccountingService().apply_corporate_action(
+        session,
+        account_id=account_id,
+        instrument_id=body.instrument_id,
+        action_type=body.action_type,
+        ex_date=body.ex_date,
+        ratio=body.ratio,
+        idempotency_key=idempotency_key,
+        effective_at=body.effective_at,
+        rounding_mode=body.rounding_mode,
+        source=body.source,
+        note=body.note,
+        is_manual_override=body.is_manual_override,
+    )
+    AuditService().record(
+        session,
+        request_id=request_id,
+        event_type="CORPORATE_ACTION_APPLIED",
+        entity_type="corporate_action",
+        entity_id=str(ca.id),
+        payload={
+            "account_id": str(account_id),
+            "instrument_id": str(body.instrument_id),
+            "action_type": ca.action_type,
+            "ratio": str(ca.ratio),
+            "source": ca.source,
+        },
+    )
+    return build_success_response(
+        data=PortfolioCorporateActionResponse.model_validate(ca, from_attributes=True),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get(
+    "/accounts/{account_id}/corporate-actions",
+    response_model=ApiResponse[list[PortfolioCorporateActionResponse]],
+)
+def list_account_corporate_actions(
+    account_id: uuid.UUID,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    instrument_id: uuid.UUID | None = None,
+) -> ApiResponse[list[PortfolioCorporateActionResponse]]:
+    """List persisted corporate actions and provenance for a portfolio account."""
+    rows = PortfolioAccountingService().list_corporate_actions(
+        session, account_id=account_id, instrument_id=instrument_id
+    )
+    return build_success_response(
+        data=[
+            PortfolioCorporateActionResponse.model_validate(r, from_attributes=True) for r in rows
+        ],
         request_id=request_id,
         version=settings.APP_VERSION,
     )

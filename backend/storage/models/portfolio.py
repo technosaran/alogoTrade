@@ -1,11 +1,14 @@
 """Portfolio account, position, and balanced double-entry accounting ORM models."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 import uuid
 
 from sqlalchemy import (
+    DDL,
+    Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -147,6 +150,68 @@ class LedgerPostingModel(Base):
     )
 
 
+class PortfolioCorporateActionModel(Base):
+    """Persisted, immutable portfolio corporate action (split/dividend) with provenance."""
+
+    __tablename__ = "corporate_actions"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id",
+            "instrument_id",
+            "action_type",
+            "ex_date",
+            name="uq_corporate_actions_account_inst_type_date",
+        ),
+        CheckConstraint("action_type IN ('SPLIT', 'DIVIDEND')", name="ca_action_type_valid"),
+        CheckConstraint("ratio > 0", name="ca_ratio_positive"),
+        CheckConstraint(
+            "rounding_mode IN ('ROUND_DOWN', 'ROUND_HALF_UP', 'EXACT')",
+            name="ca_rounding_mode_valid",
+        ),
+        CheckConstraint("pre_action_quantity >= 0", name="ca_pre_qty_non_negative"),
+        CheckConstraint("post_action_quantity >= 0", name="ca_post_qty_non_negative"),
+        CheckConstraint("applied_cash_amount >= 0", name="ca_applied_cash_non_negative"),
+        Index(
+            "ix_corporate_actions_account_inst_ts", "account_id", "instrument_id", "effective_at"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("portfolio_accounts.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    instrument_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("instruments.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    action_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    ex_date: Mapped[date] = mapped_column(Date(), nullable=False)
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ratio: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    rounding_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="ROUND_DOWN")
+    pre_action_quantity: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    post_action_quantity: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    applied_cash_amount: Mapped[Decimal] = mapped_column(
+        MONEY_NUMERIC, nullable=False, default=Decimal("0")
+    )
+    applied_to_position: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
+    source: Mapped[str] = mapped_column(String(128), nullable=False)
+    note: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    is_manual_override: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
+    verification_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="UNVERIFIED_MANUAL"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
 def _reject_ledger_mutation(
     _mapper: object,
     _connection: object,
@@ -159,6 +224,25 @@ def _reject_ledger_mutation(
     )
 
 
-for _immutable_model in (JournalEntryModel, LedgerPostingModel):
+for _immutable_model in (JournalEntryModel, LedgerPostingModel, PortfolioCorporateActionModel):
     event.listen(_immutable_model, "before_update", _reject_ledger_mutation)
     event.listen(_immutable_model, "before_delete", _reject_ledger_mutation)
+    _tbl = _immutable_model.__tablename__
+    event.listen(
+        _immutable_model.__table__,
+        "after_create",
+        DDL(  # type: ignore[no-untyped-call]
+            f"CREATE TRIGGER IF NOT EXISTS trg_{_tbl}_no_update "
+            f"BEFORE UPDATE ON {_tbl} "
+            f"BEGIN SELECT RAISE(ABORT, '{_tbl} records are immutable'); END;"
+        ).execute_if(dialect="sqlite"),
+    )
+    event.listen(
+        _immutable_model.__table__,
+        "after_create",
+        DDL(  # type: ignore[no-untyped-call]
+            f"CREATE TRIGGER IF NOT EXISTS trg_{_tbl}_no_delete "
+            f"BEFORE DELETE ON {_tbl} "
+            f"BEGIN SELECT RAISE(ABORT, '{_tbl} records are immutable'); END;"
+        ).execute_if(dialect="sqlite"),
+    )

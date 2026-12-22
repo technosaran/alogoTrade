@@ -12,7 +12,7 @@
    - Local backend defaults to `127.0.0.1:8000` (not `0.0.0.0`).
    - `docker-compose.yml` binds exposed ports strictly to `127.0.0.1`.
    - Dockerfiles run as non-root users (`appuser`, `nextjs`), enforce `cap_drop: [ALL]`, `read_only: true` on app containers, and `no-new-privileges:true`.
-8. **PostgreSQL UTC, Immutability & Backup Safety:** SQLAlchemy enforces `timezone=utc` and parameter hiding (`hide_parameters=not DB_ECHO`), `init.sql` dynamically sets UTC for any `POSTGRES_DB`, Alembic migration `0002_phase1_remediation` attaches PostgreSQL `BEFORE UPDATE OR DELETE` immutability triggers to `journal_entries` and `ledger_postings`, and backup/restore scripts require SHA-256 verification plus explicit double confirmation before overwriting any active database.
+8. **PostgreSQL UTC, Immutability & Backup Safety:** SQLAlchemy enforces `timezone=utc` and parameter hiding (`hide_parameters=not DB_ECHO`), `init.sql` dynamically sets UTC for any `POSTGRES_DB`, Alembic migrations `0002_phase1_remediation` and `0009_phase3_remediation` attach PostgreSQL `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` append-only triggers plus `REVOKE UPDATE, DELETE, TRUNCATE ... FROM PUBLIC` across financial and audit tables (`journal_entries`, `ledger_postings`, `paper_session_events`, `execution_reconciliation_runs`, `audit_events`, `order_state_transitions`, and `corporate_actions`), and backup/restore scripts require SHA-256 verification plus explicit double confirmation before overwriting any active database.
 
 ## Changing GitHub Repository Visibility to Private
 

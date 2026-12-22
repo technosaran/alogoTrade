@@ -30,7 +30,7 @@ from backend.core.money import ZERO, format_decimal, round_money
 from backend.execution.fees import FeeScheduleService
 from backend.execution.paper_adapter import PaperExecutionAdapter
 from backend.execution.state_machine import OrderStateMachine
-from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.calendars import MarketCalendarService, is_order_expired_at
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.market_data.instruments import InstrumentService
 from backend.monitoring.audit import AuditService
@@ -465,6 +465,13 @@ class OrderManagementService:
             )
 
         now_utc = _ensure_utc(filled_at) or datetime.now(UTC)
+        if order.time_in_force == TimeInForce.DAY.value and is_order_expired_at(
+            order.expires_at_utc, now_utc
+        ):
+            raise ConflictError(
+                f"Cannot apply fill to expired DAY order (expired at {order.expires_at_utc}).",
+                code="ORDER_EXPIRED",
+            )
         instrument = self._instruments.get_instrument(session, order.instrument_id)
         fill_id = uuid.uuid4()
 

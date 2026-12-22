@@ -1,8 +1,8 @@
 """Genuine double-entry portfolio accounting, cash reservation, and P&L ledger."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import UTC, date, datetime
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 import uuid
 
 from sqlalchemy import select
@@ -19,7 +19,13 @@ from backend.core.domain import (
     OrderSide,
 )
 from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
-from backend.core.money import ZERO, assert_positive, assert_same_currency, round_money
+from backend.core.money import (
+    ZERO,
+    assert_positive,
+    assert_same_currency,
+    quantize_to_step,
+    round_money,
+)
 from backend.market_data.calendars import validate_timezone_name
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.storage.models.instruments import InstrumentModel
@@ -27,8 +33,35 @@ from backend.storage.models.portfolio import (
     JournalEntryModel,
     LedgerPostingModel,
     PortfolioAccountModel,
+    PortfolioCorporateActionModel,
     PositionModel,
 )
+
+VALID_CA_ROUNDING_MODES: frozenset[str] = frozenset({"ROUND_DOWN", "ROUND_HALF_UP", "EXACT"})
+
+
+def compute_split_quantity(
+    pre_qty: Decimal,
+    ratio: Decimal,
+    *,
+    lot_size: Decimal,
+    rounding_mode: str = "ROUND_DOWN",
+) -> Decimal:
+    """Compute post-split share quantity cleanly using explicit Decimal rounding rules."""
+    if pre_qty == ZERO:
+        return ZERO
+    raw = pre_qty * ratio
+    mode = rounding_mode.strip().upper()
+    if mode == "ROUND_DOWN":
+        return quantize_to_step(raw, lot_size, rounding=ROUND_DOWN)
+    if mode == "ROUND_HALF_UP":
+        return quantize_to_step(raw, lot_size, rounding=ROUND_HALF_UP)
+    if mode == "EXACT":
+        return raw.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+    raise DomainValidationError(
+        f"Invalid corporate action rounding_mode '{rounding_mode}'; "
+        f"expected one of {sorted(VALID_CA_ROUNDING_MODES)}."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -824,3 +857,189 @@ class PortfolioAccountingService:
                 net_pnl -= amt if side == EntrySide.DEBIT.value else -amt
 
         return round_money(net_pnl), True
+
+    def apply_corporate_action(
+        self,
+        session: Session,
+        *,
+        account_id: uuid.UUID,
+        instrument_id: uuid.UUID,
+        action_type: str,
+        ex_date: date,
+        ratio: Decimal,
+        idempotency_key: str,
+        effective_at: datetime | None = None,
+        rounding_mode: str = "ROUND_DOWN",
+        source: str = "manual_user_entry",
+        note: str = "",
+        is_manual_override: bool = True,
+    ) -> PortfolioCorporateActionModel:
+        """Persist and apply a manual-provenance SPLIT or DIVIDEND to portfolio state."""
+        clean_key = idempotency_key.strip()
+        if not clean_key or len(clean_key) > 128:
+            raise DomainValidationError("idempotency_key must be 1 to 128 characters.")
+        existing_idem = session.execute(
+            select(PortfolioCorporateActionModel).where(
+                PortfolioCorporateActionModel.idempotency_key == clean_key
+            )
+        ).scalar_one_or_none()
+        if existing_idem is not None:
+            if (
+                existing_idem.account_id != account_id
+                or existing_idem.instrument_id != instrument_id
+                or existing_idem.action_type != action_type.strip().upper()
+                or existing_idem.ex_date != ex_date
+                or existing_idem.ratio != ratio
+            ):
+                raise ConflictError(
+                    "Corporate action Idempotency-Key reused with different parameters.",
+                    code="IDEMPOTENCY_CONFLICT",
+                )
+            return existing_idem
+
+        clean_type = action_type.strip().upper()
+        if clean_type not in {"SPLIT", "DIVIDEND"}:
+            raise DomainValidationError(f"Unsupported corporate action type '{action_type}'.")
+        if ratio <= ZERO:
+            raise DomainValidationError("Corporate action ratio/amount must be positive.")
+        clean_mode = rounding_mode.strip().upper()
+        if clean_mode not in VALID_CA_ROUNDING_MODES:
+            raise DomainValidationError(
+                f"Invalid rounding_mode '{rounding_mode}'; "
+                f"expected one of {sorted(VALID_CA_ROUNDING_MODES)}."
+            )
+        clean_source = source.strip()
+        if not clean_source:
+            raise DomainValidationError("Corporate action provenance 'source' cannot be empty.")
+        if not is_manual_override:
+            raise DomainValidationError(
+                "Manual corporate actions cannot claim is_manual_override=False "
+                "without an automated verified corporate-action feed."
+            )
+
+        dup = session.execute(
+            select(PortfolioCorporateActionModel).where(
+                PortfolioCorporateActionModel.account_id == account_id,
+                PortfolioCorporateActionModel.instrument_id == instrument_id,
+                PortfolioCorporateActionModel.action_type == clean_type,
+                PortfolioCorporateActionModel.ex_date == ex_date,
+            )
+        ).scalar_one_or_none()
+        if dup is not None:
+            raise ConflictError(
+                f"Duplicate {clean_type} corporate action on ex_date {ex_date.isoformat()} "
+                f"for account {account_id}.",
+                code="DUPLICATE_CORPORATE_ACTION",
+            )
+
+        account = self._lock_account(session, account_id)
+        instrument = session.get(InstrumentModel, instrument_id)
+        if instrument is None:
+            raise ResourceNotFoundError(f"Instrument '{instrument_id}' not found.")
+        assert_same_currency(account.base_currency, instrument.currency, context="corporate action")
+
+        eff_utc = (
+            effective_at.replace(tzinfo=UTC)
+            if effective_at is not None and effective_at.tzinfo is None
+            else (effective_at.astimezone(UTC) if effective_at is not None else datetime.now(UTC))
+        )
+        position = self._get_or_create_position(session, account.id, instrument.id)
+        pre_qty = position.quantity
+        post_qty = pre_qty
+        applied_cash = ZERO
+        ca_id = uuid.uuid4()
+
+        if clean_type == "SPLIT":
+            post_qty = compute_split_quantity(
+                pre_qty,
+                ratio,
+                lot_size=instrument.lot_size,
+                rounding_mode=clean_mode,
+            )
+            if pre_qty > ZERO and post_qty <= ZERO:
+                raise DomainValidationError(
+                    f"Split ratio {ratio} with rounding_mode={clean_mode} and lot_size="
+                    f"{instrument.lot_size} reduces position {pre_qty} to zero."
+                )
+            if pre_qty > ZERO:
+                old_cost = round_money(pre_qty * position.avg_entry_price)
+                position.quantity = post_qty
+                position.avg_entry_price = round_money(old_cost / post_qty)
+                position.updated_at = eff_utc
+        else:
+            if pre_qty > ZERO:
+                applied_cash = round_money(pre_qty * ratio)
+                if applied_cash > ZERO:
+                    account.cash_balance = round_money(account.cash_balance + applied_cash)
+                    account.updated_at = eff_utc
+                    entry = JournalEntry(
+                        reference_type="CORPORATE_ACTION_DIVIDEND",
+                        reference_id=str(ca_id),
+                        currency=account.base_currency,
+                        occurred_at=eff_utc,
+                        memo=(
+                            f"Cash dividend on {pre_qty} {instrument.symbol} "
+                            f"@ {ratio}/sh (ex {ex_date.isoformat()})"
+                        ),
+                        lines=(
+                            LedgerPostingLine(
+                                account_code="ASSET:CASH",
+                                account_category=AccountCategory.ASSET,
+                                side=EntrySide.DEBIT,
+                                currency=account.base_currency,
+                                amount=applied_cash,
+                                description=f"Dividend cash {instrument.symbol} ex={ex_date}",
+                            ),
+                            LedgerPostingLine(
+                                account_code="INCOME:DIVIDEND",
+                                account_category=AccountCategory.INCOME,
+                                side=EntrySide.CREDIT,
+                                currency=account.base_currency,
+                                amount=applied_cash,
+                                description=f"Dividend income {instrument.symbol} ex={ex_date}",
+                            ),
+                        ),
+                    )
+                    self._record_journal_entry(session, account.id, entry)
+
+        ca_row = PortfolioCorporateActionModel(
+            id=ca_id,
+            account_id=account.id,
+            instrument_id=instrument.id,
+            idempotency_key=clean_key,
+            action_type=clean_type,
+            ex_date=ex_date,
+            effective_at=eff_utc,
+            ratio=ratio,
+            rounding_mode=clean_mode,
+            pre_action_quantity=pre_qty,
+            post_action_quantity=post_qty,
+            applied_cash_amount=applied_cash,
+            applied_to_position=True,
+            source=clean_source,
+            note=note.strip(),
+            is_manual_override=True,
+            verification_status="UNVERIFIED_MANUAL",
+            created_at=datetime.now(UTC),
+        )
+        session.add(ca_row)
+        session.flush()
+        return ca_row
+
+    def list_corporate_actions(
+        self,
+        session: Session,
+        *,
+        account_id: uuid.UUID,
+        instrument_id: uuid.UUID | None = None,
+    ) -> list[PortfolioCorporateActionModel]:
+        stmt = select(PortfolioCorporateActionModel).where(
+            PortfolioCorporateActionModel.account_id == account_id
+        )
+        if instrument_id is not None:
+            stmt = stmt.where(PortfolioCorporateActionModel.instrument_id == instrument_id)
+        stmt = stmt.order_by(
+            PortfolioCorporateActionModel.effective_at.asc(),
+            PortfolioCorporateActionModel.ex_date.asc(),
+        )
+        return list(session.execute(stmt).scalars().all())

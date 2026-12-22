@@ -46,6 +46,8 @@ def _serialize_bar_result(res: BarProcessingResult) -> BarProcessingResponse:
         strategy_orders_submitted=res.strategy_orders_submitted,
         summary=res.summary,
         order_outcomes=res.order_outcomes,
+        gap_policy=res.gap_policy,
+        execution_decision=res.execution_decision,
     )
 
 
@@ -115,6 +117,7 @@ def create_paper_session(
         slippage_bps=body.slippage_bps,
         max_participation_rate=body.max_participation_rate,
         fee_schedule_code=body.fee_schedule_code,
+        gap_policy=body.gap_policy,
         request_id=request_id,
     )
     return build_success_response(
