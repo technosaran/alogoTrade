@@ -27,10 +27,12 @@ import {
   type BacktestEquityPointItem,
   type BacktestRunItem,
   type BacktestTradeItem,
+  type CalendarSummaryItem,
   compareBacktests,
   fetchBacktestEquityCurve,
   fetchBacktestRuns,
   fetchBacktestTrades,
+  fetchCalendars,
   fetchDatasetReport,
   fetchFeeSchedules,
   fetchHistoricalDatasets,
@@ -52,6 +54,18 @@ function datasetStatusBadgeVariant(status: string): "success" | "warning" | "des
   return "destructive";
 }
 
+function calendarStatusBadgeVariant(status: string): "success" | "warning" | "outline" {
+  if (status === "VERIFIED") return "success";
+  if (status === "USER_ATTESTED") return "warning";
+  return "outline";
+}
+
+function calendarStatusLabel(status: string): string {
+  if (status === "VERIFIED") return "VERIFIED";
+  if (status === "USER_ATTESTED") return "USER_ATTESTED (Manual)";
+  return "SAMPLE_DEFAULT";
+}
+
 function displayMetric(val: string | number | null | undefined, suffix = ""): string {
   if (val === null || val === undefined || val === "") {
     return "Unavailable";
@@ -70,6 +84,7 @@ export function ResearchWorkspace() {
     React.useState<HistoricalDatasetReport | null>(null);
   const [strategies, setStrategies] = React.useState<StrategyDefinitionItem[]>([]);
   const [feeSchedules, setFeeSchedules] = React.useState<FeeScheduleItem[]>([]);
+  const [calendars, setCalendars] = React.useState<CalendarSummaryItem[]>([]);
   const [backtests, setBacktests] = React.useState<BacktestRunItem[]>([]);
 
   // Form states: Historical CSV Import
@@ -99,6 +114,8 @@ export function ResearchWorkspace() {
   const [calStart, setCalStart] = React.useState("2026-01-01");
   const [calEnd, setCalEnd] = React.useState("2027-12-31");
   const [calSource, setCalSource] = React.useState("");
+  const [calSourceUrl, setCalSourceUrl] = React.useState("");
+  const [calDocChecksum, setCalDocChecksum] = React.useState("");
   const [calPayload, setCalPayload] = React.useState("");
   const [gapPolicy, setGapPolicy] = React.useState<"REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT">(
     "REJECT_INCOMPLETE",
@@ -129,11 +146,12 @@ export function ResearchWorkspace() {
   React.useEffect(() => {
     let active = true;
     void (async () => {
-      const [instRes, dsRes, stratRes, feeRes, btRes] = await Promise.all([
+      const [instRes, dsRes, stratRes, feeRes, calRes, btRes] = await Promise.all([
         fetchInstruments(),
         fetchHistoricalDatasets(),
         fetchStrategies(),
         fetchFeeSchedules(),
+        fetchCalendars(),
         fetchBacktestRuns(),
       ]);
       if (!active) return;
@@ -142,12 +160,14 @@ export function ResearchWorkspace() {
       const dsList = dsRes.payload?.data ?? [];
       const stratList = stratRes.payload?.data ?? [];
       const feeList = feeRes.payload?.data ?? [];
+      const calList = calRes.payload?.data ?? [];
       const btList = btRes.payload?.data ?? [];
 
       setInstruments(instList);
       setDatasets(dsList);
       setStrategies(stratList);
       setFeeSchedules(feeList);
+      setCalendars(calList);
       setBacktests(btList);
 
       if (instList.length > 0) {
@@ -209,7 +229,7 @@ export function ResearchWorkspace() {
     setStatusBanner(null);
     if (!calSource.trim() || !calPayload.trim()) {
       setErrorBanner(
-        "Provide a non-empty verification source and verified holiday overrides JSON to mark COMPLETE.",
+        "Provide an identifiable source name and holiday overrides JSON to import a USER_ATTESTED calendar schedule.",
       );
       return;
     }
@@ -217,14 +237,19 @@ export function ResearchWorkspace() {
       format: "json",
       payload_text: calPayload,
       version: `${calStart.slice(0, 4)}.1`,
-      completeness_status: "COMPLETE",
       coverage_start_date: calStart,
       coverage_end_date: calEnd,
-      verification_source: calSource.trim(),
+      source_name: calSource.trim(),
+      source_url: calSourceUrl.trim() || undefined,
+      source_document_checksum: calDocChecksum.trim() || undefined,
     });
     if (res.ok && res.payload?.data) {
+      const calRes = await fetchCalendars();
+      if (calRes.ok && calRes.payload?.data) {
+        setCalendars(calRes.payload.data);
+      }
       setStatusBanner(
-        `Upgraded ${res.payload.data.calendar_code} to ${res.payload.data.completeness_status} (${res.payload.data.coverage_start_date}..${res.payload.data.coverage_end_date}, ${res.payload.data.overrides_upserted} overrides).`,
+        `Imported ${res.payload.data.calendar_code} as ${res.payload.data.verification_status} (${res.payload.data.coverage_start_date}..${res.payload.data.coverage_end_date}, ${res.payload.data.overrides_upserted} overrides). ${res.payload.data.verification_note}`,
       );
     } else {
       setErrorBanner(res.payload?.error?.message ?? res.networkError ?? "Calendar import failed.");
@@ -476,7 +501,7 @@ export function ResearchWorkspace() {
                 checked={requireCompleteCalendar}
                 onChange={(e) => setRequireCompleteCalendar(e.target.checked)}
               />
-              <span>Require COMPLETE exchange calendar coverage</span>
+              <span>Require VERIFIED exchange calendar coverage</span>
             </label>
             <Button type="submit" size="sm" disabled={importingCsv || instruments.length === 0}>
               {importingCsv ? "Validating & Importing..." : "Import Versioned CSV Dataset"}
@@ -485,8 +510,48 @@ export function ResearchWorkspace() {
 
           <details className="rounded-md border border-border p-3 text-xs lg:col-span-2">
             <summary className="cursor-pointer font-medium">
-              Upgrade Exchange Calendar to COMPLETE Coverage (2026 / 2027+)
+              Exchange Calendars &amp; Verification Provenance (2026 / 2027+)
             </summary>
+            <div className="mt-3 space-y-2">
+              {calendars.length === 0 ? (
+                <p className="text-muted-foreground">No exchange calendars loaded yet.</p>
+              ) : (
+                <ul className="space-y-2">
+                  {calendars.map((cal) => (
+                    <li key={cal.code} className="rounded-md border border-border/70 p-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-semibold">
+                          {cal.code} ({cal.exchange} · {cal.timezone} · v{cal.version})
+                        </span>
+                        <Badge variant={calendarStatusBadgeVariant(cal.verification_status)}>
+                          {calendarStatusLabel(cal.verification_status)}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-muted-foreground">
+                        Coverage: {cal.coverage_start_date ?? "Unknown"} →{" "}
+                        {cal.coverage_end_date ?? "Unknown"} · Source:{" "}
+                        {cal.source_name ?? "Unspecified"}
+                        {cal.verification_method ? ` · Method: ${cal.verification_method}` : ""}
+                        {cal.verified_at ? ` · Verified: ${cal.verified_at.slice(0, 10)}` : ""}
+                      </p>
+                      {cal.source_url || cal.document_reference ? (
+                        <p className="text-muted-foreground">
+                          Ref: {cal.document_reference ?? cal.source_url}
+                        </p>
+                      ) : null}
+                      {cal.verification_status !== "VERIFIED" ? (
+                        <p className="mt-1 text-amber-600 dark:text-amber-300">
+                          Cannot satisfy VERIFIED market-hours enforcement:{" "}
+                          {cal.verification_status === "SAMPLE_DEFAULT"
+                            ? "bundled sample default only (unverified beyond baseline holidays)."
+                            : "manual user-attested schedule requires recorded document verification."}
+                        </p>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             <form onSubmit={handleImportCalendar} className="mt-3 grid gap-2 sm:grid-cols-4">
               <select
                 aria-label="Calendar Code"
@@ -513,14 +578,28 @@ export function ResearchWorkspace() {
                 className="rounded-md border border-border bg-background px-2 py-1 font-mono text-xs"
               />
               <Button type="submit" size="sm" variant="outline">
-                Import Verified Calendar JSON
+                Import Manual Schedule (USER_ATTESTED)
               </Button>
               <input
-                aria-label="Calendar Verification Source"
-                placeholder="Verification source (e.g. Official NSE/NASDAQ Holiday Circular 2027)"
+                aria-label="Calendar Source Name"
+                placeholder="Source name (e.g. Manual NSE Holiday Circular 2027 — recorded as USER_ATTESTED)"
                 value={calSource}
                 onChange={(e) => setCalSource(e.target.value)}
-                className="rounded-md border border-border bg-background px-2 py-1 text-xs sm:col-span-4"
+                className="rounded-md border border-border bg-background px-2 py-1 text-xs sm:col-span-2"
+              />
+              <input
+                aria-label="Calendar Source URL"
+                placeholder="Optional source URL (informational only)"
+                value={calSourceUrl}
+                onChange={(e) => setCalSourceUrl(e.target.value)}
+                className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+              />
+              <input
+                aria-label="Calendar Document Checksum"
+                placeholder="Optional 64-hex SHA-256 checksum"
+                value={calDocChecksum}
+                onChange={(e) => setCalDocChecksum(e.target.value)}
+                className="rounded-md border border-border bg-background px-2 py-1 font-mono text-xs"
               />
               <textarea
                 aria-label="Calendar Overrides JSON"

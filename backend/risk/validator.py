@@ -157,13 +157,13 @@ class PreTradeRiskValidator:
             )
         record_check("tick_size", tick_ok, tick_msg)
 
-        # 4. Market calendar session check (fail closed unless COMPLETE coverage verified)
+        # 4. Market calendar session check (fail closed unless VERIFIED with valid evidence)
         if policy.enforce_market_hours:
             cal_status = self._calendars.evaluate_session(
                 session,
                 instrument.calendar_code,
                 at_utc=now_utc,
-                require_complete_coverage=True,
+                require_verified_coverage=True,
             )
             record_check("market_hours", cal_status.is_open, cal_status.reason)
         else:

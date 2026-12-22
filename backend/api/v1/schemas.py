@@ -55,6 +55,51 @@ class InstrumentResponse(BaseModel):
     created_at: datetime
 
 
+class CalendarSummaryResponse(BaseModel):
+    code: str
+    exchange: str
+    timezone: str
+    session_open_local: time
+    session_close_local: time
+    version: str
+    coverage_start_date: date | None
+    coverage_end_date: date | None
+    verification_status: str
+    source_name: str | None = None
+    source_url: str | None = None
+    document_reference: str | None = None
+    source_document_checksum: str | None = None
+    verification_method: str | None = None
+    verified_at: datetime | None = None
+    verification_expires_at: datetime | None = None
+    imported_at: datetime | None = None
+    imported_by: str | None = None
+    verified_by: str | None = None
+    status_change_reason: str | None = None
+    updated_at: datetime
+
+
+class CalendarVerificationHistoryResponse(BaseModel):
+    id: uuid.UUID
+    calendar_code: str
+    calendar_version: str
+    previous_status: str | None
+    new_status: str
+    coverage_start_date: date | None
+    coverage_end_date: date | None
+    source_name: str | None
+    source_url: str | None
+    document_reference: str | None
+    source_document_checksum: str | None
+    verification_method: str | None
+    actor: str
+    reason: str
+    imported_at: datetime | None
+    verified_at: datetime | None
+    verification_expires_at: datetime | None
+    recorded_at: datetime
+
+
 class CalendarStatusResponse(BaseModel):
     calendar_code: str
     exchange: str
@@ -67,9 +112,15 @@ class CalendarStatusResponse(BaseModel):
     session_open_local: time | None
     session_close_local: time | None
     override_name: str | None = None
+    verification_status: str = "SAMPLE_DEFAULT"
     completeness_status: str = "SAMPLE_DEFAULT"
     coverage_known: bool = True
     override_type: str | None = None
+    source_name: str | None = None
+    verification_method: str | None = None
+    verified_at: datetime | None = None
+    verification_expires_at: datetime | None = None
+    verified_for_market_hours: bool = False
 
 
 class CalendarOverrideRequest(BaseModel):
@@ -88,20 +139,69 @@ class CalendarImportRequest(BaseModel):
     format: Literal["json", "csv"] = "json"
     payload_text: str = Field(min_length=2)
     version: str = Field(min_length=1, max_length=32)
-    completeness_status: Literal["COMPLETE", "SAMPLE_DEFAULT"] = "COMPLETE"
+    verification_status: str = "USER_ATTESTED"
+    completeness_status: str | None = None
     coverage_start_date: date
     coverage_end_date: date
+    source_name: str | None = Field(default=None, max_length=255)
     verification_source: str | None = Field(default=None, max_length=255)
+    source_url: str | None = Field(default=None, max_length=512)
+    document_reference: str | None = Field(default=None, max_length=255)
+    source_document_checksum: str | None = Field(default=None, max_length=80)
+    actor: str = Field(default="manual-operator", min_length=2, max_length=128)
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class CalendarImportResponse(BaseModel):
     calendar_code: str
     version: str
-    completeness_status: str
+    previous_status: str
+    verification_status: str
     coverage_start_date: date | None
     coverage_end_date: date | None
     overrides_upserted: int
-    verification_source: str | None = None
+    source_name: str | None = None
+    source_url: str | None = None
+    document_reference: str | None = None
+    source_document_checksum: str | None = None
+    verification_method: str | None = None
+    imported_at: datetime
+    imported_by: str
+    reason: str
+    is_verified: bool = False
+    verification_note: str
+
+
+class CalendarVerifyRequest(BaseModel):
+    expected_version: str = Field(min_length=1, max_length=32)
+    coverage_start_date: date
+    coverage_end_date: date
+    verification_method: Literal["OFFICIAL_DOCUMENT_CHECKSUM"] = "OFFICIAL_DOCUMENT_CHECKSUM"
+    source_name: str = Field(min_length=3, max_length=255)
+    source_document_checksum: str = Field(min_length=64, max_length=80)
+    source_url: str | None = Field(default=None, max_length=512)
+    document_reference: str | None = Field(default=None, max_length=255)
+    verified_by: str = Field(min_length=3, max_length=128)
+    reason: str = Field(min_length=5, max_length=500)
+    verification_expires_at: datetime | None = None
+
+
+class CalendarVerifyResponse(BaseModel):
+    calendar_code: str
+    version: str
+    previous_status: str
+    verification_status: str
+    coverage_start_date: date
+    coverage_end_date: date
+    source_name: str
+    source_url: str | None
+    document_reference: str | None
+    source_document_checksum: str
+    verification_method: str
+    verified_at: datetime
+    verification_expires_at: datetime | None
+    verified_by: str
+    reason: str
 
 
 class IngestMarketDataRequest(BaseModel):
@@ -478,7 +578,7 @@ class CorporateActionRequest(BaseModel):
     ratio: StrictDecimal
     source: str = Field(default="manual_user_entry", min_length=1, max_length=128)
     note: str = Field(default="", max_length=255)
-    is_manual_override: bool = True
+    is_manual_override: Literal[True] = True
 
 
 class RunBacktestRequest(BaseModel):

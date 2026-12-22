@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import create_engine, event, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from backend.core.config import Settings
 from backend.core.domain import (
@@ -35,6 +35,45 @@ from backend.storage.base import Base
 from backend.storage.models.orders_and_audit import OrderModel
 
 
+def _import_and_verify_nse_2026(session: Session) -> None:
+    cal_svc = MarketCalendarService()
+    cal_svc.seed_defaults(session)
+    digest = "c" * 64
+    cal_svc.import_calendar_schedule(
+        session,
+        calendar_code="NSE_CASH",
+        version="2026.verified",
+        coverage_start_date=date(2026, 1, 1),
+        coverage_end_date=date(2026, 12, 31),
+        overrides=[
+            MarketCalendarOverride(
+                calendar_code="NSE_CASH",
+                session_date=date(2026, 1, 26),
+                name="Republic Day",
+                is_closed=True,
+                version="2026.verified",
+            )
+        ],
+        source_name="NSE 2026 Official Holiday Schedule",
+        document_reference="NSE/CAL/2026",
+        source_document_checksum=digest,
+        actor="test-setup",
+    )
+    cal_svc.verify_calendar(
+        session,
+        calendar_code="NSE_CASH",
+        expected_version="2026.verified",
+        coverage_start_date=date(2026, 1, 1),
+        coverage_end_date=date(2026, 12, 31),
+        verification_method="OFFICIAL_DOCUMENT_CHECKSUM",
+        source_name="NSE 2026 Official Holiday Schedule",
+        document_reference="NSE/CAL/2026",
+        source_document_checksum=digest,
+        verified_by="test-verifier",
+        reason="Verified 2026 NSE calendar fixture",
+    )
+
+
 def test_concurrent_buy_submissions_cannot_overspend_cash() -> None:
     """Simultaneous orders compete for finite cash; double-entry and cash bounds always hold."""
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -56,26 +95,7 @@ def test_concurrent_buy_submissions_cannot_overspend_cash() -> None:
             session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
             with session_factory() as setup_session:
-                cal_svc = MarketCalendarService()
-                cal_svc.seed_defaults(setup_session)
-                cal_svc.import_calendar_schedule(
-                    setup_session,
-                    calendar_code="NSE_CASH",
-                    version="2026.complete",
-                    completeness_status="COMPLETE",
-                    coverage_start_date=date(2026, 1, 1),
-                    coverage_end_date=date(2026, 12, 31),
-                    overrides=[
-                        MarketCalendarOverride(
-                            calendar_code="NSE_CASH",
-                            session_date=date(2026, 1, 26),
-                            name="Republic Day",
-                            is_closed=True,
-                            version="2026.complete",
-                        )
-                    ],
-                    verification_source="NSE 2026 Official Holiday Schedule",
-                )
+                _import_and_verify_nse_2026(setup_session)
                 FeeScheduleService().seed_defaults(setup_session)
                 policy = RiskPolicyService().seed_default_policy(setup_session)
                 policy.max_order_notional = Decimal("50000")
@@ -159,26 +179,7 @@ def test_transaction_rollback_leaves_clean_ledger_on_adapter_crash() -> None:
             session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
             with session_factory() as setup_session:
-                cal_svc = MarketCalendarService()
-                cal_svc.seed_defaults(setup_session)
-                cal_svc.import_calendar_schedule(
-                    setup_session,
-                    calendar_code="NSE_CASH",
-                    version="2026.complete",
-                    completeness_status="COMPLETE",
-                    coverage_start_date=date(2026, 1, 1),
-                    coverage_end_date=date(2026, 12, 31),
-                    overrides=[
-                        MarketCalendarOverride(
-                            calendar_code="NSE_CASH",
-                            session_date=date(2026, 1, 26),
-                            name="Republic Day",
-                            is_closed=True,
-                            version="2026.complete",
-                        )
-                    ],
-                    verification_source="NSE 2026 Official Holiday Schedule",
-                )
+                _import_and_verify_nse_2026(setup_session)
                 FeeScheduleService().seed_defaults(setup_session)
                 RiskPolicyService().seed_default_policy(setup_session)
                 inst_svc = InstrumentService()
@@ -260,26 +261,7 @@ def test_concurrent_partial_fills_and_every_journal_entry_balances() -> None:
             session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
             with session_factory() as setup_session:
-                cal_svc = MarketCalendarService()
-                cal_svc.seed_defaults(setup_session)
-                cal_svc.import_calendar_schedule(
-                    setup_session,
-                    calendar_code="NSE_CASH",
-                    version="2026.complete",
-                    completeness_status="COMPLETE",
-                    coverage_start_date=date(2026, 1, 1),
-                    coverage_end_date=date(2026, 12, 31),
-                    overrides=[
-                        MarketCalendarOverride(
-                            calendar_code="NSE_CASH",
-                            session_date=date(2026, 1, 26),
-                            name="Republic Day",
-                            is_closed=True,
-                            version="2026.complete",
-                        )
-                    ],
-                    verification_source="NSE 2026 Official Holiday Schedule",
-                )
+                _import_and_verify_nse_2026(setup_session)
                 FeeScheduleService().seed_defaults(setup_session)
                 policy = RiskPolicyService().seed_default_policy(setup_session)
                 policy.max_order_notional = Decimal("50000")

@@ -803,11 +803,21 @@ def test_exchange_session_annualization_subbar_replay_impact_and_corporate_actio
     assert run_enh.corporate_actions is not None
     assert run_enh.corporate_actions[0]["source"] == "manual_nse_corporate_action"
     assert run_enh.corporate_actions[0]["is_manual_override"] is True
+    assert run_enh.corporate_actions[0]["verification_status"] == "UNVERIFIED_MANUAL"
+    assert run_enh.corporate_actions[0]["is_verified"] is False
     assert "Manually supplied corporate-action" in str(
         run_enh.assumptions["corporate_actions_provenance"]
     )
 
-    # Reject empty provenance source on manual corporate actions
+    # Historical dataset bars and checksum must remain completely unmodified
+    bars_after = HistoricalDatasetService().load_market_bars(db_session, ds_daily.id)[2]
+    assert [(b.timestamp.date().isoformat(), b.close) for b in bars_after] == [
+        (r[0], Decimal(r[4])) for r in daily_rows
+    ]
+    refreshed_ds = HistoricalDatasetService().get_dataset(db_session, ds_daily.id)
+    assert refreshed_ds.checksum_sha256 == ds_daily.checksum_sha256
+
+    # Reject empty provenance source, is_manual_override=False, or duplicate (ex_date, action_type)
     with pytest.raises(DomainValidationError, match="provenance"):
         engine.run_backtest(
             db_session,
@@ -822,6 +832,45 @@ def test_exchange_session_annualization_subbar_replay_impact_and_corporate_actio
                     ratio=Decimal("1.00"),
                     source="   ",
                 )
+            ],
+        )
+    with pytest.raises(DomainValidationError, match="is_manual_override=False"):
+        engine.run_backtest(
+            db_session,
+            dataset_id=ds_daily.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 2, "slow_period": 4},
+            initial_capital=Decimal("10000"),
+            corporate_actions=[
+                CorporateActionSpec(
+                    ex_date=date(2026, 1, 12),
+                    action_type="DIVIDEND",
+                    ratio=Decimal("1.00"),
+                    source="claimed_feed",
+                    is_manual_override=False,
+                )
+            ],
+        )
+    with pytest.raises(DomainValidationError, match="Duplicate corporate_action"):
+        engine.run_backtest(
+            db_session,
+            dataset_id=ds_daily.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 2, "slow_period": 4},
+            initial_capital=Decimal("10000"),
+            corporate_actions=[
+                CorporateActionSpec(
+                    ex_date=date(2026, 1, 12),
+                    action_type="SPLIT",
+                    ratio=Decimal("2"),
+                    source="manual_nse",
+                ),
+                CorporateActionSpec(
+                    ex_date=date(2026, 1, 12),
+                    action_type="SPLIT",
+                    ratio=Decimal("2"),
+                    source="manual_nse_dup",
+                ),
             ],
         )
 

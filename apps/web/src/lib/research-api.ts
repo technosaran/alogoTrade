@@ -274,26 +274,65 @@ export function importHistoricalDataset(body: {
   });
 }
 
+export interface CalendarSummaryItem {
+  code: string;
+  exchange: string;
+  timezone: string;
+  session_open_local: string;
+  session_close_local: string;
+  version: string;
+  coverage_start_date: string | null;
+  coverage_end_date: string | null;
+  verification_status: "SAMPLE_DEFAULT" | "USER_ATTESTED" | "VERIFIED" | string;
+  source_name: string | null;
+  source_url: string | null;
+  document_reference: string | null;
+  source_document_checksum: string | null;
+  verification_method: string | null;
+  verified_at: string | null;
+  verification_expires_at: string | null;
+  imported_at: string | null;
+  imported_by: string | null;
+  verified_by: string | null;
+  status_change_reason: string | null;
+  updated_at: string;
+}
+
+export function fetchCalendars(): Promise<BackendCheckResult<CalendarSummaryItem[]>> {
+  return requestEndpoint<CalendarSummaryItem[]>("/api/v1/calendars");
+}
+
 export function importCalendarSchedule(
   calendarCode: string,
   body: {
     format: "json" | "csv";
     payload_text: string;
     version: string;
-    completeness_status: "COMPLETE" | "SAMPLE_DEFAULT";
     coverage_start_date: string;
     coverage_end_date: string;
-    verification_source: string;
+    source_name: string;
+    source_url?: string;
+    document_reference?: string;
+    source_document_checksum?: string;
+    actor?: string;
+    reason?: string;
   },
 ): Promise<
   BackendCheckResult<{
     calendar_code: string;
     version: string;
-    completeness_status: string;
+    previous_status: string;
+    verification_status: string;
     coverage_start_date: string | null;
     coverage_end_date: string | null;
     overrides_upserted: number;
-    verification_source?: string | null;
+    source_name?: string | null;
+    source_url?: string | null;
+    document_reference?: string | null;
+    source_document_checksum?: string | null;
+    verification_method?: string | null;
+    is_verified: boolean;
+    verification_note: string;
   }>
 > {
   return requestEndpoint(`/api/v1/calendars/${calendarCode}/import`, {

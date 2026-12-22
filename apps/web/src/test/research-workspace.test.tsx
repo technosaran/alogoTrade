@@ -330,6 +330,79 @@ describe("ResearchWorkspace", () => {
           },
         ]);
       }
+      if (url.includes("/api/v1/calendars")) {
+        return jsonOk([
+          {
+            code: "NASDAQ_CASH",
+            exchange: "NASDAQ",
+            timezone: "America/New_York",
+            session_open_local: "09:30:00",
+            session_close_local: "16:00:00",
+            version: "2026.1",
+            coverage_start_date: "2026-01-01",
+            coverage_end_date: "2026-12-31",
+            verification_status: "SAMPLE_DEFAULT",
+            source_name: "Bundled Phase 1 Sample Calendar",
+            source_url: null,
+            document_reference: null,
+            source_document_checksum: null,
+            verification_method: "BUNDLED_SAMPLE",
+            verified_at: null,
+            verification_expires_at: null,
+            imported_at: "2026-12-21T00:00:00Z",
+            imported_by: "system",
+            verified_by: null,
+            status_change_reason: "Sample default",
+            updated_at: "2026-12-21T00:00:00Z",
+          },
+          {
+            code: "NSE_CASH",
+            exchange: "NSE",
+            timezone: "Asia/Kolkata",
+            session_open_local: "09:15:00",
+            session_close_local: "15:30:00",
+            version: "2027.1",
+            coverage_start_date: "2027-01-01",
+            coverage_end_date: "2027-12-31",
+            verification_status: "USER_ATTESTED",
+            source_name: "Manual NSE Circular 2027",
+            source_url: "https://example.org/nse-2027",
+            document_reference: "NSE-CIRC-2027",
+            source_document_checksum: null,
+            verification_method: "MANUAL_IMPORT",
+            verified_at: null,
+            verification_expires_at: null,
+            imported_at: "2026-12-22T00:00:00Z",
+            imported_by: "operator",
+            verified_by: null,
+            status_change_reason: "Manual import",
+            updated_at: "2026-12-22T00:00:00Z",
+          },
+          {
+            code: "NYSE_CASH",
+            exchange: "NYSE",
+            timezone: "America/New_York",
+            session_open_local: "09:30:00",
+            session_close_local: "16:00:00",
+            version: "2027.1",
+            coverage_start_date: "2027-01-01",
+            coverage_end_date: "2027-12-31",
+            verification_status: "VERIFIED",
+            source_name: "Official NYSE Calendar Notice 2027",
+            source_url: "https://example.org/nyse-2027",
+            document_reference: "NYSE-2027-CAL",
+            source_document_checksum: "a".repeat(64),
+            verification_method: "OFFICIAL_DOCUMENT_CHECKSUM",
+            verified_at: "2026-12-22T01:00:00Z",
+            verification_expires_at: null,
+            imported_at: "2026-12-22T00:30:00Z",
+            imported_by: "operator",
+            verified_by: "verifier",
+            status_change_reason: "Checksum matched",
+            updated_at: "2026-12-22T01:00:00Z",
+          },
+        ]);
+      }
       if (url.includes("/research/backtests")) {
         return jsonOk([sampleRun, secondRun]);
       }
@@ -348,6 +421,12 @@ describe("ResearchWorkspace", () => {
       ).toBeInTheDocument();
       expect(screen.getAllByText("Unavailable").length).toBeGreaterThanOrEqual(2);
       expect(screen.getAllByText("5250.5").length).toBeGreaterThanOrEqual(3);
+      expect(screen.getByText("SAMPLE_DEFAULT")).toBeInTheDocument();
+      expect(screen.getByText("USER_ATTESTED (Manual)")).toBeInTheDocument();
+      expect(screen.getByText("VERIFIED")).toBeInTheDocument();
+      expect(screen.getByText(/bundled sample default only/i)).toBeInTheDocument();
+      expect(screen.getByText(/manual user-attested schedule requires/i)).toBeInTheDocument();
+      expect(screen.queryByRole("option", { name: /VERIFIED/i })).not.toBeInTheDocument();
     });
 
     // Verify rejected comparison error displays cleanly

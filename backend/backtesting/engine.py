@@ -78,6 +78,11 @@ class CorporateActionSpec:
             )
         if not self.source.strip():
             raise DomainValidationError("Corporate action provenance 'source' cannot be empty.")
+        if not self.is_manual_override:
+            raise DomainValidationError(
+                "Corporate actions in Phase 2 are manually supplied only and cannot claim "
+                "is_manual_override=False without an automated verified feed."
+            )
 
     def to_json_dict(self) -> dict[str, object]:
         return {
@@ -86,7 +91,9 @@ class CorporateActionSpec:
             "ratio": format_decimal(self.ratio),
             "source": self.source.strip(),
             "note": self.note.strip(),
-            "is_manual_override": self.is_manual_override,
+            "is_manual_override": True,
+            "verification_status": "UNVERIFIED_MANUAL",
+            "is_verified": False,
         }
 
 
@@ -275,8 +282,16 @@ class BacktestingEngine:
             raise DomainValidationError("risk_free_rate must be in [0, 1].")
 
         ca_list = list(corporate_actions)
+        seen_ca_keys: set[tuple[date, str]] = set()
         for ca in ca_list:
             ca.validate()
+            ca_key = (ca.ex_date, ca.action_type)
+            if ca_key in seen_ca_keys:
+                raise DomainValidationError(
+                    f"Duplicate corporate_action '{ca.action_type}' on ex_date "
+                    f"{ca.ex_date.isoformat()} rejected to prevent double adjustment."
+                )
+            seen_ca_keys.add(ca_key)
 
         effective_risk = risk_config or BacktestRiskConfig()
         effective_daily_loss = effective_risk.validate(initial_capital)
@@ -337,6 +352,10 @@ class BacktestingEngine:
             if exec_ds.instrument_id != dataset.instrument_id:
                 raise DomainValidationError(
                     "execution_dataset_id must reference the same instrument as dataset_id."
+                )
+            if ca_list and exec_ds.is_adjusted:
+                raise DomainValidationError(
+                    "Cannot apply corporate_actions when execution_dataset_id has is_adjusted=True."
                 )
             if _TIMEFRAME_MINUTES.get(exec_ds.timeframe, 999999) >= _TIMEFRAME_MINUTES.get(
                 dataset.timeframe, 0

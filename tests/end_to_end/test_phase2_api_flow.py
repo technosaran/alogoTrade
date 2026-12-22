@@ -280,17 +280,16 @@ def test_phase2_full_http_research_and_backtest_comparison_flow() -> None:
                 assert client.get("/api/v1/orders").json()["data"] == []
                 assert client.get("/api/v1/portfolio/accounts").json()["data"] == []
 
-                # Empty or unverified COMPLETE calendar import must be rejected (422)
+                # Empty, unverified, or self-declared VERIFIED/COMPLETE imports fail (422)
                 bad_cal_empty = client.post(
                     "/api/v1/calendars/NSE_CASH/import",
                     json={
                         "format": "json",
                         "payload_text": "[]",
                         "version": "2027.1",
-                        "completeness_status": "COMPLETE",
                         "coverage_start_date": "2027-01-01",
                         "coverage_end_date": "2027-12-31",
-                        "verification_source": "NSE Circular",
+                        "source_name": "NSE Circular",
                     },
                 )
                 assert bad_cal_empty.status_code == 422
@@ -301,11 +300,50 @@ def test_phase2_full_http_research_and_backtest_comparison_flow() -> None:
                         "format": "json",
                         "payload_text": '[{"session_date":"2027-01-26","name":"Republic Day"}]',
                         "version": "2027.1",
-                        "completeness_status": "COMPLETE",
                         "coverage_start_date": "2027-01-01",
                         "coverage_end_date": "2027-12-31",
                     },
                 )
                 assert bad_cal_unverified.status_code == 422
+
+                for bypass_field, bypass_val in [
+                    ("verification_status", "VERIFIED"),
+                    ("completeness_status", "COMPLETE"),
+                ]:
+                    bypass_resp = client.post(
+                        "/api/v1/calendars/NSE_CASH/import",
+                        json={
+                            "format": "json",
+                            "payload_text": '[{"session_date":"2027-01-26","name":"Republic Day"}]',
+                            "version": "2027.1",
+                            bypass_field: bypass_val,
+                            "coverage_start_date": "2027-01-01",
+                            "coverage_end_date": "2027-12-31",
+                            "source_name": "NSE Circular",
+                            "source_url": "https://www.nseindia.com/holidays",
+                        },
+                    )
+                    assert bypass_resp.status_code == 422
+
+                # Corporate actions cannot bypass manual flag (is_manual_override=false -> 422)
+                bad_ca_resp = client.post(
+                    "/api/v1/research/backtests",
+                    json={
+                        "dataset_id": ds_id,
+                        "strategy_id": "sma_crossover",
+                        "strategy_params": {"fast_period": 2, "slow_period": 4},
+                        "initial_capital": "100000",
+                        "corporate_actions": [
+                            {
+                                "ex_date": "2026-01-08",
+                                "action_type": "SPLIT",
+                                "ratio": "2",
+                                "source": "claimed_feed",
+                                "is_manual_override": False,
+                            }
+                        ],
+                    },
+                )
+                assert bad_ca_resp.status_code == 422
         finally:
             engine.dispose()

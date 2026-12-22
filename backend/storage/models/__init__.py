@@ -1,6 +1,10 @@
 """SQLAlchemy ORM models registered with Base.metadata for Alembic migrations."""
 
-from backend.storage.models.calendars import CalendarOverrideModel, TradingCalendarModel
+from backend.storage.models.calendars import (
+    CalendarOverrideModel,
+    CalendarVerificationHistoryModel,
+    TradingCalendarModel,
+)
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.market_data import IngestionRunModel, OhlcvBarModel
 from backend.storage.models.orders_and_audit import (
@@ -34,6 +38,7 @@ __all__ = [
     "BacktestRunModel",
     "BacktestTradeModel",
     "CalendarOverrideModel",
+    "CalendarVerificationHistoryModel",
     "FeeScheduleModel",
     "HistoricalDatasetBarModel",
     "HistoricalDatasetModel",

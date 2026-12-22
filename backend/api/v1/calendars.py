@@ -1,8 +1,9 @@
-"""Exchange trading calendar and holiday override API endpoints."""
+"""Exchange trading calendar, verification provenance, and override API endpoints."""
 
 from datetime import datetime
+from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 
 from backend.api.deps import AppSettings, DbSession, RequestId
 from backend.api.v1.schemas import (
@@ -10,6 +11,10 @@ from backend.api.v1.schemas import (
     CalendarImportResponse,
     CalendarOverrideRequest,
     CalendarStatusResponse,
+    CalendarSummaryResponse,
+    CalendarVerificationHistoryResponse,
+    CalendarVerifyRequest,
+    CalendarVerifyResponse,
 )
 from backend.core.domain import MarketCalendarOverride
 from backend.core.responses import ApiResponse, build_success_response
@@ -19,6 +24,91 @@ from backend.monitoring.audit import AuditService
 router = APIRouter(prefix="/calendars", tags=["calendars"])
 
 
+@router.get("", response_model=ApiResponse[list[CalendarSummaryResponse]])
+def list_calendars(
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[list[CalendarSummaryResponse]]:
+    """List persisted exchange trading calendars and their verification provenance."""
+    svc = MarketCalendarService()
+    svc.seed_defaults(session)
+    rows = svc.list_calendars(session)
+    return build_success_response(
+        data=[
+            CalendarSummaryResponse(
+                code=c.code,
+                exchange=c.exchange,
+                timezone=c.timezone,
+                session_open_local=c.session_open_local,
+                session_close_local=c.session_close_local,
+                version=c.version,
+                coverage_start_date=c.coverage_start_date,
+                coverage_end_date=c.coverage_end_date,
+                verification_status=c.verification_status,
+                source_name=c.source_name,
+                source_url=c.source_url,
+                document_reference=c.document_reference,
+                source_document_checksum=c.source_document_checksum,
+                verification_method=c.verification_method,
+                verified_at=c.verified_at,
+                verification_expires_at=c.verification_expires_at,
+                imported_at=c.imported_at,
+                imported_by=c.imported_by,
+                verified_by=c.verified_by,
+                status_change_reason=c.status_change_reason,
+                updated_at=c.updated_at,
+            )
+            for c in rows
+        ],
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get(
+    "/{code}/history", response_model=ApiResponse[list[CalendarVerificationHistoryResponse]]
+)
+def get_calendar_verification_history(
+    code: str,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> ApiResponse[list[CalendarVerificationHistoryResponse]]:
+    """Return immutable verification status history and provenance transitions for a calendar."""
+    svc = MarketCalendarService()
+    svc.seed_defaults(session)
+    history = svc.list_verification_history(session, code, limit=limit)
+    return build_success_response(
+        data=[
+            CalendarVerificationHistoryResponse(
+                id=h.id,
+                calendar_code=h.calendar_code,
+                calendar_version=h.calendar_version,
+                previous_status=h.previous_status,
+                new_status=h.new_status,
+                coverage_start_date=h.coverage_start_date,
+                coverage_end_date=h.coverage_end_date,
+                source_name=h.source_name,
+                source_url=h.source_url,
+                document_reference=h.document_reference,
+                source_document_checksum=h.source_document_checksum,
+                verification_method=h.verification_method,
+                actor=h.actor,
+                reason=h.reason,
+                imported_at=h.imported_at,
+                verified_at=h.verified_at,
+                verification_expires_at=h.verification_expires_at,
+                recorded_at=h.recorded_at,
+            )
+            for h in history
+        ],
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
 @router.get("/{code}/status", response_model=ApiResponse[CalendarStatusResponse])
 def get_calendar_status(
     code: str,
@@ -26,13 +116,19 @@ def get_calendar_status(
     settings: AppSettings,
     request_id: RequestId,
     at: datetime | None = None,
+    require_verified: bool = False,
     require_complete: bool = False,
 ) -> ApiResponse[CalendarStatusResponse]:
     """Evaluate whether an exchange calendar is open at the specified UTC timestamp."""
     svc = MarketCalendarService()
     svc.seed_defaults(session)
+    enforce_verified = require_verified or require_complete
     status_obj = svc.evaluate_session(
-        session, code, at_utc=at, require_complete_coverage=require_complete
+        session, code, at_utc=at, require_verified_coverage=enforce_verified
+    )
+    cal_model = svc.get_calendar(session, code)
+    verified_ok, _ = svc.check_verified_evidence(
+        session, cal_model, as_of_utc=status_obj.evaluated_at_utc
     )
     return build_success_response(
         data=CalendarStatusResponse(
@@ -47,9 +143,15 @@ def get_calendar_status(
             session_open_local=status_obj.session_open_local,
             session_close_local=status_obj.session_close_local,
             override_name=status_obj.override_name,
-            completeness_status=status_obj.completeness_status,
+            verification_status=status_obj.verification_status,
+            completeness_status=status_obj.verification_status,
             coverage_known=status_obj.coverage_known,
             override_type=status_obj.override_type,
+            source_name=status_obj.source_name,
+            verification_method=status_obj.verification_method,
+            verified_at=status_obj.verified_at,
+            verification_expires_at=status_obj.verification_expires_at,
+            verified_for_market_hours=verified_ok and status_obj.coverage_known,
         ),
         request_id=request_id,
         version=settings.APP_VERSION,
@@ -79,7 +181,9 @@ def upsert_calendar_override(
             close_local=body.close_local,
             version=body.version,
         ),
+        actor=f"api:{request_id}",
     )
+    cal = svc.get_calendar(session, code)
     AuditService().record(
         session,
         request_id=request_id,
@@ -90,10 +194,15 @@ def upsert_calendar_override(
             "calendar_code": model.calendar_code,
             "session_date": str(model.session_date),
             "override_type": model.override_type,
+            "verification_status": cal.verification_status,
         },
     )
     return build_success_response(
-        data={"id": str(model.id), "calendar_code": model.calendar_code},
+        data={
+            "id": str(model.id),
+            "calendar_code": model.calendar_code,
+            "verification_status": cal.verification_status,
+        },
         request_id=request_id,
         version=settings.APP_VERSION,
     )
@@ -107,18 +216,29 @@ def import_calendar_overrides(
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[CalendarImportResponse]:
-    """Import verified calendar overrides and declare coverage dates for 2027+ maintenance."""
+    """Import a manual exchange holiday schedule as USER_ATTESTED (never self-verified)."""
     svc = MarketCalendarService()
     svc.seed_defaults(session)
+    requested_status = (
+        body.completeness_status
+        if body.completeness_status is not None
+        else body.verification_status
+    )
     summary = svc.import_overrides_from_payload(
         session,
         calendar_code=code.upper(),
         fmt=body.format,
         payload_text=body.payload_text,
         version=body.version,
-        completeness_status=body.completeness_status,
         coverage_start_date=body.coverage_start_date,
         coverage_end_date=body.coverage_end_date,
+        source_name=body.source_name,
+        source_url=body.source_url,
+        document_reference=body.document_reference,
+        source_document_checksum=body.source_document_checksum,
+        actor=body.actor,
+        reason=body.reason,
+        verification_status=requested_status,
         verification_source=body.verification_source,
     )
     AuditService().record(
@@ -127,24 +247,110 @@ def import_calendar_overrides(
         event_type="CALENDAR_SCHEDULE_IMPORTED",
         entity_type="trading_calendar",
         entity_id=summary.calendar_code,
+        actor=summary.imported_by,
         payload={
             "version": summary.version,
-            "completeness_status": summary.completeness_status,
+            "previous_status": summary.previous_status,
+            "verification_status": summary.verification_status,
             "coverage_start_date": str(summary.coverage_start_date),
             "coverage_end_date": str(summary.coverage_end_date),
             "overrides_upserted": summary.overrides_upserted,
-            "verification_source": summary.verification_source,
+            "source_name": summary.source_name,
+            "source_url": summary.source_url,
+            "document_reference": summary.document_reference,
+            "source_document_checksum": summary.source_document_checksum,
+            "verification_method": summary.verification_method,
         },
     )
     return build_success_response(
         data=CalendarImportResponse(
             calendar_code=summary.calendar_code,
             version=summary.version,
-            completeness_status=summary.completeness_status,
+            previous_status=summary.previous_status,
+            verification_status=summary.verification_status,
             coverage_start_date=summary.coverage_start_date,
             coverage_end_date=summary.coverage_end_date,
             overrides_upserted=summary.overrides_upserted,
-            verification_source=summary.verification_source,
+            source_name=summary.source_name,
+            source_url=summary.source_url,
+            document_reference=summary.document_reference,
+            source_document_checksum=summary.source_document_checksum,
+            verification_method=summary.verification_method,
+            imported_at=summary.imported_at,
+            imported_by=summary.imported_by,
+            reason=summary.reason,
+            is_verified=False,
+            verification_note=(
+                "Manual calendar imports record USER_ATTESTED provenance and cannot satisfy "
+                "VERIFIED market-hours enforcement without recorded verification evidence."
+            ),
+        ),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post("/{code}/verify", response_model=ApiResponse[CalendarVerifyResponse])
+def verify_calendar_schedule(
+    code: str,
+    body: CalendarVerifyRequest,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[CalendarVerifyResponse]:
+    """Complete the supported evidence-based verification workflow for a calendar."""
+    svc = MarketCalendarService()
+    svc.seed_defaults(session)
+    summary = svc.verify_calendar(
+        session,
+        calendar_code=code.upper(),
+        expected_version=body.expected_version,
+        coverage_start_date=body.coverage_start_date,
+        coverage_end_date=body.coverage_end_date,
+        verification_method=body.verification_method,
+        source_name=body.source_name,
+        source_document_checksum=body.source_document_checksum,
+        source_url=body.source_url,
+        document_reference=body.document_reference,
+        verified_by=body.verified_by,
+        reason=body.reason,
+        verification_expires_at=body.verification_expires_at,
+    )
+    AuditService().record(
+        session,
+        request_id=request_id,
+        event_type="CALENDAR_VERIFIED",
+        entity_type="trading_calendar",
+        entity_id=summary.calendar_code,
+        actor=summary.verified_by,
+        payload={
+            "version": summary.version,
+            "previous_status": summary.previous_status,
+            "verification_status": summary.verification_status,
+            "verification_method": summary.verification_method,
+            "source_name": summary.source_name,
+            "source_document_checksum": summary.source_document_checksum,
+            "document_reference": summary.document_reference,
+            "source_url": summary.source_url,
+        },
+    )
+    return build_success_response(
+        data=CalendarVerifyResponse(
+            calendar_code=summary.calendar_code,
+            version=summary.version,
+            previous_status=summary.previous_status,
+            verification_status=summary.verification_status,
+            coverage_start_date=summary.coverage_start_date,
+            coverage_end_date=summary.coverage_end_date,
+            source_name=summary.source_name,
+            source_url=summary.source_url,
+            document_reference=summary.document_reference,
+            source_document_checksum=summary.source_document_checksum,
+            verification_method=summary.verification_method,
+            verified_at=summary.verified_at,
+            verification_expires_at=summary.verification_expires_at,
+            verified_by=summary.verified_by,
+            reason=summary.reason,
         ),
         request_id=request_id,
         version=settings.APP_VERSION,

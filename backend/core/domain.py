@@ -165,7 +165,7 @@ class TradingCalendarSpec:
     version: str = "2026.1"
     coverage_start_date: date | None = None
     coverage_end_date: date | None = None
-    completeness_status: str = "SAMPLE_DEFAULT"
+    verification_status: str = "SAMPLE_DEFAULT"
 
 
 @dataclass(frozen=True, slots=True)

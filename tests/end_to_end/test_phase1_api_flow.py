@@ -198,7 +198,13 @@ def test_phase1_full_http_flow_uses_string_decimals_and_balances_ledger() -> Non
                 assert audit_resp.status_code == 200
                 assert len(audit_resp.json()["data"]) >= 4
 
-                # 2027 calendar status fails closed until verified schedule is imported
+                # 2027 calendar status fails closed; manual import produces USER_ATTESTED only
+                cal_list = client.get("/api/v1/calendars")
+                assert cal_list.status_code == 200
+                assert any(
+                    c["verification_status"] == "SAMPLE_DEFAULT" for c in cal_list.json()["data"]
+                )
+
                 cal_2027_before = client.get(
                     "/api/v1/calendars/NSE_CASH/status?at=2027-01-04T04:00:00Z"
                 )
@@ -206,6 +212,7 @@ def test_phase1_full_http_flow_uses_string_decimals_and_balances_ledger() -> Non
                 assert cal_2027_before.json()["data"]["is_open"] is False
                 assert cal_2027_before.json()["data"]["coverage_known"] is False
 
+                digest = "e" * 64
                 imp_resp = client.post(
                     "/api/v1/calendars/NSE_CASH/import",
                     json={
@@ -215,17 +222,58 @@ def test_phase1_full_http_flow_uses_string_decimals_and_balances_ledger() -> Non
                             '"override_type":"HOLIDAY"}]'
                         ),
                         "version": "2027.1",
-                        "completeness_status": "COMPLETE",
                         "coverage_start_date": "2027-01-01",
                         "coverage_end_date": "2027-12-31",
-                        "verification_source": "NSE Official Holiday Circular 2027",
+                        "source_name": "NSE Official Holiday Circular 2027",
+                        "source_url": "https://www.nseindia.com/holidays",
+                        "document_reference": "NSE/2027/01",
+                        "source_document_checksum": digest,
+                        "actor": "e2e-operator",
                     },
                 )
                 assert imp_resp.status_code == 200
+                assert imp_resp.json()["data"]["verification_status"] == "USER_ATTESTED"
+                assert imp_resp.json()["data"]["is_verified"] is False
+
+                # USER_ATTESTED must STILL fail closed when require_verified=true
+                cal_2027_attested = client.get(
+                    "/api/v1/calendars/NSE_CASH/status?at=2027-01-04T04:00:00Z&require_verified=true"
+                )
+                assert cal_2027_attested.status_code == 200
+                assert cal_2027_attested.json()["data"]["is_open"] is False
+                assert cal_2027_attested.json()["data"]["verified_for_market_hours"] is False
+
+                # Explicitly supported verification workflow grants VERIFIED
+                ver_resp = client.post(
+                    "/api/v1/calendars/NSE_CASH/verify",
+                    json={
+                        "expected_version": "2027.1",
+                        "coverage_start_date": "2027-01-01",
+                        "coverage_end_date": "2027-12-31",
+                        "verification_method": "OFFICIAL_DOCUMENT_CHECKSUM",
+                        "source_name": "NSE Official Holiday Circular 2027",
+                        "source_url": "https://www.nseindia.com/holidays",
+                        "document_reference": "NSE/2027/01",
+                        "source_document_checksum": digest,
+                        "verified_by": "e2e-reviewer",
+                        "reason": "Verified SHA-256 of official NSE 2027 holiday circular",
+                    },
+                )
+                assert ver_resp.status_code == 200
+                assert ver_resp.json()["data"]["verification_status"] == "VERIFIED"
+
                 cal_2027_after = client.get(
-                    "/api/v1/calendars/NSE_CASH/status?at=2027-01-04T04:00:00Z&require_complete=true"
+                    "/api/v1/calendars/NSE_CASH/status?at=2027-01-04T04:00:00Z&require_verified=true"
                 )
                 assert cal_2027_after.status_code == 200
                 assert cal_2027_after.json()["data"]["is_open"] is True
+                assert cal_2027_after.json()["data"]["verified_for_market_hours"] is True
+
+                hist_resp = client.get("/api/v1/calendars/NSE_CASH/history")
+                assert hist_resp.status_code == 200
+                assert [h["new_status"] for h in hist_resp.json()["data"][:2]] == [
+                    "VERIFIED",
+                    "USER_ATTESTED",
+                ]
         finally:
             engine.dispose()

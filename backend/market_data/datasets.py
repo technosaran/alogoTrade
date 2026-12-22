@@ -333,16 +333,15 @@ class HistoricalDatasetService:
                 f"{expected_end_date.isoformat()}."
             )
 
-        cal_verified = cal.completeness_status == "COMPLETE" and not coverage_issues
-        if cal.completeness_status != "COMPLETE":
-            msg = (
-                f"Exchange calendar '{cal.code}' has completeness_status="
-                f"'{cal.completeness_status}'; holiday coverage beyond defaults is unverified."
-            )
+        evidence_ok, evidence_reason = self._calendars.check_verified_evidence(
+            session, cal, as_of_utc=datetime.now(UTC)
+        )
+        cal_verified = evidence_ok and not coverage_issues
+        if not evidence_ok:
             if require_complete_calendar:
-                coverage_issues.append(msg)
+                coverage_issues.append(evidence_reason)
             else:
-                warnings.append(msg)
+                warnings.append(evidence_reason)
 
         if timestamp_error_count > 0:
             status = "INVALID_TIMESTAMPS"
@@ -378,7 +377,8 @@ class HistoricalDatasetService:
             "coverage_issues": coverage_issues,
             "warnings": warnings,
             "calendar_code": cal.code,
-            "calendar_completeness_status": cal.completeness_status,
+            "calendar_verification_status": cal.verification_status,
+            "calendar_completeness_status": cal.verification_status,
             "calendar_coverage_verified": cal_verified,
             "source_timezone": spec.timezone,
             "normalized_to": "UTC",

@@ -1,7 +1,7 @@
 """Integration tests for PostgreSQL connectivity, Alembic migrations, and locking."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import os
 import uuid
@@ -132,14 +132,37 @@ def test_live_postgresql_connectivity() -> None:
                 conn.commit()
             conn.rollback()
 
-            # Verify PostgreSQL CHECK constraint blocks invalid calendar completeness_status
+            # Verify PostgreSQL CHECK constraint blocks invalid calendar verification_status
             with pytest.raises(IntegrityError):
                 conn.execute(
                     text(
-                        "UPDATE trading_calendars SET completeness_status = 'INVALID' "
+                        "UPDATE trading_calendars SET verification_status = 'INVALID' "
                         "WHERE code = 'NSE_CASH'"
                     )
                 )
+                conn.commit()
+            conn.rollback()
+
+            # Verify PostgreSQL CHECK constraint blocks inverted coverage date ranges
+            with pytest.raises(IntegrityError):
+                conn.execute(
+                    text(
+                        "UPDATE trading_calendars "
+                        "SET coverage_start_date = '2027-12-31', coverage_end_date = '2027-01-01' "
+                        "WHERE code = 'NSE_CASH'"
+                    )
+                )
+                conn.commit()
+            conn.rollback()
+
+            # Verify PostgreSQL trigger blocks UPDATE/DELETE on calendar_verification_history
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn.execute(text("UPDATE calendar_verification_history SET reason = 'tampered'"))
+                conn.commit()
+            conn.rollback()
+
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn.execute(text("DELETE FROM calendar_verification_history"))
                 conn.commit()
             conn.rollback()
 
@@ -292,7 +315,53 @@ def test_live_postgresql_connectivity() -> None:
                 conn2.commit()
             conn2.rollback()
 
-        # Verify 0006 -> 0005 -> 0004 -> 0003 downgrade preserves Phase 1 accounts, then upgrade
+        # Verify transaction rollback leaves calendar/history untouched on failed import
+        with manager.get_session_factory()() as rb_sess:
+            before_cal = MarketCalendarService().get_calendar(rb_sess, "NSE_CASH")
+            before_status = before_cal.verification_status
+            before_hist_cnt = len(
+                MarketCalendarService().list_verification_history(rb_sess, "NSE_CASH", limit=200)
+            )
+            try:
+                MarketCalendarService().import_overrides_from_payload(
+                    rb_sess,
+                    calendar_code="NSE_CASH",
+                    fmt="json",
+                    payload_text=(
+                        '[{"session_date":"2027-01-26","name":"Republic Day"},'
+                        '{"session_date":"2027-01-26","name":"Dup"}]'
+                    ),
+                    version="2027.fail",
+                    coverage_start_date=date(2027, 1, 1),
+                    coverage_end_date=date(2027, 12, 31),
+                    source_name="NSE Official Circular",
+                )
+            except Exception:
+                rb_sess.rollback()
+
+            after_cal = MarketCalendarService().get_calendar(rb_sess, "NSE_CASH")
+            assert after_cal.verification_status == before_status
+            after_hist_cnt = len(
+                MarketCalendarService().list_verification_history(rb_sess, "NSE_CASH", limit=200)
+            )
+            assert after_hist_cnt == before_hist_cnt
+
+        # Verify 0007 -> 0006 -> 0005 -> 0004 -> 0003 downgrade & 0006 legacy COMPLETE upgrade
+        command.downgrade(alembic_cfg, "0006_phase2_precision")
+        with manager.get_engine().begin() as leg_conn:
+            leg_conn.execute(
+                text(
+                    "UPDATE trading_calendars SET completeness_status = 'COMPLETE' "
+                    "WHERE code = 'BSE_CASH'"
+                )
+            )
+        command.upgrade(alembic_cfg, "head")
+        with manager.get_engine().connect() as post_conn:
+            bse_status = post_conn.execute(
+                text("SELECT verification_status FROM trading_calendars WHERE code = 'BSE_CASH'")
+            ).scalar_one()
+            assert bse_status == "USER_ATTESTED"
+
         command.downgrade(alembic_cfg, "0005_phase2_remediation")
         command.downgrade(alembic_cfg, "0004_phase2_research_engine")
         command.downgrade(alembic_cfg, "0003_phase1_final_safety")
