@@ -44,6 +44,9 @@ MIN_MONTE_CARLO_TRADES = 10
 MIN_BOOTSTRAP_TRADES = 15
 MIN_BOOTSTRAP_RETURNS = 20
 MIN_DSR_OBSERVATIONS = 20
+MIN_PBO_OBSERVATIONS = 20
+MIN_PBO_ELIGIBLE_TRIALS = 2
+DEFAULT_PBO_STD_TOLERANCE = 1e-12
 
 
 def _compute_path_drawdowns_and_ruin(
@@ -124,6 +127,25 @@ def _compute_deflated_sharpe_ratio(
 ) -> dict[str, object]:
     """Compute analytical Deflated Sharpe Ratio (Bailey & Lopez de Prado) conservatively."""
     n_obs = len(returns)
+    obs_reqs = {
+        "min_return_observations": MIN_DSR_OBSERVATIONS,
+        "actual_return_observations": int(n_obs),
+        "min_trials": 2,
+        "actual_trials": int(num_trials),
+        "min_return_std": DEFAULT_PBO_STD_TOLERANCE,
+    }
+    dsr_assumptions = {
+        "null_hypothesis": "Zero true expected excess return across tested configurations.",
+        "independent_trials_assumed": trial_sharpe_ratios_ann is None
+        or len(trial_sharpe_ratios_ann) < 2,
+        "stationarity_assumed": True,
+        "moment_adjustment": "Non-normal sample skewness and kurtosis (Mertens / Opdyke).",
+    }
+    dsr_limitations = (
+        "DSR is sensitive to serial correlation, regime shifts, and non-independent strategy "
+        "trials (effective independent trials N may be smaller than raw trial count); an "
+        "estimated probability cannot guarantee future out-of-sample profitability."
+    )
     if n_obs < MIN_DSR_OBSERVATIONS or num_trials < 2:
         return {
             "status": "Unavailable",
@@ -134,15 +156,21 @@ def _compute_deflated_sharpe_ratio(
             "deflated_sharpe_ratio": "Unavailable",
             "observed_sharpe_annualized": "Unavailable",
             "expected_max_null_sharpe": "Unavailable",
+            "observation_requirements": obs_reqs,
+            "assumptions": dsr_assumptions,
+            "limitations": dsr_limitations,
         }
     std = float(np.std(returns, ddof=1))
-    if std <= 1e-12:
+    if std <= DEFAULT_PBO_STD_TOLERANCE:
         return {
             "status": "Unavailable",
             "reason": "Return series has near-zero variance; Sharpe statistics undefined.",
             "deflated_sharpe_ratio": "Unavailable",
             "observed_sharpe_annualized": "Unavailable",
             "expected_max_null_sharpe": "Unavailable",
+            "observation_requirements": obs_reqs,
+            "assumptions": dsr_assumptions,
+            "limitations": dsr_limitations,
         }
 
     mean_r = float(np.mean(returns))
@@ -180,6 +208,9 @@ def _compute_deflated_sharpe_ratio(
             "observed_sharpe_non_annualized": format_decimal(round_money(Decimal(str(sr_non_ann)))),
             "observed_sharpe_annualized": format_decimal(round_money(Decimal(str(sr_ann)))),
             "expected_max_null_sharpe": format_decimal(round_money(Decimal(str(expected_max_sr)))),
+            "observation_requirements": obs_reqs,
+            "assumptions": dsr_assumptions,
+            "limitations": dsr_limitations,
         }
     z_dsr = ((sr_non_ann - expected_max_sr) * math.sqrt(max(1, n_obs - 1))) / math.sqrt(denom_inner)
     dsr_prob = float(stats.norm.cdf(z_dsr))
@@ -196,6 +227,9 @@ def _compute_deflated_sharpe_ratio(
         "sr_variance_source": sr_var_source,
         "num_trials_considered": num_trials,
         "return_observations": n_obs,
+        "observation_requirements": obs_reqs,
+        "assumptions": dsr_assumptions,
+        "limitations": dsr_limitations,
         "disclaimer": (
             "DSR is a statistical diagnostic assuming approximate stationarity and independent "
             "trials; high DSR does not guarantee future out-of-sample profitability."
@@ -207,24 +241,67 @@ def _compute_cscv_pbo(
     trial_return_matrix: np.ndarray,
     *,
     num_partitions: int | None = None,
+    std_tolerance: float = DEFAULT_PBO_STD_TOLERANCE,
 ) -> dict[str, object]:
-    """Compute CSCV Probability of Backtest Overfitting (Bailey et al., 2017)."""
+    """Compute CSCV Probability of Backtest Overfitting with strict trial eligibility."""
+    if std_tolerance <= 0.0 or not math.isfinite(std_tolerance):
+        raise DomainValidationError("std_tolerance must be finite and strictly positive.")
     if trial_return_matrix.ndim != 2:
         raise DomainValidationError(
             "trial_return_matrix must be a 2D (trials x observations) matrix."
         )
     n_trials, n_obs = trial_return_matrix.shape
-    if n_trials < 2 or n_obs < 20:
+    if not np.all(np.isfinite(trial_return_matrix)):
+        raise DomainValidationError("trial_return_matrix contains non-finite values.")
+
+    pbo_obs_reqs = {
+        "min_eligible_trials": MIN_PBO_ELIGIBLE_TRIALS,
+        "actual_input_trials": int(n_trials),
+        "min_observations": MIN_PBO_OBSERVATIONS,
+        "actual_observations": int(n_obs),
+        "min_blocks": 4,
+        "min_observations_per_block": 4,
+        "std_tolerance": std_tolerance,
+    }
+    pbo_assumptions = {
+        "eligibility_policy": (
+            "Strict partition symmetry: a trial is eligible in CSCV split c iff BOTH its "
+            "in-sample and out-of-sample sample return standard deviations exceed std_tolerance "
+            f"({std_tolerance:.1e}); undefined Sharpe ratios are never replaced with 0."
+        ),
+        "is_selection_rule": (
+            "Maximize non-annualized Sharpe (mean / std_ddof1) over eligible trials."
+        ),
+        "tie_handling": (
+            "Deterministic index-order argmax for equal IS Sharpes; average midpoint rank "
+            "in [1, N_eligible] scaled by 1/(N_eligible + 1) for OOS percentile omega_c."
+        ),
+        "pbo_threshold": "omega_c <= 0.5 (equivalently logit <= 0.0).",
+        "block_stationarity_assumed": True,
+    }
+    pbo_limitations = (
+        "CSCV assumes approximate block stationarity and equal block comparability. Excluding "
+        "zero-variance partitions avoids undefined-Sharpe distortion, while shrinking eligible "
+        "sample size N reduces rank granularity (especially near N=2..4)."
+    )
+
+    if n_trials < MIN_PBO_ELIGIBLE_TRIALS or n_obs < MIN_PBO_OBSERVATIONS:
         return {
             "status": "Unavailable",
             "reason": (
-                f"CSCV PBO requires >= 2 trials (got {n_trials}) and >= 20 aligned return "
-                f"observations (got {n_obs})."
+                f"CSCV PBO requires >= {MIN_PBO_ELIGIBLE_TRIALS} trials (got {n_trials}) "
+                f"and >= {MIN_PBO_OBSERVATIONS} aligned return observations (got {n_obs})."
             ),
             "pbo": "Unavailable",
+            "observation_requirements": pbo_obs_reqs,
+            "assumptions": pbo_assumptions,
+            "limitations": pbo_limitations,
+            "eligibility_summary": {
+                "total_input_trials": int(n_trials),
+                "excluded_trials_count": 0,
+                "excluded_trial_reasons": {},
+            },
         }
-    if not np.all(np.isfinite(trial_return_matrix)):
-        raise DomainValidationError("trial_return_matrix contains non-finite values.")
 
     if num_partitions is not None:
         if num_partitions < 4 or num_partitions % 2 != 0:
@@ -237,6 +314,14 @@ def _compute_cscv_pbo(
                     "(need >= 4 observations per block)."
                 ),
                 "pbo": "Unavailable",
+                "observation_requirements": pbo_obs_reqs,
+                "assumptions": pbo_assumptions,
+                "limitations": pbo_limitations,
+                "eligibility_summary": {
+                    "total_input_trials": int(n_trials),
+                    "excluded_trials_count": 0,
+                    "excluded_trial_reasons": {},
+                },
             }
         s_parts = num_partitions
     else:
@@ -251,7 +336,14 @@ def _compute_cscv_pbo(
     logits: list[float] = []
     rank_corrs: list[float] = []
 
-    for is_indices in itertools.combinations(range(s_parts), s_parts // 2):
+    excluded_reasons_by_trial: dict[int, set[str]] = {}
+    is_zero_events = 0
+    is_near_zero_events = 0
+    oos_zero_events = 0
+    oos_near_zero_events = 0
+    eligible_counts_per_split: list[int] = []
+
+    for split_idx, is_indices in enumerate(itertools.combinations(range(s_parts), s_parts // 2)):
         is_set = set(is_indices)
         oos_indices = [k for k in range(s_parts) if k not in is_set]
         is_slice = np.concatenate([blocks[k] for k in is_indices], axis=1)
@@ -259,29 +351,77 @@ def _compute_cscv_pbo(
 
         is_stds = np.std(is_slice, axis=1, ddof=1)
         oos_stds = np.std(oos_slice, axis=1, ddof=1)
-        if np.all(is_stds <= 1e-12) or np.all(oos_stds <= 1e-12):
+
+        is_zero_mask = is_stds == 0.0
+        is_near_mask = (is_stds > 0.0) & (is_stds <= std_tolerance)
+        oos_zero_mask = oos_stds == 0.0
+        oos_near_mask = (oos_stds > 0.0) & (oos_stds <= std_tolerance)
+
+        is_zero_events += int(np.sum(is_zero_mask))
+        is_near_zero_events += int(np.sum(is_near_mask))
+        oos_zero_events += int(np.sum(oos_zero_mask))
+        oos_near_zero_events += int(np.sum(oos_near_mask))
+
+        for t_idx in range(n_trials):
+            reasons = excluded_reasons_by_trial.setdefault(t_idx, set())
+            if is_zero_mask[t_idx]:
+                reasons.add("zero_variance_in_is")
+            elif is_near_mask[t_idx]:
+                reasons.add("near_zero_variance_in_is")
+            if oos_zero_mask[t_idx]:
+                reasons.add("zero_variance_in_oos")
+            elif oos_near_mask[t_idx]:
+                reasons.add("near_zero_variance_in_oos")
+
+        eligible_mask = (is_stds > std_tolerance) & (oos_stds > std_tolerance)
+        eligible_indices = np.flatnonzero(eligible_mask)
+        n_elig = len(eligible_indices)
+        eligible_counts_per_split.append(n_elig)
+
+        if n_elig < MIN_PBO_ELIGIBLE_TRIALS:
+            excl_detail = {
+                str(t_idx): sorted(rs) for t_idx, rs in excluded_reasons_by_trial.items() if rs
+            }
             return {
                 "status": "Unavailable",
-                "reason": "One or more CSCV block partitions had zero variance across all trials.",
+                "reason": (
+                    f"Insufficient eligible trials ({n_elig} < {MIN_PBO_ELIGIBLE_TRIALS}) in "
+                    f"CSCV partition #{split_idx + 1} after excluding zero/near-zero variance "
+                    f"trials (zero_is={int(np.sum(is_zero_mask))}, "
+                    f"near_zero_is={int(np.sum(is_near_mask))}, "
+                    f"zero_oos={int(np.sum(oos_zero_mask))}, "
+                    f"near_zero_oos={int(np.sum(oos_near_mask))})."
+                ),
                 "pbo": "Unavailable",
+                "observation_requirements": pbo_obs_reqs,
+                "assumptions": pbo_assumptions,
+                "limitations": pbo_limitations,
+                "eligibility_summary": {
+                    "total_input_trials": int(n_trials),
+                    "excluded_trials_count": len(excl_detail),
+                    "excluded_trial_reasons": excl_detail,
+                    "is_zero_variance_partition_hits": is_zero_events,
+                    "is_near_zero_variance_partition_hits": is_near_zero_events,
+                    "oos_zero_variance_partition_hits": oos_zero_events,
+                    "oos_near_zero_variance_partition_hits": oos_near_zero_events,
+                    "min_eligible_trials_in_partition": int(n_elig),
+                },
             }
 
-        is_means = np.mean(is_slice, axis=1)
-        oos_means = np.mean(oos_slice, axis=1)
-        sr_is = np.divide(is_means, is_stds, out=np.zeros_like(is_means), where=is_stds > 1e-12)
-        sr_oos = np.divide(
-            oos_means, oos_stds, out=np.zeros_like(oos_means), where=oos_stds > 1e-12
-        )
+        is_means_elig = np.mean(is_slice[eligible_indices], axis=1)
+        oos_means_elig = np.mean(oos_slice[eligible_indices], axis=1)
+        sr_is_elig = is_means_elig / is_stds[eligible_indices]
+        sr_oos_elig = oos_means_elig / oos_stds[eligible_indices]
 
-        best_is_idx = int(np.argmax(sr_is))
-        ranks_oos = stats.rankdata(sr_oos, method="average")
-        omega_c = float(ranks_oos[best_is_idx]) / float(n_trials + 1)
+        winner_pos = int(np.argmax(sr_is_elig))
+        ranks_oos_elig = stats.rankdata(sr_oos_elig, method="average")
+        omega_c = float(ranks_oos_elig[winner_pos]) / float(n_elig + 1)
         logit_c = math.log(omega_c / (1.0 - omega_c))
         omegas.append(omega_c)
         logits.append(logit_c)
 
-        if np.std(sr_is) > 1e-12 and np.std(sr_oos) > 1e-12:
-            sp = stats.spearmanr(sr_is, sr_oos)
+        if float(np.std(sr_is_elig)) > 1e-12 and float(np.std(sr_oos_elig)) > 1e-12:
+            sp = stats.spearmanr(sr_is_elig, sr_oos_elig)
             rho = float(getattr(sp, "statistic", sp[0]))
             if math.isfinite(rho):
                 rank_corrs.append(rho)
@@ -290,6 +430,7 @@ def _compute_cscv_pbo(
     logit_arr = np.asarray(logits, dtype=float)
     pbo_val = float(np.mean(omega_arr <= 0.5))
     mean_rho = float(np.mean(rank_corrs)) if rank_corrs else None
+    excl_detail = {str(t_idx): sorted(rs) for t_idx, rs in excluded_reasons_by_trial.items() if rs}
 
     return {
         "status": "COMPUTED",
@@ -300,6 +441,23 @@ def _compute_cscv_pbo(
         "effective_observations": int(eff_mat.shape[1]),
         "excluded_leading_remainder_bars": int(rem),
         "trials_count": int(n_trials),
+        "consistently_eligible_trials_count": int(n_trials - len(excl_detail)),
+        "min_eligible_trials_per_split": int(min(eligible_counts_per_split)),
+        "max_eligible_trials_per_split": int(max(eligible_counts_per_split)),
+        "excluded_trials_count": len(excl_detail),
+        "excluded_trial_reasons": excl_detail,
+        "eligibility_summary": {
+            "total_input_trials": int(n_trials),
+            "consistently_eligible_trials_count": int(n_trials - len(excl_detail)),
+            "excluded_trials_count": len(excl_detail),
+            "excluded_trial_reasons": excl_detail,
+            "is_zero_variance_partition_hits": is_zero_events,
+            "is_near_zero_variance_partition_hits": is_near_zero_events,
+            "oos_zero_variance_partition_hits": oos_zero_events,
+            "oos_near_zero_variance_partition_hits": oos_near_zero_events,
+            "min_eligible_trials_per_split": int(min(eligible_counts_per_split)),
+            "max_eligible_trials_per_split": int(max(eligible_counts_per_split)),
+        },
         "median_oos_relative_rank": format_decimal(
             round_money(Decimal(str(float(np.median(omega_arr)))))
         ),
@@ -307,6 +465,9 @@ def _compute_cscv_pbo(
         "mean_is_oos_rank_correlation": format_decimal(round_money(Decimal(str(mean_rho))))
         if mean_rho is not None
         else "Unavailable",
+        "observation_requirements": pbo_obs_reqs,
+        "assumptions": pbo_assumptions,
+        "limitations": pbo_limitations,
         "disclaimer": (
             "CSCV PBO measures in-sample selection rank inversion probability across disjoint "
             "block halves under approximate block stationarity."
@@ -1263,6 +1424,23 @@ class RobustnessAnalysisService:
                     "Probability of Backtest Overfitting (PBO) requires an aligned "
                     "trial-by-period return matrix across Combinatorially Symmetric "
                     "Cross-Validation (CSCV) slices; single-run summary records are insufficient."
+                ),
+                "pbo": "Unavailable",
+                "observation_requirements": {
+                    "min_eligible_trials": MIN_PBO_ELIGIBLE_TRIALS,
+                    "min_observations": MIN_PBO_OBSERVATIONS,
+                    "min_blocks": 4,
+                    "min_observations_per_block": 4,
+                    "std_tolerance": DEFAULT_PBO_STD_TOLERANCE,
+                },
+                "assumptions": {
+                    "eligibility_policy": (
+                        "IS and OOS partition return std > std_tolerance; no zero substitution."
+                    ),
+                },
+                "limitations": (
+                    "Without aligned per-period trial return vectors, PBO cannot be computed and "
+                    "is never fabricated from scalar optimization summaries."
                 ),
             }
 

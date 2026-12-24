@@ -3,6 +3,7 @@
 from collections.abc import Generator
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
+import itertools
 import math
 from pathlib import Path
 import time as time_mod
@@ -1031,6 +1032,176 @@ def test_cscv_pbo_overfitting_detection_and_optimization_integration(
     # 4. Insufficient PBO observations cleanly fails closed to Unavailable
     pbo_unavail = _compute_cscv_pbo(np.asarray([[0.01] * 12, [0.02] * 12], dtype=float))
     assert pbo_unavail["status"] == "Unavailable"
+
+
+def test_cscv_pbo_zero_variance_eligibility_and_hand_reference() -> None:
+    """Verify strict IS+OOS non-zero variance trial eligibility and closed-form CSCV math."""
+    # Hand-calculated closed-form reference example (S=4 blocks x 6 bars = 24 obs, 6 splits)
+    # Trials 0 & 1 active across all 4 blocks; Trial 2 is strictly flat 0.0 everywhere.
+    t0_blocks = [
+        [-0.01, -0.02, -0.015, -0.005, -0.01, -0.02],  # B0: mean < 0
+        [-0.02, -0.01, -0.005, -0.015, -0.02, -0.01],  # B1: mean < 0
+        [0.03, 0.01, 0.02, 0.04, 0.015, 0.025],  # B2: mean > 0
+        [0.02, 0.03, 0.01, 0.025, 0.035, 0.015],  # B3: mean > 0
+    ]
+    t1_blocks = [
+        [-0.03, -0.04, -0.025, -0.035, -0.03, -0.02],  # B0: worse than T0
+        [-0.03, -0.02, -0.04, -0.035, -0.025, -0.03],  # B1: worse than T0
+        [-0.01, -0.02, -0.015, -0.005, -0.01, -0.02],  # B2: always < T0
+        [-0.015, -0.01, -0.02, -0.005, -0.015, -0.01],  # B3: always < T0
+    ]
+    flat_zero = [0.0] * 24
+    # 1. One zero-variance trial among negative-Sharpe valid trials:
+    # Old zero-substitution bug would replace flat_zero SR with 0.0 and let it win B0+B1 IS!
+    # Strict eligibility excludes Trial 2 completely so Trial 0 (which beats Trial 1) wins!
+    mat_one_zero = np.asarray(
+        [
+            [x for blk in t0_blocks for x in blk],
+            [x for blk in t1_blocks for x in blk],
+            flat_zero,
+        ],
+        dtype=float,
+    )
+    res_one_zero = _compute_cscv_pbo(mat_one_zero, num_partitions=4)
+    assert res_one_zero["status"] == "COMPUTED"
+    assert res_one_zero["excluded_trials_count"] == 1
+    assert res_one_zero["consistently_eligible_trials_count"] == 2
+    assert res_one_zero["pbo"] == "0"
+    assert "observation_requirements" in res_one_zero
+    assert "assumptions" in res_one_zero
+    assert "limitations" in res_one_zero
+    elig_sum = res_one_zero["eligibility_summary"]
+    assert isinstance(elig_sum, dict)
+    assert elig_sum["excluded_trial_reasons"] == {
+        "2": [
+            "zero_variance_in_is",
+            "zero_variance_in_oos",
+        ]
+    }
+    # Independent closed-form check vs 2-trial matrix without flat_zero: must match bit-for-bit
+    res_two_valid = _compute_cscv_pbo(mat_one_zero[:2], num_partitions=4)
+    assert res_one_zero["pbo"] == res_two_valid["pbo"]
+    assert res_one_zero["median_logit"] == res_two_valid["median_logit"]
+
+    # Independent hand-computation verification over all 6 CSCV splits (A_blocks vs B_blocks)
+    mat_ref = mat_one_zero[:2]
+    b_slices = [mat_ref[:, i * 6 : (i + 1) * 6] for i in range(4)]
+    manual_omegas: list[float] = []
+    for is_idx in itertools.combinations(range(4), 2):
+        oos_idx = [k for k in range(4) if k not in is_idx]
+        is_m = np.concatenate([b_slices[k] for k in is_idx], axis=1)
+        oos_m = np.concatenate([b_slices[k] for k in oos_idx], axis=1)
+        sr_i = np.mean(is_m, axis=1) / np.std(is_m, axis=1, ddof=1)
+        sr_o = np.mean(oos_m, axis=1) / np.std(oos_m, axis=1, ddof=1)
+        w = int(np.argmax(sr_i))
+        rk = stats.rankdata(sr_o, method="average")[w]
+        manual_omegas.append(float(rk) / 3.0)
+    assert float(str(res_two_valid["pbo"])) == pytest.approx(
+        float(np.mean(np.asarray(manual_omegas) <= 0.5)), abs=1e-8
+    )
+
+    # 2. Multiple zero-variance trials excluded cleanly leaving >= 2 valid trials
+    mat_multi_zero = np.asarray(
+        [
+            [x for blk in t0_blocks for x in blk],
+            flat_zero,
+            [x for blk in t1_blocks for x in blk],
+            [0.005] * 24,  # Non-zero return mean but zero variance! Must still be excluded!
+        ],
+        dtype=float,
+    )
+    res_multi_zero = _compute_cscv_pbo(mat_multi_zero, num_partitions=4)
+    assert res_multi_zero["status"] == "COMPUTED"
+    assert res_multi_zero["excluded_trials_count"] == 2
+    assert res_multi_zero["pbo"] == res_two_valid["pbo"]
+
+    # 3. All trials having zero variance -> Unavailable with explicit reasons
+    res_all_zero = _compute_cscv_pbo(np.zeros((3, 24), dtype=float), num_partitions=4)
+    assert res_all_zero["status"] == "Unavailable"
+    assert res_all_zero["pbo"] == "Unavailable"
+    assert "Insufficient eligible trials" in str(res_all_zero["reason"])
+    assert "eligibility_summary" in res_all_zero
+
+    # 4. Near-zero variance exact tolerance boundary (std <= 1e-6 excluded, > 1e-6 eligible)
+    # Build series with std = 5e-7 (excluded at tol=1e-6, eligible at tol=1e-12)
+    near_zero_row = [1e-6 if k % 2 == 0 else 0.0 for k in range(24)]
+    mat_tol = np.asarray(
+        [
+            [x for blk in t0_blocks for x in blk],
+            [x for blk in t1_blocks for x in blk],
+            near_zero_row,
+        ],
+        dtype=float,
+    )
+    res_tight_tol = _compute_cscv_pbo(mat_tol, num_partitions=4, std_tolerance=1e-12)
+    assert res_tight_tol["status"] == "COMPUTED"
+    assert res_tight_tol["excluded_trials_count"] == 0
+    res_strict_tol = _compute_cscv_pbo(mat_tol, num_partitions=4, std_tolerance=1e-6)
+    assert res_strict_tol["status"] == "COMPUTED"
+    assert res_strict_tol["excluded_trials_count"] == 1
+    assert res_strict_tol["eligibility_summary"] == {
+        "total_input_trials": 3,
+        "consistently_eligible_trials_count": 2,
+        "excluded_trials_count": 1,
+        "excluded_trial_reasons": {"2": ["near_zero_variance_in_is", "near_zero_variance_in_oos"]},
+        "is_zero_variance_partition_hits": 0,
+        "is_near_zero_variance_partition_hits": 6,
+        "oos_zero_variance_partition_hits": 0,
+        "oos_near_zero_variance_partition_hits": 6,
+        "min_eligible_trials_per_split": 2,
+        "max_eligible_trials_per_split": 2,
+    }
+
+    # 5 & 6. Zero variance in IS (nonzero OOS) AND Zero variance in OOS (nonzero IS):
+    # Suppose Trial 2 has HUGE positive variance in B0+B1 and flat 0.0 in B2+B3.
+    # For split IS=(B0,B1), OOS=(B2,B3): Trial 2 is valid in IS but flat in OOS -> excluded!
+    # For split IS=(B2,B3), OOS=(B0,B1): Trial 2 is flat in IS but valid in OOS -> excluded!
+    half_flat_trial = (
+        [0.05, 0.03, 0.06, 0.04, 0.055, 0.035]  # B0
+        + [0.04, 0.06, 0.03, 0.05, 0.045, 0.065]  # B1
+        + [0.0] * 12  # B2 & B3 completely flat 0.0!
+    )
+    mat_asym = np.asarray(
+        [
+            [x for blk in t0_blocks for x in blk],
+            [x for blk in t1_blocks for x in blk],
+            half_flat_trial,
+        ],
+        dtype=float,
+    )
+    res_asym = _compute_cscv_pbo(mat_asym, num_partitions=4)
+    assert res_asym["status"] == "COMPUTED"
+    asym_reasons = res_asym["excluded_trial_reasons"]
+    assert isinstance(asym_reasons, dict)
+    assert "zero_variance_in_is" in asym_reasons["2"]
+    assert "zero_variance_in_oos" in asym_reasons["2"]
+    # Selected IS winner could never have been Trial 2 in IS=(B0,B1) where its OOS=(B2,B3) was flat!
+    assert res_asym["min_eligible_trials_per_split"] == 2
+    assert res_asym["max_eligible_trials_per_split"] == 3
+
+    # 7. Insufficient eligible trials (3 input trials, 2 flat -> only 1 valid < 2 -> Unavailable)
+    mat_one_valid = np.asarray(
+        [
+            [x for blk in t0_blocks for x in blk],
+            flat_zero,
+            [0.01] * 24,
+        ],
+        dtype=float,
+    )
+    res_insuff = _compute_cscv_pbo(mat_one_valid, num_partitions=4)
+    assert res_insuff["status"] == "Unavailable"
+    assert "Insufficient eligible trials (1 < 2)" in str(res_insuff["reason"])
+
+    # 8. Identical valid trials and tied ranks: omega = (N+1)/2 / (N+1) == 0.5, median_logit == 0
+    base_wave = [math.sin(k * 0.4) * 0.02 + 0.002 for k in range(24)]
+    mat_tied = np.asarray([base_wave, base_wave, base_wave, base_wave], dtype=float)
+    res_tied_a = _compute_cscv_pbo(mat_tied, num_partitions=4)
+    res_tied_b = _compute_cscv_pbo(mat_tied, num_partitions=4)
+    assert res_tied_a == res_tied_b
+    assert res_tied_a["status"] == "COMPUTED"
+    assert Decimal(str(res_tied_a["median_oos_relative_rank"])) == Decimal("0.5")
+    assert Decimal(str(res_tied_a["median_logit"])) == ZERO
+    assert Decimal(str(res_tied_a["pbo"])) == Decimal("1")
 
 
 def test_iir_incremental_cursor_bit_exact_and_5k_all_strategies_fast(
