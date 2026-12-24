@@ -351,17 +351,20 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     backtest_run_id=bt_run.id,
                     created_by="pg-researcher",
                 )
-                gov_svc.evaluate_eligibility(
+                pg_promo_eval, pg_rep = gov_svc.evaluate_eligibility(
                     pg_gov_sess,
                     pg_promo.id,
                     policy=EligibilityPolicyConfig(
                         require_walk_forward=False,
                         require_verified_calendar=False,
+                        max_drawdown_pct=None,
+                        max_annualized_volatility_pct=None,
                         min_sample_bars=5,
                         min_trades_count=0,
                     ),
                     actor="pg-researcher",
                 )
+                assert pg_promo_eval.current_state == "ELIGIBLE_FOR_REVIEW", pg_rep.get("blockers")
                 pg_promo_app, pg_snap = gov_svc.review_promotion(
                     pg_gov_sess,
                     pg_promo.id,
