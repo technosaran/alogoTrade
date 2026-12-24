@@ -39,6 +39,6 @@ def get_db(request: Request) -> Generator[Session, None, None]:
         session.close()
 
 
-DbSession = Annotated[Session, Depends(get_db)]
+DbSession = Annotated[Session, Depends(get_db, scope="function")]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 RequestId = Annotated[str, Depends(get_request_id)]

@@ -98,7 +98,8 @@ jobs:
       POSTGRES_USER: quant_ci_user
       POSTGRES_PASSWORD: ci_ephemeral_password_only
       DATABASE_URL: postgresql+psycopg://quant_ci_user:ci_ephemeral_password_only@127.0.0.1:5432/quant_trading_ci
-      TEST_DATABASE_URL: postgresql+psycopg://quant_ci_user:ci_ephemeral_password_only@127.0.0.1:5432/quant_trading_ci
+      TEST_DATABASE_URL: postgresql+psycopg://quant_ci_user:ci_ephemeral_password_only@127.0.0.1:5432/quant_trading_ci_test
+      REQUIRE_EPHEMERAL_TEST_DB: "1"
       TRADING_MODE: disabled
       LIVE_TRADING_ENABLED: "false"
 
@@ -122,6 +123,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y postgresql-client
           psql --version
           PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -f infrastructure/database/init.sql
+          PGPASSWORD="$POSTGRES_PASSWORD" createdb -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" quant_trading_ci_test
+          PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d quant_trading_ci_test -v ON_ERROR_STOP=1 -c "ALTER DATABASE quant_trading_ci_test SET timezone TO 'UTC';"
           TZ_VAL=$(PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SHOW TIMEZONE;")
           echo "PostgreSQL timezone: $TZ_VAL"
           test "$TZ_VAL" = "UTC"

@@ -126,24 +126,6 @@ def _spawn_uvicorn(db_url: str, port: int, log_path: Path) -> subprocess.Popen[s
     )
 
 
-def _wait_order_status(
-    base_url: str,
-    order_id: str,
-    expected_status: str,
-    *,
-    timeout_s: float = 3.0,
-) -> dict[str, Any]:
-    """Poll briefly so FastAPI post-response Depends(get_db) commit completes deterministically."""
-    deadline = time.monotonic() + timeout_s
-    last_payload: dict[str, Any] = {}
-    while time.monotonic() < deadline:
-        _, last_payload = _http(base_url, "GET", f"/api/v1/orders/{order_id}")
-        if last_payload.get("data", {}).get("order", {}).get("status") == expected_status:
-            return last_payload
-        time.sleep(0.05)
-    return last_payload
-
-
 def test_uvicorn_process_crash_restart_recovery_and_reconciliation(tmp_path: Path) -> None:
     """Abrupt OS kill of uvicorn recovers session/orders, blocks duplicate fills, & reconciles."""
     base_url = resolve_safe_test_database_url()
@@ -317,7 +299,7 @@ def test_uvicorn_process_crash_restart_recovery_and_reconciliation(tmp_path: Pat
                 body={"bar_id": bar1["id"], "as_of_utc": t1.isoformat()},
             )
             assert pb1["data"]["orders_filled"] == 1
-            pre_kill = _wait_order_status(api1, part_id, "PARTIALLY_FILLED")
+            _, pre_kill = _http(api1, "GET", f"/api/v1/orders/{part_id}")
             assert pre_kill["data"]["order"]["status"] == "PARTIALLY_FILLED"
 
             # Abruptly kill uvicorn OS process mid-session
@@ -387,7 +369,7 @@ def test_uvicorn_process_crash_restart_recovery_and_reconciliation(tmp_path: Pat
                 body={"bar_id": bar2["id"], "as_of_utc": t2.isoformat()},
             )
             assert pb2["data"]["orders_filled"] == 1
-            part_final = _wait_order_status(api2, part_id, "FILLED")
+            _, part_final = _http(api2, "GET", f"/api/v1/orders/{part_id}")
             assert part_final["data"]["order"]["status"] == "FILLED"
 
             assert (
@@ -399,7 +381,7 @@ def test_uvicorn_process_crash_restart_recovery_and_reconciliation(tmp_path: Pat
                 )[0]
                 == 200
             )
-            day_final = _wait_order_status(api2, day_id, "EXPIRED")
+            _, day_final = _http(api2, "GET", f"/api/v1/orders/{day_id}")
             assert day_final["data"]["order"]["status"] == "EXPIRED"
             assert (
                 _http(api2, "POST", f"/api/v1/paper-trading/sessions/{sess_id}/stop", body={})[0]

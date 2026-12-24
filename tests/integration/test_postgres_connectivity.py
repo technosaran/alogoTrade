@@ -587,10 +587,10 @@ def _run_live_postgresql_suite(db_url: str) -> None:
         )
         # Verify isolated_test_database handles real PostgreSQL CREATE DATABASE denial
         # by falling back strictly to the already-validated dedicated TEST_DATABASE_URL.
-        with isolated_test_database(app_url) as denied_db:
+        with isolated_test_database(app_url, allow_dedicated_fallback=True) as denied_db:
             assert denied_db.created_ephemeral is False
             assert denied_db.url == app_url
-        with pytest.raises(UnsafeTestDatabaseError, match="allow_dedicated_fallback=False"):
+        with pytest.raises(UnsafeTestDatabaseError, match="dedicated test-DB fallback is disabled"):
             with isolated_test_database(app_url, allow_dedicated_fallback=False):
                 pass
         app_mgr = DatabaseManager(

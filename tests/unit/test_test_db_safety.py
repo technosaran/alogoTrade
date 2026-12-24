@@ -252,7 +252,15 @@ def test_create_database_permission_denied_fallback_and_strict_mode(
 
     eng_denied_strict = _FakeEngine(deny_create=True)
     monkeypatch.setattr(db_safety, "create_engine", lambda *a, **kw: eng_denied_strict)
-    with pytest.raises(UnsafeTestDatabaseError, match="allow_dedicated_fallback=False"):
+    with pytest.raises(UnsafeTestDatabaseError, match="dedicated test-DB fallback is disabled"):
         with isolated_test_database(test_url, allow_dedicated_fallback=False):
             pass
     assert eng_denied_strict.disposed is True
+
+    monkeypatch.setenv("REQUIRE_EPHEMERAL_TEST_DB", "1")
+    eng_denied_env = _FakeEngine(deny_create=True)
+    monkeypatch.setattr(db_safety, "create_engine", lambda *a, **kw: eng_denied_env)
+    with pytest.raises(UnsafeTestDatabaseError, match="dedicated test-DB fallback is disabled"):
+        with isolated_test_database(test_url):
+            pass
+    assert eng_denied_env.disposed is True

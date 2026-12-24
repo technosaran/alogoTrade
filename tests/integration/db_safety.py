@@ -182,18 +182,24 @@ def resolve_safe_test_database_url() -> str | None:
 def isolated_test_database(
     base_test_url: str,
     *,
-    allow_dedicated_fallback: bool = True,
+    allow_dedicated_fallback: bool | None = None,
 ) -> Iterator[IsolatedTestDatabase]:
     """Create and clean up an isolated temporary test database when CREATE DATABASE is permitted.
 
     When ``CREATE DATABASE`` is denied with PostgreSQL ``ProgrammingError`` (e.g., a least-
     privilege role bound to a pre-created dedicated test database), fallback to the already-
-    validated ``TEST_DATABASE_URL`` target is permitted only if ``allow_dedicated_fallback=True``.
-    This helper never falls back to ``DATABASE_URL``.
+    validated ``TEST_DATABASE_URL`` target is permitted only when fallback is enabled
+    (``allow_dedicated_fallback=True``, or ``allow_dedicated_fallback is None`` while
+    ``REQUIRE_EPHEMERAL_TEST_DB != "1"``). This helper never falls back to ``DATABASE_URL``.
     """
     validated_url = validate_test_database_target(
         base_test_url,
         app_db_url=os.getenv("DATABASE_URL"),
+    )
+    fallback_allowed = (
+        os.getenv("REQUIRE_EPHEMERAL_TEST_DB", "").strip() != "1"
+        if allow_dedicated_fallback is None
+        else allow_dedicated_fallback
     )
     _, _, base_db = _normalized_target(validated_url)
     ephemeral_db = _build_ephemeral_db_name(base_db)
@@ -208,10 +214,10 @@ def isolated_test_database(
         except ProgrammingError as exc:
             if created:
                 raise
-            if not allow_dedicated_fallback:
+            if not fallback_allowed:
                 raise UnsafeTestDatabaseError(
                     "CREATE DATABASE permission denied on TEST_DATABASE_URL and "
-                    "allow_dedicated_fallback=False; refusing to run in shared test DB."
+                    "dedicated test-DB fallback is disabled; refusing to run in shared test DB."
                 ) from exc
 
         if created:

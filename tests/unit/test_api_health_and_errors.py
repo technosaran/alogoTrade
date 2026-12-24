@@ -139,3 +139,86 @@ def test_cors_restricts_origins_to_configured_allowlist() -> None:
 
     assert allowed.headers.get("access-control-allow-origin") == "http://localhost:3000"
     assert "access-control-allow-origin" not in blocked.headers
+
+
+def test_db_session_commits_and_closes_before_http_response_is_sent() -> None:
+    """DbSession must commit before response serialization so subsequent GETs never see stale DB."""
+    from backend.api.deps import DbSession
+
+    events: list[str] = []
+
+    class _FakeSession:
+        def commit(self) -> None:
+            events.append("commit")
+
+        def rollback(self) -> None:
+            events.append("rollback")
+
+        def close(self) -> None:
+            events.append("close")
+
+    class _FakeFactory:
+        def __call__(self) -> _FakeSession:
+            events.append("open")
+            return _FakeSession()
+
+    app = create_app(
+        Settings(
+            _env_file=None,
+            APP_ENV="test",
+            DATABASE_URL="postgresql+psycopg://quant_user:pw@127.0.0.1:5432/quant_trading",
+        )
+    )
+
+    @app.get("/api/v1/_test-db-scope")
+    def _route(session: DbSession) -> dict[str, bool]:
+        events.append("route")
+        return {"ok": True}
+
+    @app.middleware("http")
+    async def _probe_after_call_next(request, call_next):  # type: ignore[no-untyped-def]
+        resp = await call_next(request)
+        if request.url.path == "/api/v1/_test-db-scope":
+            events.append("http_send")
+        return resp
+
+    with TestClient(app) as client:
+        app.state.db_manager.get_session_factory = lambda: _FakeFactory()
+        res = client.get("/api/v1/_test-db-scope")
+
+    assert res.status_code == 200
+    assert events == ["open", "route", "commit", "close", "http_send"]
+
+
+def test_db_session_commit_failure_returns_500_before_sending_200() -> None:
+    """If session.commit() fails at teardown, client receives 500 rather than false 200 OK."""
+    from backend.api.deps import DbSession
+
+    class _FailingCommitSession:
+        def commit(self) -> None:
+            raise RuntimeError("deferred commit failure")
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    app = create_app(
+        Settings(
+            _env_file=None,
+            APP_ENV="test",
+            DATABASE_URL="postgresql+psycopg://quant_user:pw@127.0.0.1:5432/quant_trading",
+        )
+    )
+
+    @app.get("/api/v1/_test-db-commit-fail")
+    def _route(session: DbSession) -> dict[str, bool]:
+        return {"ok": True}
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        app.state.db_manager.get_session_factory = lambda: lambda: _FailingCommitSession()
+        res = client.get("/api/v1/_test-db-commit-fail")
+
+    assert res.status_code == 500
+    assert "deferred commit failure" not in res.text
