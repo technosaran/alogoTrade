@@ -5,8 +5,8 @@
 - **Python:** 3.12+ (3.13 recommended; native Windows install: `winget install Python.Python.3.13`)
 - **Node.js & npm:** Node.js 24+ and npm 11+
 - **Git:** Git 2.40+
-- **PostgreSQL 16+ or Docker Desktop:**
-  - Native PostgreSQL (Windows): `winget install PostgreSQL.PostgreSQL.17`
+- **PostgreSQL 16.8 (recommended) or Docker Desktop:**
+  - Native PostgreSQL 16 (Windows): `winget install PostgreSQL.PostgreSQL.16` (match server/client major version `16.x`; PostgreSQL 17+ `pg_dump` emits `SET transaction_timeout = 0;` which PostgreSQL 16 servers reject on restore unless using `-ContainerName pqts-postgres`)
   - Or Docker Desktop (Windows): `winget install Docker.DockerDesktop`
 
 ## 1. Environment Setup

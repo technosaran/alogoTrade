@@ -13,7 +13,7 @@ This runbook documents the verified, zero-cost, local-first operating procedures
 - **Node.js & npm:** Node.js `24+`, npm `11+`
 - **PostgreSQL 16.8+** via either:
   - **Docker Desktop (verified local option):** runs `postgres:16.8-alpine` bound strictly to `127.0.0.1:5432` via `docker-compose.yml`, OR
-  - **Native PostgreSQL 16+:** `winget install PostgreSQL.PostgreSQL.17` (requires `psql`, `pg_dump`, `pg_restore`, `createdb` on `PATH` if backing up natively without `-ContainerName`).
+  - **Native PostgreSQL 16:** `winget install PostgreSQL.PostgreSQL.16` (always match client/server major version `16.x`; PostgreSQL 17+ `pg_dump` emits `SET transaction_timeout = 0;` which PostgreSQL 16 servers reject on restore unless using `-ContainerName pqts-postgres`).
 
 ---
 
