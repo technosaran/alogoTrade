@@ -1,10 +1,12 @@
 """Five deterministic, zero-lookahead built-in research strategies (no eval/exec)."""
 
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
 from backend.core.domain import AssetClass, MarketRegion
 from backend.core.exceptions import DomainValidationError
+from backend.core.money import ZERO, round_money
 from backend.research.indicators import bollinger_bands, ema, macd, rsi, sma
 from backend.strategies.base import (
     BaseResearchStrategy,
@@ -73,13 +75,14 @@ class SmaCrossoverStrategy(BaseResearchStrategy):
         fast_p = int(self._params["fast_period"])
         slow_p = int(self._params["slow_period"])
         alloc = Decimal(self._params["allocation_pct"])
-        closes = [b.close for b in ctx.bars_up_to_now]
-        fast_s = sma(closes, fast_p)
-        slow_s = sma(closes, slow_p)
-        if len(closes) < 2:
+        if len(ctx.bars_up_to_now) < 2:
             return StrategySignalDecision(
                 action="HOLD", reason="Insufficient history for crossover."
             )
+        tail_bars = ctx.bars_up_to_now[-(slow_p + 1) :]
+        closes = [b.close for b in tail_bars]
+        fast_s = sma(closes, fast_p)
+        slow_s = sma(closes, slow_p)
 
         f_prev, f_cur = fast_s[-2], fast_s[-1]
         s_prev, s_cur = slow_s[-2], slow_s[-1]
@@ -103,6 +106,16 @@ class SmaCrossoverStrategy(BaseResearchStrategy):
                 indicators=snap,
             )
         return StrategySignalDecision(action="HOLD", reason="No SMA crossover.", indicators=snap)
+
+
+def _get_immutable_backing(bars: Sequence[Any]) -> tuple[Any, ...] | None:
+    """Return immutable tuple backing a causal bar sequence if guaranteed unmutated."""
+    backing = getattr(bars, "_bars", None)
+    if isinstance(backing, tuple):
+        return backing
+    if isinstance(bars, tuple):
+        return bars
+    return None
 
 
 class EmaCrossoverStrategy(BaseResearchStrategy):
@@ -159,16 +172,80 @@ class EmaCrossoverStrategy(BaseResearchStrategy):
         fast_p = int(self._params["fast_period"])
         slow_p = int(self._params["slow_period"])
         alloc = Decimal(self._params["allocation_pct"])
-        closes = [b.close for b in ctx.bars_up_to_now]
-        fast_s = ema(closes, fast_p)
-        slow_s = ema(closes, slow_p)
-        if len(closes) < 2:
+        bars = ctx.bars_up_to_now
+        n = len(bars)
+        if n < 2:
             return StrategySignalDecision(
                 action="HOLD", reason="Insufficient history for crossover."
             )
 
-        f_prev, f_cur = fast_s[-2], fast_s[-1]
-        s_prev, s_cur = slow_s[-2], slow_s[-1]
+        backing = _get_immutable_backing(bars)
+        cache: dict[str, Any] | None = getattr(self, "_inc_cache", None)
+        if (
+            backing is not None
+            and cache is not None
+            and cache.get("backing") is backing
+            and cache.get("len") == n - 1
+            and cache.get("fast_p") == fast_p
+            and cache.get("slow_p") == slow_p
+        ):
+            cur_close = bars[-1].close
+            f_prev = cache["f_cur"]
+            s_prev = cache["s_cur"]
+            if n == fast_p:
+                f_raw = sum((bars[k].close for k in range(fast_p)), ZERO) / Decimal(fast_p)
+            elif n > fast_p:
+                af = Decimal("2") / Decimal(fast_p + 1)
+                f_raw = af * cur_close + (Decimal("1") - af) * cache["f_raw"]
+            else:
+                f_raw = None
+            if n == slow_p:
+                s_raw = sum((bars[k].close for k in range(slow_p)), ZERO) / Decimal(slow_p)
+            elif n > slow_p:
+                aslow = Decimal("2") / Decimal(slow_p + 1)
+                s_raw = aslow * cur_close + (Decimal("1") - aslow) * cache["s_raw"]
+            else:
+                s_raw = None
+            f_cur = round_money(f_raw) if f_raw is not None else None
+            s_cur = round_money(s_raw) if s_raw is not None else None
+            cache["len"] = n
+            cache["f_raw"] = f_raw
+            cache["s_raw"] = s_raw
+            cache["f_cur"] = f_cur
+            cache["s_cur"] = s_cur
+        else:
+            closes = [b.close for b in bars]
+            fast_s = ema(closes, fast_p)
+            slow_s = ema(closes, slow_p)
+            f_prev, f_cur = fast_s[-2], fast_s[-1]
+            s_prev, s_cur = slow_s[-2], slow_s[-1]
+            if backing is not None:
+                # Seed unrounded raw EMA accumulators matching indicators.ema exactly
+                f_raw_seed: Decimal | None = None
+                if n >= fast_p:
+                    af = Decimal("2") / Decimal(fast_p + 1)
+                    one_af = Decimal("1") - af
+                    f_raw_seed = sum(closes[:fast_p], ZERO) / Decimal(fast_p)
+                    for idx in range(fast_p, n):
+                        f_raw_seed = af * closes[idx] + one_af * f_raw_seed
+                s_raw_seed: Decimal | None = None
+                if n >= slow_p:
+                    aslow = Decimal("2") / Decimal(slow_p + 1)
+                    one_as = Decimal("1") - aslow
+                    s_raw_seed = sum(closes[:slow_p], ZERO) / Decimal(slow_p)
+                    for idx in range(slow_p, n):
+                        s_raw_seed = aslow * closes[idx] + one_as * s_raw_seed
+                self._inc_cache = {
+                    "backing": backing,
+                    "len": n,
+                    "fast_p": fast_p,
+                    "slow_p": slow_p,
+                    "f_raw": f_raw_seed,
+                    "s_raw": s_raw_seed,
+                    "f_cur": f_cur,
+                    "s_cur": s_cur,
+                }
+
         snap = {"fast_ema": f_cur, "slow_ema": s_cur}
         if f_prev is None or f_cur is None or s_prev is None or s_cur is None:
             return StrategySignalDecision(
@@ -254,9 +331,82 @@ class RsiThresholdStrategy(BaseResearchStrategy):
         oversold = Decimal(self._params["oversold"])
         overbought = Decimal(self._params["overbought"])
         alloc = Decimal(self._params["allocation_pct"])
-        closes = [b.close for b in ctx.bars_up_to_now]
-        rsi_vals = rsi(closes, period)
-        cur_rsi = rsi_vals[-1] if rsi_vals else None
+        bars = ctx.bars_up_to_now
+        n = len(bars)
+        backing = _get_immutable_backing(bars)
+        cache: dict[str, Any] | None = getattr(self, "_rsi_cache", None)
+        period_dec = Decimal(period)
+
+        def _calc_rsi(ag: Decimal, al: Decimal) -> Decimal:
+            if al == ZERO:
+                return Decimal("100.00000000") if ag > ZERO else Decimal("50.00000000")
+            rs = ag / al
+            return round_money(Decimal("100") - (Decimal("100") / (Decimal("1") + rs)))
+
+        if (
+            backing is not None
+            and cache is not None
+            and cache.get("backing") is backing
+            and cache.get("len") == n - 1
+            and cache.get("period") == period
+            and n >= 2
+        ):
+            delta = bars[-1].close - bars[-2].close
+            gain = delta if delta > ZERO else ZERO
+            loss = abs(delta) if delta < ZERO else ZERO
+            if n <= period:
+                cache["sum_gain"] += gain
+                cache["sum_loss"] += loss
+                cur_rsi = None
+            elif n == period + 1:
+                avg_gain = (cache["sum_gain"] + gain) / period_dec
+                avg_loss = (cache["sum_loss"] + loss) / period_dec
+                cache["avg_gain"] = avg_gain
+                cache["avg_loss"] = avg_loss
+                cur_rsi = _calc_rsi(avg_gain, avg_loss)
+            else:
+                smooth = Decimal(period - 1)
+                avg_gain = (cache["avg_gain"] * smooth + gain) / period_dec
+                avg_loss = (cache["avg_loss"] * smooth + loss) / period_dec
+                cache["avg_gain"] = avg_gain
+                cache["avg_loss"] = avg_loss
+                cur_rsi = _calc_rsi(avg_gain, avg_loss)
+            cache["len"] = n
+        else:
+            closes = [b.close for b in bars]
+            rsi_vals = rsi(closes, period)
+            cur_rsi = rsi_vals[-1] if rsi_vals else None
+            if backing is not None:
+                sum_g = ZERO
+                sum_l = ZERO
+                avg_g = ZERO
+                avg_l = ZERO
+                for i in range(1, min(n, period + 1)):
+                    d = closes[i] - closes[i - 1]
+                    if d > ZERO:
+                        sum_g += d
+                    elif d < ZERO:
+                        sum_l += abs(d)
+                if n > period:
+                    avg_g = sum_g / period_dec
+                    avg_l = sum_l / period_dec
+                    smooth = Decimal(period - 1)
+                    for i in range(period + 1, n):
+                        d = closes[i] - closes[i - 1]
+                        g_i = d if d > ZERO else ZERO
+                        l_i = abs(d) if d < ZERO else ZERO
+                        avg_g = (avg_g * smooth + g_i) / period_dec
+                        avg_l = (avg_l * smooth + l_i) / period_dec
+                self._rsi_cache = {
+                    "backing": backing,
+                    "len": n,
+                    "period": period,
+                    "sum_gain": sum_g,
+                    "sum_loss": sum_l,
+                    "avg_gain": avg_g,
+                    "avg_loss": avg_l,
+                }
+
         snap = {"rsi": cur_rsi}
         if cur_rsi is None:
             return StrategySignalDecision(
@@ -339,7 +489,8 @@ class BollingerMeanReversionStrategy(BaseResearchStrategy):
         std_dev = Decimal(self._params["std_dev"])
         exit_target = str(self._params["exit_target"])
         alloc = Decimal(self._params["allocation_pct"])
-        closes = [b.close for b in ctx.bars_up_to_now]
+        tail_bars = ctx.bars_up_to_now[-period:]
+        closes = [b.close for b in tail_bars]
         bands = bollinger_bands(closes, period, std_dev)
         upper = bands.upper[-1] if bands.upper else None
         mid = bands.middle[-1] if bands.middle else None
@@ -431,13 +582,109 @@ class MacdCrossoverStrategy(BaseResearchStrategy):
         slow_p = int(self._params["slow_period"])
         sig_p = int(self._params["signal_period"])
         alloc = Decimal(self._params["allocation_pct"])
-        closes = [b.close for b in ctx.bars_up_to_now]
-        if len(closes) < 2:
+        bars = ctx.bars_up_to_now
+        n = len(bars)
+        if n < 2:
             return StrategySignalDecision(action="HOLD", reason="Insufficient history for MACD.")
 
-        series = macd(closes, fast_p, slow_p, sig_p)
-        m_prev, m_cur = series.macd_line[-2], series.macd_line[-1]
-        s_prev, s_cur = series.signal_line[-2], series.signal_line[-1]
+        backing = _get_immutable_backing(bars)
+        cache: dict[str, Any] | None = getattr(self, "_macd_cache", None)
+        if (
+            backing is not None
+            and cache is not None
+            and cache.get("backing") is backing
+            and cache.get("len") == n - 1
+            and cache.get("fast_p") == fast_p
+            and cache.get("slow_p") == slow_p
+            and cache.get("sig_p") == sig_p
+        ):
+            cur_close = bars[-1].close
+            m_prev = cache["m_cur"]
+            s_prev = cache["s_cur"]
+            if n == fast_p:
+                f_raw = sum((bars[k].close for k in range(fast_p)), ZERO) / Decimal(fast_p)
+            elif n > fast_p:
+                af = Decimal("2") / Decimal(fast_p + 1)
+                f_raw = af * cur_close + (Decimal("1") - af) * cache["f_raw"]
+            else:
+                f_raw = None
+
+            if n == slow_p:
+                s_raw_slow = sum((bars[k].close for k in range(slow_p)), ZERO) / Decimal(slow_p)
+            elif n > slow_p:
+                aslow = Decimal("2") / Decimal(slow_p + 1)
+                s_raw_slow = aslow * cur_close + (Decimal("1") - aslow) * cache["slow_raw"]
+            else:
+                s_raw_slow = None
+
+            if f_raw is not None and s_raw_slow is not None:
+                m_raw: Decimal | None = f_raw - s_raw_slow
+                cache["macd_hist"].append(m_raw)
+            else:
+                m_raw = None
+
+            macd_hist: list[Decimal] = cache["macd_hist"]
+            if len(macd_hist) == sig_p and m_raw is not None:
+                sig_raw: Decimal | None = sum(macd_hist, ZERO) / Decimal(sig_p)
+            elif len(macd_hist) > sig_p and m_raw is not None:
+                asig = Decimal("2") / Decimal(sig_p + 1)
+                sig_raw = asig * m_raw + (Decimal("1") - asig) * cache["sig_raw"]
+            else:
+                sig_raw = None
+
+            m_cur = round_money(m_raw) if m_raw is not None else None
+            s_cur = round_money(sig_raw) if sig_raw is not None else None
+            cache["len"] = n
+            cache["f_raw"] = f_raw
+            cache["slow_raw"] = s_raw_slow
+            cache["sig_raw"] = sig_raw
+            cache["m_cur"] = m_cur
+            cache["s_cur"] = s_cur
+        else:
+            closes = [b.close for b in bars]
+            series = macd(closes, fast_p, slow_p, sig_p)
+            m_prev, m_cur = series.macd_line[-2], series.macd_line[-1]
+            s_prev, s_cur = series.signal_line[-2], series.signal_line[-1]
+            if backing is not None:
+                f_seed: Decimal | None = None
+                slow_seed: Decimal | None = None
+                macd_non_null: list[Decimal] = []
+                af = Decimal("2") / Decimal(fast_p + 1)
+                one_af = Decimal("1") - af
+                aslow = Decimal("2") / Decimal(slow_p + 1)
+                one_as = Decimal("1") - aslow
+                for i in range(n):
+                    if i == fast_p - 1:
+                        f_seed = sum(closes[:fast_p], ZERO) / Decimal(fast_p)
+                    elif i >= fast_p and f_seed is not None:
+                        f_seed = af * closes[i] + one_af * f_seed
+                    if i == slow_p - 1:
+                        slow_seed = sum(closes[:slow_p], ZERO) / Decimal(slow_p)
+                    elif i >= slow_p and slow_seed is not None:
+                        slow_seed = aslow * closes[i] + one_as * slow_seed
+                    if f_seed is not None and slow_seed is not None:
+                        macd_non_null.append(f_seed - slow_seed)
+                sig_seed: Decimal | None = None
+                if len(macd_non_null) >= sig_p:
+                    asig = Decimal("2") / Decimal(sig_p + 1)
+                    one_sig = Decimal("1") - asig
+                    sig_seed = sum(macd_non_null[:sig_p], ZERO) / Decimal(sig_p)
+                    for m_val in macd_non_null[sig_p:]:
+                        sig_seed = asig * m_val + one_sig * sig_seed
+                self._macd_cache = {
+                    "backing": backing,
+                    "len": n,
+                    "fast_p": fast_p,
+                    "slow_p": slow_p,
+                    "sig_p": sig_p,
+                    "f_raw": f_seed,
+                    "slow_raw": slow_seed,
+                    "sig_raw": sig_seed,
+                    "macd_hist": macd_non_null,
+                    "m_cur": m_cur,
+                    "s_cur": s_cur,
+                }
+
         snap = {"macd_line": m_cur, "macd_signal": s_cur}
         if m_prev is None or m_cur is None or s_prev is None or s_cur is None:
             return StrategySignalDecision(

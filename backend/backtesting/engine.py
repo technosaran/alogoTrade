@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
-from typing import Any, Literal
+from typing import Any, Literal, overload
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -137,6 +137,34 @@ class BacktestRiskConfig:
             "max_daily_loss": format_decimal(effective_daily_loss),
             "max_drawdown_pct": format_decimal(self.max_drawdown_pct),
         }
+
+
+class _CausalBarPrefixView(Sequence[MarketBar]):
+    """Zero-copy read-only prefix view preventing future-bar access in O(1)."""
+
+    __slots__ = ("_bars", "_length")
+
+    def __init__(self, bars: tuple[MarketBar, ...], length: int) -> None:
+        self._bars = bars
+        self._length = length
+
+    def __len__(self) -> int:
+        return self._length
+
+    @overload
+    def __getitem__(self, index: int) -> MarketBar: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[MarketBar, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> MarketBar | tuple[MarketBar, ...]:
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._length)
+            return self._bars[start:stop:step]
+        norm = index + self._length if index < 0 else index
+        if norm < 0 or norm >= self._length:
+            raise IndexError("Causal bar prefix index out of range.")
+        return self._bars[norm]
 
 
 @dataclass
@@ -663,6 +691,7 @@ class BacktestingEngine:
         missing_subbar_windows = 0
         seen_bar_ts: set[datetime] = set()
         run_id = uuid.uuid4()
+        bars_tuple = tuple(bars)
 
         for idx, bar in enumerate(bars):
             if bar.timestamp in seen_bar_ts:
@@ -969,7 +998,7 @@ class BacktestingEngine:
             ctx = StrategyContext(
                 instrument=spec,
                 timeframe=timeframe,
-                bars_up_to_now=tuple(bars[: idx + 1]),
+                bars_up_to_now=_CausalBarPrefixView(bars_tuple, idx + 1),
                 position_quantity=position_qty,
                 available_cash=cash_balance,
                 equity_value=equity,

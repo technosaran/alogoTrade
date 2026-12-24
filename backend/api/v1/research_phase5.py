@@ -539,6 +539,7 @@ def run_bootstrap(
         bar_returns=body.bar_returns,
         resamples=body.resamples,
         confidence_level=body.confidence_level,
+        block_size=body.block_size,
         random_seed=body.random_seed,
         request_id=request_id,
     )
@@ -620,6 +621,8 @@ def run_overfitting(
         num_trials_tested=body.num_trials_tested,
         in_sample_return_pct=body.in_sample_return_pct,
         out_of_sample_return_pct=body.out_of_sample_return_pct,
+        trial_return_matrix=body.trial_return_matrix,
+        cscv_partitions=body.cscv_partitions,
         request_id=request_id,
     )
     db.commit()

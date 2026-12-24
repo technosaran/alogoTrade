@@ -183,6 +183,7 @@ class BootstrapRequest(BaseModel):
     bar_returns: list[StrictDecimal] | None = None
     resamples: int = Field(default=1000, ge=100, le=10000)
     confidence_level: StrictDecimal = Decimal("0.95")
+    block_size: int = Field(default=1, ge=1, le=60)
     random_seed: int = 42
 
 
@@ -209,6 +210,8 @@ class OverfittingDiagnosticsRequest(BaseModel):
     num_trials_tested: int = Field(default=1, ge=1, le=10000)
     in_sample_return_pct: StrictDecimal | None = None
     out_of_sample_return_pct: StrictDecimal | None = None
+    trial_return_matrix: list[list[StrictDecimal]] | None = None
+    cscv_partitions: int | None = Field(default=None, ge=4, le=16)
 
 
 class RobustnessResponse(BaseModel):

@@ -341,6 +341,7 @@ def _load_and_apply_fx_conversions(
 def _portfolio_window_metrics(
     port_returns: np.ndarray,
     periods_per_year: float | None,
+    risk_free_rate: float = 0.0,
 ) -> dict[str, object]:
     """Compute realized return, volatility, Sharpe, and max drawdown on an equity return slice."""
     if len(port_returns) < 2:
@@ -366,18 +367,29 @@ def _portfolio_window_metrics(
         sharpe_str = "Unavailable"
         ann_status = "UNAVAILABLE"
     else:
-        ann_ret = (
-            ((equity[-1] ** (periods_per_year / len(port_returns))) - 1.0) * 100.0
-            if equity[-1] > 0
-            else -100.0
-        )
+        if equity[-1] > 0:
+            try:
+                ann_ret = (
+                    math.pow(float(equity[-1]), periods_per_year / len(port_returns)) - 1.0
+                ) * 100.0
+                ann_ret_str = (
+                    format_decimal(round_money(Decimal(str(ann_ret))))
+                    if math.isfinite(ann_ret) and abs(ann_ret) <= 1e11
+                    else "Unavailable"
+                )
+            except (OverflowError, ValueError):
+                ann_ret_str = "Unavailable"
+        else:
+            ann_ret_str = "-100.00000000"
+        rf_period = ((1.0 + risk_free_rate) ** (1.0 / periods_per_year)) - 1.0
         ann_vol = std_r * math.sqrt(periods_per_year) * 100.0
-        sharpe = (mean_r / std_r) * math.sqrt(periods_per_year) if std_r > 1e-12 else None
-        ann_ret_str = format_decimal(round_money(Decimal(str(ann_ret))))
+        sharpe = (
+            ((mean_r - rf_period) / std_r) * math.sqrt(periods_per_year) if std_r > 1e-12 else None
+        )
         ann_vol_str = format_decimal(round_money(Decimal(str(ann_vol))))
         sharpe_str = (
             format_decimal(round_money(Decimal(str(sharpe))))
-            if sharpe is not None
+            if sharpe is not None and math.isfinite(sharpe)
             else "Unavailable"
         )
         ann_status = "AVAILABLE"
@@ -552,6 +564,8 @@ class PortfolioResearchService:
             raise DomainValidationError(
                 "Weights must be long-only (0 <= min_weight <= max_weight <= 1, no shorting)."
             )
+        if risk_free_rate < ZERO or risk_free_rate > Decimal("1"):
+            raise DomainValidationError("risk_free_rate must be between 0 and 1 (annualized).")
 
         if idempotency_key:
             existing = session.execute(
@@ -750,22 +764,66 @@ class PortfolioResearchService:
         est_mat = matrix[:split_idx, :]
         oos_mat = matrix[split_idx:, :]
 
-        cov_bar = np.cov(est_mat, rowvar=False, ddof=1)
-        if cov_bar.ndim == 0:
-            cov_bar = np.asarray([[float(cov_bar)]])
+        cov_bar_raw = np.cov(est_mat, rowvar=False, ddof=1)
+        if cov_bar_raw.ndim == 0:
+            cov_bar_raw = np.asarray([[float(cov_bar_raw)]], dtype=float)
+        cov_bar_sym = 0.5 * (cov_bar_raw + cov_bar_raw.T)
+        eigvals_raw, eigvecs_raw = np.linalg.eigh(cov_bar_sym)
+        min_eig_raw = float(np.min(eigvals_raw))
+        is_psd_raw = min_eig_raw >= -1e-12
+        if min_eig_raw < 0.0:
+            clipped_eigs = np.maximum(eigvals_raw, 0.0)
+            cov_bar_psd = (eigvecs_raw * clipped_eigs) @ eigvecs_raw.T
+            cov_bar_psd = 0.5 * (cov_bar_psd + cov_bar_psd.T)
+            if not is_psd_raw:
+                warnings.append(
+                    f"Sample covariance had negative eigenvalue ({min_eig_raw:.3e}); "
+                    "projected to positive semi-definite matrix."
+                )
+        else:
+            cov_bar_psd = cov_bar_sym
+
         cov_scale = periods_per_year if periods_per_year is not None else 1.0
-        # Regularize slightly for numerical stability if singular
-        cov_ann = (cov_bar * cov_scale) + (np.eye(n_assets) * 1e-10)
-        stds_ann = np.sqrt(np.clip(np.diag(cov_ann), 1e-12, None))
-        corr = np.corrcoef(est_mat, rowvar=False)
-        corr = np.nan_to_num(corr, nan=0.0)
+        cov_ann_unreg = cov_bar_psd * cov_scale
+        min_eig_ann_unreg = float(np.min(np.linalg.eigvalsh(cov_ann_unreg)))
+        regularization_applied = min_eig_ann_unreg < 1e-10
+        cov_ann = (
+            cov_ann_unreg + (np.eye(n_assets) * 1e-10) if regularization_applied else cov_ann_unreg
+        )
+        eigvals_ann = np.linalg.eigvalsh(cov_ann)
+        max_eig_ann = float(np.max(eigvals_ann))
+        min_eig_ann = float(np.min(eigvals_ann))
+        cond_num = (max_eig_ann / min_eig_ann) if min_eig_ann > 1e-15 else None
+
+        diag_ann = np.diag(cov_ann)
+        near_zero_var_sleeves = [
+            labels[i] for i in range(n_assets) if float(np.diag(cov_bar_sym)[i]) <= 1e-12
+        ]
+        if near_zero_var_sleeves:
+            warnings.append(
+                f"Near-zero estimation variance on sleeve(s) {near_zero_var_sleeves}; "
+                "pair correlations involving flat series are undefined and zero-fallback filled."
+            )
+
+        stds_bar_raw = np.std(est_mat, axis=0, ddof=1)
+        corr = np.eye(n_assets, dtype=float)
+        nonzero_idx = [i for i in range(n_assets) if float(stds_bar_raw[i]) > 1e-12]
+        if len(nonzero_idx) >= 2:
+            sub_corr = np.corrcoef(est_mat[:, nonzero_idx], rowvar=False)
+            for a_i, i in enumerate(nonzero_idx):
+                for a_j, j in enumerate(nonzero_idx):
+                    val = float(sub_corr[a_i, a_j])
+                    corr[i, j] = val if math.isfinite(val) else 0.0
         np.fill_diagonal(corr, 1.0)
+
+        stds_ann = np.sqrt(np.clip(diag_ann, 1e-12, None))
         mean_ann = np.mean(est_mat, axis=0) * cov_scale
         rf_f = float(risk_free_rate)
 
         bounds = [(min_w_f, max_w_f) for _ in range(n_assets)]
         sum_constraint = {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}
         init_w = np.full(n_assets, 1.0 / n_assets, dtype=float)
+        slsqp_opts = {"ftol": 1e-12, "maxiter": 500}
 
         if clean_method == "EQUAL_WEIGHT":
             opt_w = init_w
@@ -774,12 +832,14 @@ class PortfolioResearchService:
             raw_inv = inv_v / np.sum(inv_v)
             opt_w = project_onto_bounded_simplex(raw_inv, min_w_f, max_w_f)
         elif clean_method == "MIN_VARIANCE":
+            cov_obj_scale = max(1e-12, float(np.mean(diag_ann)))
             res = optimize.minimize(
-                lambda w: float(w @ cov_ann @ w),
+                lambda w: float(w @ cov_ann @ w) / cov_obj_scale,
                 init_w,
                 method="SLSQP",
                 bounds=bounds,
                 constraints=[sum_constraint],
+                options=slsqp_opts,
             )
             if not res.success or not np.all(np.isfinite(res.x)):
                 warnings.append(
@@ -793,11 +853,10 @@ class PortfolioResearchService:
         elif clean_method == "RISK_PARITY":
 
             def _rp_obj(w: np.ndarray) -> float:
-                port_var = max(1e-12, float(w @ cov_ann @ w))
-                mrc = (cov_ann @ w) / math.sqrt(port_var)
-                rc = w * mrc
-                target = math.sqrt(port_var) / n_assets
-                return float(np.sum((rc - target) ** 2))
+                port_var = max(1e-15, float(w @ cov_ann @ w))
+                rc_share = (w * (cov_ann @ w)) / port_var
+                target = 1.0 / n_assets
+                return float(np.sum((rc_share - target) ** 2))
 
             res = optimize.minimize(
                 _rp_obj,
@@ -805,6 +864,7 @@ class PortfolioResearchService:
                 method="SLSQP",
                 bounds=bounds,
                 constraints=[sum_constraint],
+                options=slsqp_opts,
             )
             if not res.success or not np.all(np.isfinite(res.x)):
                 warnings.append(
@@ -829,6 +889,7 @@ class PortfolioResearchService:
                 method="SLSQP",
                 bounds=bounds,
                 constraints=[sum_constraint],
+                options=slsqp_opts,
             )
             if not res.success or not np.all(np.isfinite(res.x)):
                 warnings.append(
@@ -877,14 +938,14 @@ class PortfolioResearchService:
         oos_eq_rets = oos_mat @ eq_w
 
         in_sample_metrics = {
-            **_portfolio_window_metrics(est_port_rets, periods_per_year),
+            **_portfolio_window_metrics(est_port_rets, periods_per_year, rf_f),
             "diversification_ratio": format_decimal(round_money(Decimal(str(div_ratio)))),
             "concentration_hhi": format_decimal(round_money(Decimal(str(hhi)))),
             "effective_num_sleeves": format_decimal(round_money(Decimal(str(eff_n)))),
         }
         oos_metrics = {
-            "optimized_portfolio": _portfolio_window_metrics(oos_port_rets, periods_per_year),
-            "equal_weight_baseline": _portfolio_window_metrics(oos_eq_rets, periods_per_year),
+            "optimized_portfolio": _portfolio_window_metrics(oos_port_rets, periods_per_year, rf_f),
+            "equal_weight_baseline": _portfolio_window_metrics(oos_eq_rets, periods_per_year, rf_f),
             "note": (
                 "Out-of-sample evaluation uses fixed weights frozen at estimation_end; "
                 "historical optimization does not guarantee future OOS outperformance."
@@ -895,6 +956,7 @@ class PortfolioResearchService:
             "leverage": "1.0x (cash-settled, no margin/shorting)",
             "min_weight": format_decimal(min_weight),
             "max_weight": format_decimal(max_weight),
+            "risk_free_rate": format_decimal(risk_free_rate),
             "estimation_ratio": format_decimal(estimation_ratio),
             "currency": common_currency,
             "fx_conversion_policy": fx_conversion_policy,
@@ -908,6 +970,14 @@ class PortfolioResearchService:
             "covariance_scale": "ANNUALIZED"
             if periods_per_year is not None
             else "PER_BAR_UNANNUALIZED",
+            "covariance_diagnostics": {
+                "is_psd_raw": is_psd_raw,
+                "min_eigenvalue_raw": round(min_eig_raw, 12),
+                "min_eigenvalue_regularized": round(min_eig_ann, 12),
+                "condition_number": round(cond_num, 6) if cond_num is not None else "Unavailable",
+                "regularization_applied": regularization_applied,
+                "near_zero_variance_sleeves": near_zero_var_sleeves,
+            },
             "aligned_observations": len(aligned_ts),
             "union_observations": len(union_ts),
             "excluded_observations_count": excluded_union_count,

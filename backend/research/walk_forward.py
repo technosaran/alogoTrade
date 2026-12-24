@@ -363,6 +363,7 @@ class WalkForwardService:
             last_agg_oos_end: int | None = None
             excluded_overlap_bars = 0
             excluded_gap_bars = 0
+            excluded_single_bar_segments = 0
             included_oos_periods: list[dict[str, object]] = []
             cancelled = False
             windows_persisted = 0
@@ -393,7 +394,8 @@ class WalkForwardService:
                         best_val_metrics: dict[str, object] = {}
 
                         for cand in candidates:
-                            train_slice = ctx.bars[sl.train_start : sl.train_end + 1]
+                            train_ctx_start = max(0, sl.train_start - warmup_bars)
+                            train_slice = ctx.bars[train_ctx_start : sl.train_end + 1]
                             train_sim = self._engine.simulate_in_memory(
                                 spec=ctx.spec,
                                 timeframe=ctx.timeframe,
@@ -413,7 +415,7 @@ class WalkForwardService:
                                 corporate_actions=ctx.corporate_actions,
                                 dataset_checksum_sha256=ctx.dataset_checksum_sha256,
                                 dataset_status=ctx.dataset_status,
-                                eval_start_bar_index=0,
+                                eval_start_bar_index=sl.train_start - train_ctx_start,
                             )
                             val_ctx_start = max(0, sl.val_start - warmup_bars)
                             val_slice = ctx.bars[val_ctx_start : sl.val_end + 1]
@@ -552,7 +554,7 @@ class WalkForwardService:
                         else:
                             agg_sim = None
                             if agg_start == sl.oos_end:
-                                excluded_gap_bars += 1
+                                excluded_single_bar_segments += 1
                                 last_agg_oos_end = sl.oos_end
 
                         if agg_sim is not None:
@@ -695,6 +697,7 @@ class WalkForwardService:
                                 "overlap_double_counting_prevented": True,
                                 "excluded_oos_overlap_bars": excluded_overlap_bars,
                                 "excluded_oos_gap_bars": excluded_gap_bars,
+                                "excluded_single_bar_segments": excluded_single_bar_segments,
                                 "included_oos_periods": included_oos_periods,
                                 "selection_used_oos": False,
                             }

@@ -237,7 +237,7 @@ def extract_objective_score(metrics: dict[str, Any], objective: str) -> Decimal 
     }
     if clean_obj in metric_key_map:
         raw = metrics.get(metric_key_map[clean_obj])
-        if raw is None:
+        if raw is None or str(raw).strip() == "Unavailable":
             return None
         return Decimal(str(raw))
 
@@ -245,10 +245,19 @@ def extract_objective_score(metrics: dict[str, Any], objective: str) -> Decimal 
     total_ret = metrics.get("total_return_pct")
     max_dd = metrics.get("max_drawdown_pct")
     sharpe = metrics.get("sharpe_ratio")
-    if total_ret is None or max_dd is None:
+    if (
+        total_ret is None
+        or str(total_ret).strip() == "Unavailable"
+        or max_dd is None
+        or str(max_dd).strip() == "Unavailable"
+    ):
         return None
     ret_dec = Decimal(str(total_ret))
     dd_dec = abs(Decimal(str(max_dd)))
-    sharpe_dec = Decimal(str(sharpe)) if sharpe is not None else ZERO
+    sharpe_dec = (
+        Decimal(str(sharpe))
+        if sharpe is not None and str(sharpe).strip() != "Unavailable"
+        else ZERO
+    )
     score = (sharpe_dec * Decimal("10")) + (ret_dec * Decimal("0.5")) - (dd_dec * Decimal("0.75"))
     return round_money(score)

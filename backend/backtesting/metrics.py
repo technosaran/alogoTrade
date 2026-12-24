@@ -192,6 +192,7 @@ def compute_backtest_metrics(
             "sharpe_ratio": None,
             "sortino_ratio": None,
             "calmar_ratio": None,
+            "recovery_factor": None,
             "risk_free_rate": format_decimal(risk_free_rate),
             "annualization_supported": annualization_supported,
             "annualization_session_minutes": session_minutes_per_day,
@@ -263,28 +264,55 @@ def compute_backtest_metrics(
             and final_equity > ZERO
         ):
             ratio = float(final_equity / initial_capital)
-            cagr_val = ((ratio ** (365.25 / span_days)) - 1.0) * 100.0
-            cagr_str = _dec_or_none(cagr_val)
+            exponent = 365.25 / span_days
+            try:
+                cagr_val = (math.pow(ratio, exponent) - 1.0) * 100.0
+                cagr_str = _dec_or_none(cagr_val)
+            except (OverflowError, ValueError):
+                cagr_val = None
+                cagr_str = None
+                notes.append("CAGR overflowed float64 range due to extreme return over short span.")
+            if cagr_str is None and cagr_val is not None:
+                cagr_val = None
+                notes.append("CAGR outside representable precision bounds and marked unavailable.")
         else:
             notes.append("CAGR unavailable (requires >= 1 day span and positive ending equity).")
 
     # Return series over bar closes
     bar_returns: list[float] = []
+    truncated_zero_eq = False
     for prev_pt, cur_pt in zip(equity_points, equity_points[1:], strict=False):
         if prev_pt.equity > ZERO:
             bar_returns.append(float((cur_pt.equity - prev_pt.equity) / prev_pt.equity))
+        else:
+            truncated_zero_eq = True
+    if truncated_zero_eq:
+        notes.append(
+            "One or more intermediate bars had equity <= 0; those bar returns were excluded."
+        )
 
     ann_return_str: str | None = None
     ann_vol_str: str | None = None
     sharpe_str: str | None = None
     sortino_str: str | None = None
     if periods_per_year is not None:
-        if len(bar_returns) >= 1 and initial_capital > ZERO and final_equity > ZERO:
-            ann_ret_val = (
-                (float(final_equity / initial_capital) ** (periods_per_year / len(bar_returns)))
-                - 1.0
-            ) * 100.0
-            ann_return_str = _dec_or_none(ann_ret_val)
+        if (
+            len(bar_returns) >= 1
+            and not truncated_zero_eq
+            and initial_capital > ZERO
+            and final_equity > ZERO
+        ):
+            try:
+                ann_ret_val = (
+                    math.pow(
+                        float(final_equity / initial_capital), periods_per_year / len(bar_returns)
+                    )
+                    - 1.0
+                ) * 100.0
+                ann_return_str = _dec_or_none(ann_ret_val)
+            except (OverflowError, ValueError):
+                ann_return_str = None
+                notes.append("Annualized return overflowed representable range.")
 
         if len(bar_returns) >= 2:
             arr = np.asarray(bar_returns, dtype=np.float64)
@@ -345,7 +373,7 @@ def compute_backtest_metrics(
         else:
             if in_drawdown_start is None:
                 in_drawdown_start = peak_idx
-            dur_bars = idx - in_drawdown_start
+            dur_bars = max(1, idx - in_drawdown_start)
             dur_secs = (
                 pt.bar_timestamp - equity_points[in_drawdown_start].bar_timestamp
             ).total_seconds()
@@ -360,6 +388,12 @@ def compute_backtest_metrics(
             calmar_str = _dec_or_none(cagr_val / float(max_dd_pct))
         else:
             notes.append("Calmar ratio undefined (zero maximum drawdown).")
+
+    recovery_factor_str: str | None = None
+    if max_dd_amt > ZERO:
+        recovery_factor_str = format_decimal(round_money(tot_net_pnl / max_dd_amt))
+    else:
+        notes.append("Recovery factor undefined (zero maximum drawdown).")
 
     exposure_pct = round_money(
         (Decimal(bars_with_exposure) / Decimal(len(equity_points))) * Decimal("100")
@@ -466,6 +500,7 @@ def compute_backtest_metrics(
         "sharpe_ratio": sharpe_str,
         "sortino_ratio": sortino_str,
         "calmar_ratio": calmar_str,
+        "recovery_factor": recovery_factor_str,
         "risk_free_rate": format_decimal(risk_free_rate),
         "annualization_supported": annualization_supported,
         "annualization_session_minutes": session_minutes_per_day,

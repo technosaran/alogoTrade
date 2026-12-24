@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
+import itertools
 import math
 import uuid
 
@@ -86,8 +87,24 @@ def _resample_series_matrix(
     return arr[flattened]
 
 
+def _compute_lag1_autocorr(arr: np.ndarray) -> float | None:
+    """Compute sample lag-1 autocorrelation when length >= 10 and variance > 0."""
+    if len(arr) < 10:
+        return None
+    x0 = arr[:-1]
+    x1 = arr[1:]
+    s0 = float(np.std(x0, ddof=1))
+    s1 = float(np.std(x1, ddof=1))
+    if s0 <= 1e-12 or s1 <= 1e-12:
+        return None
+    c = float(np.corrcoef(x0, x1)[0, 1])
+    return c if math.isfinite(c) else None
+
+
 def _percentiles_dict(values: np.ndarray) -> dict[str, str]:
     """Compute standard distribution quantiles as formatted Decimal strings."""
+    if len(values) == 0 or not np.all(np.isfinite(values)):
+        raise DomainValidationError("Simulation values contain empty or non-finite entries.")
     return {
         "p05": format_decimal(round_money(Decimal(str(float(np.percentile(values, 5)))))),
         "p25": format_decimal(round_money(Decimal(str(float(np.percentile(values, 25)))))),
@@ -152,8 +169,18 @@ def _compute_deflated_sharpe_ratio(
     expected_max_sr = math.sqrt(sr_var_null) * ((1.0 - euler_gamma) * z1 + euler_gamma * z2)
 
     denom_inner = 1.0 - (skew * sr_non_ann) + (((kurt - 1.0) / 4.0) * (sr_non_ann**2))
-    if denom_inner <= 1e-12:
-        denom_inner = 1e-12
+    if not math.isfinite(denom_inner) or denom_inner <= 1e-12:
+        return {
+            "status": "Unavailable",
+            "reason": (
+                "Sample skewness/kurtosis produced non-positive DSR variance denominator; "
+                "refusing to inflate test statistic."
+            ),
+            "deflated_sharpe_ratio": "Unavailable",
+            "observed_sharpe_non_annualized": format_decimal(round_money(Decimal(str(sr_non_ann)))),
+            "observed_sharpe_annualized": format_decimal(round_money(Decimal(str(sr_ann)))),
+            "expected_max_null_sharpe": format_decimal(round_money(Decimal(str(expected_max_sr)))),
+        }
     z_dsr = ((sr_non_ann - expected_max_sr) * math.sqrt(max(1, n_obs - 1))) / math.sqrt(denom_inner)
     dsr_prob = float(stats.norm.cdf(z_dsr))
 
@@ -172,6 +199,117 @@ def _compute_deflated_sharpe_ratio(
         "disclaimer": (
             "DSR is a statistical diagnostic assuming approximate stationarity and independent "
             "trials; high DSR does not guarantee future out-of-sample profitability."
+        ),
+    }
+
+
+def _compute_cscv_pbo(
+    trial_return_matrix: np.ndarray,
+    *,
+    num_partitions: int | None = None,
+) -> dict[str, object]:
+    """Compute CSCV Probability of Backtest Overfitting (Bailey et al., 2017)."""
+    if trial_return_matrix.ndim != 2:
+        raise DomainValidationError(
+            "trial_return_matrix must be a 2D (trials x observations) matrix."
+        )
+    n_trials, n_obs = trial_return_matrix.shape
+    if n_trials < 2 or n_obs < 20:
+        return {
+            "status": "Unavailable",
+            "reason": (
+                f"CSCV PBO requires >= 2 trials (got {n_trials}) and >= 20 aligned return "
+                f"observations (got {n_obs})."
+            ),
+            "pbo": "Unavailable",
+        }
+    if not np.all(np.isfinite(trial_return_matrix)):
+        raise DomainValidationError("trial_return_matrix contains non-finite values.")
+
+    if num_partitions is not None:
+        if num_partitions < 4 or num_partitions % 2 != 0:
+            raise DomainValidationError("cscv_partitions must be an even integer >= 4.")
+        if n_obs // num_partitions < 4:
+            return {
+                "status": "Unavailable",
+                "reason": (
+                    f"Insufficient observations ({n_obs}) for {num_partitions} CSCV partitions "
+                    "(need >= 4 observations per block)."
+                ),
+                "pbo": "Unavailable",
+            }
+        s_parts = num_partitions
+    else:
+        s_parts = 8 if n_obs >= 48 else (6 if n_obs >= 30 else 4)
+
+    rem = n_obs % s_parts
+    eff_mat = trial_return_matrix[:, rem:]
+    block_len = eff_mat.shape[1] // s_parts
+    blocks = [eff_mat[:, b_idx * block_len : (b_idx + 1) * block_len] for b_idx in range(s_parts)]
+
+    omegas: list[float] = []
+    logits: list[float] = []
+    rank_corrs: list[float] = []
+
+    for is_indices in itertools.combinations(range(s_parts), s_parts // 2):
+        is_set = set(is_indices)
+        oos_indices = [k for k in range(s_parts) if k not in is_set]
+        is_slice = np.concatenate([blocks[k] for k in is_indices], axis=1)
+        oos_slice = np.concatenate([blocks[k] for k in oos_indices], axis=1)
+
+        is_stds = np.std(is_slice, axis=1, ddof=1)
+        oos_stds = np.std(oos_slice, axis=1, ddof=1)
+        if np.all(is_stds <= 1e-12) or np.all(oos_stds <= 1e-12):
+            return {
+                "status": "Unavailable",
+                "reason": "One or more CSCV block partitions had zero variance across all trials.",
+                "pbo": "Unavailable",
+            }
+
+        is_means = np.mean(is_slice, axis=1)
+        oos_means = np.mean(oos_slice, axis=1)
+        sr_is = np.divide(is_means, is_stds, out=np.zeros_like(is_means), where=is_stds > 1e-12)
+        sr_oos = np.divide(
+            oos_means, oos_stds, out=np.zeros_like(oos_means), where=oos_stds > 1e-12
+        )
+
+        best_is_idx = int(np.argmax(sr_is))
+        ranks_oos = stats.rankdata(sr_oos, method="average")
+        omega_c = float(ranks_oos[best_is_idx]) / float(n_trials + 1)
+        logit_c = math.log(omega_c / (1.0 - omega_c))
+        omegas.append(omega_c)
+        logits.append(logit_c)
+
+        if np.std(sr_is) > 1e-12 and np.std(sr_oos) > 1e-12:
+            sp = stats.spearmanr(sr_is, sr_oos)
+            rho = float(getattr(sp, "statistic", sp[0]))
+            if math.isfinite(rho):
+                rank_corrs.append(rho)
+
+    omega_arr = np.asarray(omegas, dtype=float)
+    logit_arr = np.asarray(logits, dtype=float)
+    pbo_val = float(np.mean(omega_arr <= 0.5))
+    mean_rho = float(np.mean(rank_corrs)) if rank_corrs else None
+
+    return {
+        "status": "COMPUTED",
+        "pbo": format_decimal(round_money(Decimal(str(pbo_val)))),
+        "pbo_pct": format_decimal(round_money(Decimal(str(pbo_val * 100.0)))),
+        "partitions_s": s_parts,
+        "cscv_combinations": len(omegas),
+        "effective_observations": int(eff_mat.shape[1]),
+        "excluded_leading_remainder_bars": int(rem),
+        "trials_count": int(n_trials),
+        "median_oos_relative_rank": format_decimal(
+            round_money(Decimal(str(float(np.median(omega_arr)))))
+        ),
+        "median_logit": format_decimal(round_money(Decimal(str(float(np.median(logit_arr)))))),
+        "mean_is_oos_rank_correlation": format_decimal(round_money(Decimal(str(mean_rho))))
+        if mean_rho is not None
+        else "Unavailable",
+        "disclaimer": (
+            "CSCV PBO measures in-sample selection rank inversion probability across disjoint "
+            "block halves under approximate block stationarity."
         ),
     }
 
@@ -304,6 +442,18 @@ class RobustnessAnalysisService:
                 }
             else:
                 arr = np.asarray(pnls, dtype=float)
+                if not np.all(np.isfinite(arr)):
+                    raise DomainValidationError("Trade PnLs contain non-finite values.")
+                acf1_t = _compute_lag1_autocorr(arr)
+                if (
+                    block_size == 1
+                    and acf1_t is not None
+                    and abs(acf1_t) > (2.0 / math.sqrt(len(arr)))
+                ):
+                    warnings.append(
+                        f"Significant trade PnL lag-1 autocorrelation ({acf1_t:.3f}); "
+                        "IID block_size=1 may underestimate sequential drawdown clustering."
+                    )
                 sampled = _resample_series_matrix(
                     arr, num_draws=simulations, block_size=block_size, rng=rng
                 )
@@ -314,6 +464,9 @@ class RobustnessAnalysisService:
                 trade_res = {
                     "status": "COMPUTED",
                     "sample_size": len(pnls),
+                    "lag1_autocorrelation": format_decimal(round_money(Decimal(str(acf1_t))))
+                    if acf1_t is not None
+                    else "Unavailable",
                     "return_pct_distribution": _percentiles_dict(ret_dist),
                     "max_drawdown_pct_distribution": _percentiles_dict(dd_dist),
                     "risk_of_ruin_probability": format_decimal(round_money(Decimal(str(ruin_p)))),
@@ -338,6 +491,18 @@ class RobustnessAnalysisService:
                 }
             else:
                 arr_r = np.asarray(rets, dtype=float)
+                if not np.all(np.isfinite(arr_r)):
+                    raise DomainValidationError("Return series contains non-finite values.")
+                acf1_r = _compute_lag1_autocorr(arr_r)
+                if (
+                    block_size == 1
+                    and acf1_r is not None
+                    and abs(acf1_r) > (2.0 / math.sqrt(len(arr_r)))
+                ):
+                    warnings.append(
+                        f"Significant return lag-1 autocorrelation ({acf1_r:.3f}); "
+                        "IID block_size=1 assumes independence — consider block_size > 1."
+                    )
                 sampled_r_raw = _resample_series_matrix(
                     arr_r, num_draws=simulations, block_size=block_size, rng=rng
                 )
@@ -349,6 +514,9 @@ class RobustnessAnalysisService:
                 ret_res = {
                     "status": "COMPUTED",
                     "sample_size": len(rets),
+                    "lag1_autocorrelation": format_decimal(round_money(Decimal(str(acf1_r))))
+                    if acf1_r is not None
+                    else "Unavailable",
                     "return_pct_distribution": _percentiles_dict(ret_dist_r),
                     "max_drawdown_pct_distribution": _percentiles_dict(dd_dist_r),
                     "risk_of_ruin_probability": format_decimal(round_money(Decimal(str(ruin_p_r)))),
@@ -379,6 +547,8 @@ class RobustnessAnalysisService:
             "ruin_drawdown_threshold_pct": format_decimal(ruin_drawdown_threshold_pct),
             "initial_capital": format_decimal(cap_dec),
             "resampling_method": resamp_desc,
+            "trade_resampling_model": "FIXED_POSITION_ADDITIVE_PNL",
+            "return_resampling_model": "GEOMETRIC_COMPOUNDED_RETURNS",
             "disclaimer": (
                 "Monte Carlo distributions reflect historical sample resampling and do NOT "
                 "guarantee future returns or drawdown limits."
@@ -444,12 +614,15 @@ class RobustnessAnalysisService:
         bar_returns: Sequence[Decimal] | None = None,
         resamples: int = 1000,
         confidence_level: Decimal = Decimal("0.95"),
+        block_size: int = 1,
         random_seed: int = 42,
         request_id: str = "bootstrap",
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
-        """Compute percentile bootstrap confidence intervals or explicit Unavailable statuses."""
+        """Compute percentile bootstrap confidence intervals with dependence diagnostics."""
         if resamples < 100 or resamples > 10_000:
             raise DomainValidationError("resamples must be in [100, 10000].")
+        if block_size < 1 or block_size > 60:
+            raise DomainValidationError("block_size must be in [1, 60].")
         if confidence_level <= Decimal("0.50") or confidence_level >= Decimal("1.00"):
             raise DomainValidationError("confidence_level must be in (0.50, 1.00).")
 
@@ -469,13 +642,29 @@ class RobustnessAnalysisService:
 
         if len(pnls) >= MIN_BOOTSTRAP_TRADES:
             arr_t = np.asarray(pnls, dtype=float)
-            idx_t = rng.integers(0, len(arr_t), size=(resamples, len(arr_t)))
-            samp_t = arr_t[idx_t]
+            if not np.all(np.isfinite(arr_t)):
+                raise DomainValidationError("Trade PnLs contain non-finite values.")
+            acf1_t = _compute_lag1_autocorr(arr_t)
+            if (
+                block_size == 1
+                and acf1_t is not None
+                and abs(acf1_t) > (2.0 / math.sqrt(len(arr_t)))
+            ):
+                warnings.append(
+                    f"Trade PnLs exhibit lag-1 autocorrelation ({acf1_t:.3f}); "
+                    "IID block_size=1 assumes exchangeability — consider block_size > 1."
+                )
+            samp_t = _resample_series_matrix(
+                arr_t, num_draws=resamples, block_size=block_size, rng=rng
+            )
             mean_pnls = np.mean(samp_t, axis=1)
             win_rates = np.mean(samp_t > 0.0, axis=1) * 100.0
             intervals["mean_trade_pnl"] = {
                 "status": "COMPUTED",
                 "sample_size": len(pnls),
+                "lag1_autocorrelation": format_decimal(round_money(Decimal(str(acf1_t))))
+                if acf1_t is not None
+                else "Unavailable",
                 "point_estimate": format_decimal(round_money(Decimal(str(float(np.mean(arr_t)))))),
                 "ci_low": format_decimal(
                     round_money(Decimal(str(float(np.percentile(mean_pnls, lo_q)))))
@@ -507,14 +696,30 @@ class RobustnessAnalysisService:
 
         if len(rets) >= MIN_BOOTSTRAP_RETURNS:
             arr_r = np.asarray(rets, dtype=float)
-            idx_r = rng.integers(0, len(arr_r), size=(resamples, len(arr_r)))
-            samp_r = arr_r[idx_r]
+            if not np.all(np.isfinite(arr_r)):
+                raise DomainValidationError("Return series contains non-finite values.")
+            acf1_r = _compute_lag1_autocorr(arr_r)
+            if (
+                block_size == 1
+                and acf1_r is not None
+                and abs(acf1_r) > (2.0 / math.sqrt(len(arr_r)))
+            ):
+                warnings.append(
+                    f"Return series exhibits lag-1 autocorrelation ({acf1_r:.3f}); "
+                    "IID block_size=1 underestimates persistence — consider block_size > 1."
+                )
+            samp_r = _resample_series_matrix(
+                arr_r, num_draws=resamples, block_size=block_size, rng=rng
+            )
             means_r = np.mean(samp_r, axis=1)
             stds_r = np.std(samp_r, axis=1, ddof=1)
             valid_mask = stds_r > 1e-12
             intervals["mean_bar_return_pct"] = {
                 "status": "COMPUTED",
                 "sample_size": len(rets),
+                "lag1_autocorrelation": format_decimal(round_money(Decimal(str(acf1_r))))
+                if acf1_r is not None
+                else "Unavailable",
                 "point_estimate": format_decimal(
                     round_money(Decimal(str(float(np.mean(arr_r) * 100.0))))
                 ),
@@ -527,27 +732,38 @@ class RobustnessAnalysisService:
             }
             if np.all(valid_mask):
                 periods_per_year = 252.0
+                rf_annual = 0.0
                 if loaded_run is not None:
+                    rf_annual = float(loaded_run.risk_free_rate)
                     ppy_pair = compute_periods_per_year(
                         loaded_run.timeframe,
                         session_minutes_per_day=loaded_run.session_minutes_per_day,
                     )
                     if ppy_pair is not None:
                         periods_per_year = float(ppy_pair[0])
-                ann_sharpes = (means_r / stds_r) * math.sqrt(periods_per_year)
+                rf_period = ((1.0 + rf_annual) ** (1.0 / periods_per_year)) - 1.0
+                ann_sharpes = ((means_r - rf_period) / stds_r) * math.sqrt(periods_per_year)
                 pt_std = float(np.std(arr_r, ddof=1))
-                pt_sr = (float(np.mean(arr_r)) / pt_std) * math.sqrt(periods_per_year)
-                intervals["annualized_sharpe"] = {
-                    "status": "COMPUTED",
-                    "sample_size": len(rets),
-                    "point_estimate": format_decimal(round_money(Decimal(str(pt_sr)))),
-                    "ci_low": format_decimal(
-                        round_money(Decimal(str(float(np.percentile(ann_sharpes, lo_q)))))
-                    ),
-                    "ci_high": format_decimal(
-                        round_money(Decimal(str(float(np.percentile(ann_sharpes, hi_q)))))
-                    ),
-                }
+                if pt_std > 1e-12:
+                    pt_sr = ((float(np.mean(arr_r)) - rf_period) / pt_std) * math.sqrt(
+                        periods_per_year
+                    )
+                    intervals["annualized_sharpe"] = {
+                        "status": "COMPUTED",
+                        "sample_size": len(rets),
+                        "point_estimate": format_decimal(round_money(Decimal(str(pt_sr)))),
+                        "ci_low": format_decimal(
+                            round_money(Decimal(str(float(np.percentile(ann_sharpes, lo_q)))))
+                        ),
+                        "ci_high": format_decimal(
+                            round_money(Decimal(str(float(np.percentile(ann_sharpes, hi_q)))))
+                        ),
+                    }
+                else:
+                    intervals["annualized_sharpe"] = {
+                        "status": "Unavailable",
+                        "reason": "Near-zero sample variance in original return series.",
+                    }
             else:
                 intervals["annualized_sharpe"] = {
                     "status": "Unavailable",
@@ -562,14 +778,22 @@ class RobustnessAnalysisService:
             intervals["annualized_sharpe"] = {"status": "Unavailable", "sample_size": len(rets)}
 
         sufficient = (len(pnls) >= MIN_BOOTSTRAP_TRADES) or (len(rets) >= MIN_BOOTSTRAP_RETURNS)
+        resamp_desc = (
+            "IID percentile bootstrap with replacement (assumes exchangeability)"
+            if block_size == 1
+            else f"Circular moving-block bootstrap with replacement (block_size={block_size})"
+        )
         assumptions = {
             "resamples": resamples,
             "confidence_level": format_decimal(confidence_level),
+            "block_size": block_size,
+            "resampling_method": resamp_desc,
             "random_seed": random_seed,
             "min_trades_threshold": MIN_BOOTSTRAP_TRADES,
             "min_returns_threshold": MIN_BOOTSTRAP_RETURNS,
             "disclaimer": (
-                "Bootstrap percentile CIs assume exchangeability and do not guarantee bounds."
+                "Bootstrap percentile CIs depend on stationarity assumptions and do not "
+                "guarantee future bounds."
             ),
         }
         now_utc = datetime.now(UTC)
@@ -812,9 +1036,11 @@ class RobustnessAnalysisService:
         num_trials_tested: int = 1,
         in_sample_return_pct: Decimal | None = None,
         out_of_sample_return_pct: Decimal | None = None,
+        trial_return_matrix: Sequence[Sequence[Decimal]] | None = None,
+        cscv_partitions: int | None = None,
         request_id: str = "overfitting-diagnostics",
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
-        """Compute IS/OOS performance decay, parameter instability, and Deflated Sharpe Ratio."""
+        """Compute IS/OOS performance decay, parameter instability, DSR, and CSCV PBO."""
         is_ret = in_sample_return_pct
         oos_ret = out_of_sample_return_pct
         param_stability: Decimal | None = None
@@ -827,6 +1053,23 @@ class RobustnessAnalysisService:
         trials_sharpes: list[float] = []
         periods_per_year = 252.0
         annualization_basis = "daily_equivalent_default"
+        pbo_matrix: np.ndarray | None = None
+        pbo_skip_reason: str | None = None
+        if trial_return_matrix is not None:
+            if len(trial_return_matrix) < 2:
+                raise DomainValidationError(
+                    "trial_return_matrix must contain at least 2 trial rows."
+                )
+            row_lens = {len(row) for row in trial_return_matrix}
+            if len(row_lens) != 1:
+                raise DomainValidationError(
+                    "All rows in trial_return_matrix must have equal observation lengths."
+                )
+            pbo_matrix = np.asarray(
+                [[float(v) for v in row] for row in trial_return_matrix],
+                dtype=float,
+            )
+            effective_trials = max(effective_trials, int(pbo_matrix.shape[0]))
         if source_experiment_id is not None:
             src_exp = session.get(ResearchExperimentModel, source_experiment_id)
             if src_exp is None:
@@ -879,16 +1122,78 @@ class RobustnessAnalysisService:
                 )
                 effective_trials = max(effective_trials, len(trials))
                 for t in trials:
-                    if t.val_metrics_json and t.val_metrics_json.get("sharpe_ratio") is not None:
-                        trials_sharpes.append(float(str(t.val_metrics_json["sharpe_ratio"])))
+                    if t.val_metrics_json:
+                        raw_sr = t.val_metrics_json.get("sharpe_ratio")
+                        if raw_sr is not None and str(raw_sr).strip() != "Unavailable":
+                            trials_sharpes.append(float(str(raw_sr)))
                 sel = next((t for t in trials if t.is_selected), None)
-                if sel and sel.val_metrics_json and sel.val_metrics_json.get("total_return_pct"):
-                    is_ret = Decimal(str(sel.val_metrics_json["total_return_pct"]))
+                if sel and sel.val_metrics_json:
+                    raw_val_ret = sel.val_metrics_json.get("total_return_pct")
+                    if raw_val_ret is not None and str(raw_val_ret).strip() != "Unavailable":
+                        is_ret = Decimal(str(raw_val_ret))
                 final_oos = (src_exp.summary_json or {}).get("final_oos_evaluation")
                 if isinstance(final_oos, dict):
                     oos_m = final_oos.get("metrics")
-                    if isinstance(oos_m, dict) and oos_m.get("total_return_pct") is not None:
-                        oos_ret = Decimal(str(oos_m["total_return_pct"]))
+                    if isinstance(oos_m, dict):
+                        raw_oos_ret = oos_m.get("total_return_pct")
+                        if raw_oos_ret is not None and str(raw_oos_ret).strip() != "Unavailable":
+                            oos_ret = Decimal(str(raw_oos_ret))
+                if pbo_matrix is None and src_exp.dataset_id is not None and src_exp.strategy_id:
+                    completed_trials = [t for t in trials if t.status == "COMPLETED"]
+                    cfg = src_exp.config_json or {}
+                    tr_b = int(str(cfg.get("train_bars", 0)))
+                    va_b = int(str(cfg.get("val_bars", 0)))
+                    pg_b = int(str(cfg.get("purge_bars", 0)))
+                    is_bar_count = tr_b + pg_b + va_b
+                    if len(completed_trials) < 2 or is_bar_count < 21:
+                        pbo_skip_reason = (
+                            "Optimization experiment needs >= 2 completed trials and >= 21 "
+                            "in-sample bars for CSCV PBO."
+                        )
+                    elif len(completed_trials) > 25:
+                        pbo_skip_reason = (
+                            f"Optimization experiment has {len(completed_trials)} completed trials "
+                            "(> 25 automatic CSCV replay limit); supply trial_return_matrix."
+                        )
+                    else:
+                        try:
+                            assump = src_exp.assumptions_json or {}
+                            sim_ctx = load_simulation_context(
+                                session,
+                                dataset_id=src_exp.dataset_id,
+                                gap_policy=str(assump.get("gap_policy", "REJECT_INCOMPLETE")),
+                                fee_schedule_code=str(assump.get("fee_schedule_id"))
+                                if assump.get("fee_schedule_id")
+                                else None,
+                            )
+                            # Evaluate strictly on IS bars (never touch holdout OOS bars)
+                            is_bars = sim_ctx.bars[: min(len(sim_ctx.bars), is_bar_count)]
+                            if len(is_bars) >= 21:
+                                mat_rows: list[list[float]] = []
+                                for t in completed_trials:
+                                    sim_t = self._engine.simulate_in_memory(
+                                        spec=sim_ctx.spec,
+                                        timeframe=sim_ctx.timeframe,
+                                        bars=is_bars,
+                                        fee_schedule=sim_ctx.fee_schedule,
+                                        session_minutes=sim_ctx.session_minutes,
+                                        strategy_id=src_exp.strategy_id,
+                                        strategy_params=dict(t.params_json),
+                                        initial_capital=Decimal("100000.00"),
+                                        slippage_bps=Decimal(str(assump.get("slippage_bps", "5"))),
+                                        gap_policy=sim_ctx.gap_policy,
+                                    )
+                                    t_rets: list[float] = []
+                                    pts = sim_t.equity_points
+                                    for b_idx in range(1, len(pts)):
+                                        p_eq = float(pts[b_idx - 1].equity)
+                                        c_eq = float(pts[b_idx].equity)
+                                        t_rets.append((c_eq - p_eq) / p_eq if p_eq > 0.0 else 0.0)
+                                    mat_rows.append(t_rets)
+                                if mat_rows and len({len(r) for r in mat_rows}) == 1:
+                                    pbo_matrix = np.asarray(mat_rows, dtype=float)
+                        except DomainValidationError as exc:
+                            pbo_skip_reason = f"CSCV IS trial matrix unavailable: {exc}"
 
         loaded_run: BacktestRunModel | None = None
         if backtest_run_id is not None:
@@ -908,14 +1213,21 @@ class RobustnessAnalysisService:
 
         decay_pct: str = "Unavailable"
         overfitting_risk_flag = False
-        if is_ret is not None and oos_ret is not None and is_ret > ZERO:
-            decay_val = round_money(((is_ret - oos_ret) / abs(is_ret)) * Decimal("100"))
-            decay_pct = format_decimal(decay_val)
-            if decay_val > Decimal("50") or oos_ret < ZERO:
+        if is_ret is not None and oos_ret is not None:
+            if is_ret > ZERO:
+                decay_val = round_money(((is_ret - oos_ret) / abs(is_ret)) * Decimal("100"))
+                decay_pct = format_decimal(decay_val)
+                if decay_val > Decimal("50") or oos_ret < ZERO:
+                    overfitting_risk_flag = True
+                    warnings.append(
+                        f"Severe IS->OOS return degradation ({decay_pct}% decay); "
+                        "potential overfitting."
+                    )
+            elif oos_ret < is_ret and oos_ret < ZERO:
                 overfitting_risk_flag = True
                 warnings.append(
-                    f"Severe IS->OOS return degradation ({decay_pct}% decay); "
-                    "potential overfitting."
+                    f"Non-positive IS return ({format_decimal(round_money(is_ret))}%) deteriorated "
+                    f"further out-of-sample ({format_decimal(round_money(oos_ret))}%)."
                 )
 
         dsr_report = _compute_deflated_sharpe_ratio(
@@ -933,8 +1245,31 @@ class RobustnessAnalysisService:
                 f"Low walk-forward parameter stability ({format_decimal(param_stability)})."
             )
 
-        sufficient = dsr_report.get("status") == "COMPUTED" or (
-            is_ret is not None and oos_ret is not None
+        if pbo_matrix is not None:
+            pbo_report = _compute_cscv_pbo(pbo_matrix, num_partitions=cscv_partitions)
+            if pbo_report.get("status") == "COMPUTED" and Decimal(str(pbo_report["pbo"])) > Decimal(
+                "0.50"
+            ):
+                overfitting_risk_flag = True
+                warnings.append(
+                    f"High CSCV Probability of Backtest Overfitting (PBO={pbo_report['pbo']}); "
+                    "majority of CSCV halves inverted IS rank OOS."
+                )
+        else:
+            pbo_report = {
+                "status": "Unavailable",
+                "reason": pbo_skip_reason
+                or (
+                    "Probability of Backtest Overfitting (PBO) requires an aligned "
+                    "trial-by-period return matrix across Combinatorially Symmetric "
+                    "Cross-Validation (CSCV) slices; single-run summary records are insufficient."
+                ),
+            }
+
+        sufficient = (
+            dsr_report.get("status") == "COMPUTED"
+            or pbo_report.get("status") == "COMPUTED"
+            or (is_ret is not None and oos_ret is not None)
         )
         results: dict[str, object] = {
             "in_sample_return_pct": format_decimal(round_money(is_ret))
@@ -949,6 +1284,7 @@ class RobustnessAnalysisService:
             else "Unavailable",
             "effective_trials_tested": effective_trials,
             "deflated_sharpe_analysis": dsr_report,
+            "pbo_analysis": pbo_report,
             "overfitting_warning_triggered": overfitting_risk_flag,
         }
         assumptions = {
