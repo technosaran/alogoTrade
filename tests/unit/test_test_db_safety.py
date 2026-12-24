@@ -6,8 +6,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+import psycopg.errors as pg_errors
 import pytest
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 import tests.integration.db_safety as db_safety
 from tests.integration.db_safety import (
@@ -148,32 +149,43 @@ def test_rejects_matching_application_database_url_locally() -> None:
 
 
 class _FakeConn:
-    def __init__(self, sql_log: list[str], *, deny_create: bool, fail_alter: bool) -> None:
+    def __init__(
+        self,
+        sql_log: list[str],
+        *,
+        create_exc: BaseException | None = None,
+        fail_alter: bool = False,
+    ) -> None:
         self._sql_log = sql_log
-        self._deny_create = deny_create
+        self._create_exc = create_exc
         self._fail_alter = fail_alter
 
     def execute(self, statement: Any) -> None:
         sql = str(statement)
         self._sql_log.append(sql)
-        if sql.startswith("CREATE DATABASE") and self._deny_create:
-            raise ProgrammingError(sql, {}, Exception("permission denied to create database"))
+        if sql.startswith("CREATE DATABASE") and self._create_exc is not None:
+            raise self._create_exc
         if sql.startswith("ALTER DATABASE") and self._fail_alter:
-            raise ProgrammingError(sql, {}, Exception("alter database failed"))
+            raise ProgrammingError(sql, {}, pg_errors.SyntaxError("alter database failed"))
 
 
 class _FakeEngine:
-    def __init__(self, *, deny_create: bool = False, fail_alter: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        create_exc: BaseException | None = None,
+        fail_alter: bool = False,
+    ) -> None:
         self.sql_log: list[str] = []
         self.disposed = False
-        self._deny_create = deny_create
+        self._create_exc = create_exc
         self._fail_alter = fail_alter
 
     @contextmanager
     def connect(self) -> Iterator[_FakeConn]:
         yield _FakeConn(
             self.sql_log,
-            deny_create=self._deny_create,
+            create_exc=self._create_exc,
             fail_alter=self._fail_alter,
         )
 
@@ -234,12 +246,18 @@ def test_isolated_test_database_cleans_up_on_success_and_failure(
 def test_create_database_permission_denied_fallback_and_strict_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When CREATE DATABASE is denied, fallback uses TEST_DATABASE_URL (never DATABASE_URL)."""
+    """Only SQLSTATE 42501 permits fallback to TEST_DATABASE_URL (never DATABASE_URL)."""
     app_url = "postgresql+psycopg://quant_user:pw@127.0.0.1:5432/quant_trading"
     test_url = "postgresql+psycopg://quant_test:pw@127.0.0.1:5433/quant_test"
     monkeypatch.setenv("DATABASE_URL", app_url)
+    monkeypatch.delenv("REQUIRE_EPHEMERAL_TEST_DB", raising=False)
 
-    eng_denied = _FakeEngine(deny_create=True)
+    err_42501 = ProgrammingError(
+        "CREATE DATABASE",
+        {},
+        pg_errors.InsufficientPrivilege("permission denied to create database"),
+    )
+    eng_denied = _FakeEngine(create_exc=err_42501)
     monkeypatch.setattr(db_safety, "create_engine", lambda *a, **kw: eng_denied)
 
     with isolated_test_database(test_url) as fallback_db:
@@ -250,17 +268,51 @@ def test_create_database_permission_denied_fallback_and_strict_mode(
     assert not any(s.startswith("DROP DATABASE ") for s in eng_denied.sql_log)
     assert eng_denied.disposed is True
 
-    eng_denied_strict = _FakeEngine(deny_create=True)
+    eng_denied_strict = _FakeEngine(create_exc=err_42501)
     monkeypatch.setattr(db_safety, "create_engine", lambda *a, **kw: eng_denied_strict)
-    with pytest.raises(UnsafeTestDatabaseError, match="dedicated test-DB fallback is disabled"):
+    with pytest.raises(UnsafeTestDatabaseError, match="SQLSTATE 42501"):
         with isolated_test_database(test_url, allow_dedicated_fallback=False):
             pass
     assert eng_denied_strict.disposed is True
 
     monkeypatch.setenv("REQUIRE_EPHEMERAL_TEST_DB", "1")
-    eng_denied_env = _FakeEngine(deny_create=True)
+    eng_denied_env = _FakeEngine(create_exc=err_42501)
     monkeypatch.setattr(db_safety, "create_engine", lambda *a, **kw: eng_denied_env)
     with pytest.raises(UnsafeTestDatabaseError, match="dedicated test-DB fallback is disabled"):
         with isolated_test_database(test_url):
             pass
     assert eng_denied_env.disposed is True
+
+
+@pytest.mark.parametrize(
+    "create_exc",
+    [
+        ProgrammingError(
+            "CREATE DATABASE",
+            {},
+            pg_errors.DuplicateDatabase('database "quant_test_iso_dup" already exists'),
+        ),
+        ProgrammingError(
+            "CREATE DATABASE",
+            {},
+            pg_errors.SyntaxError("syntax error at or near CREATE"),
+        ),
+        ProgrammingError("CREATE DATABASE", {}, Exception("uncoded SQL failure")),
+        OperationalError("CREATE DATABASE", {}, pg_errors.ConnectionException("conn refused")),
+    ],
+)
+def test_non_privilege_create_database_errors_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    create_exc: BaseException,
+) -> None:
+    """Non-42501 errors (42P04 duplicate DB, 42601 syntax, uncoded, conn) must never fallback."""
+    monkeypatch.delenv("REQUIRE_EPHEMERAL_TEST_DB", raising=False)
+    test_url = "postgresql+psycopg://quant_test:pw@127.0.0.1:5433/quant_test"
+    eng = _FakeEngine(create_exc=create_exc)
+    monkeypatch.setattr(db_safety, "create_engine", lambda *a, **kw: eng)
+
+    with pytest.raises(type(create_exc)):
+        with isolated_test_database(test_url, allow_dedicated_fallback=True):
+            pass
+    assert not any(s.startswith("DROP DATABASE ") for s in eng.sql_log)
+    assert eng.disposed is True

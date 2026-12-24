@@ -31,6 +31,7 @@ from backend.market_data.providers.csv_provider import CsvMarketDataProvider
 from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.database import DatabaseManager, check_database_connection
+import tests.integration.db_safety as db_safety
 from tests.integration.db_safety import (
     UnsafeTestDatabaseError,
     isolated_test_database,
@@ -585,7 +586,23 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             f"postgresql+psycopg://quant_p41_app:p41_app_pw@"
             f"{parsed_url.hostname or '127.0.0.1'}:{parsed_url.port or 5432}{parsed_url.path}"
         )
-        # Verify isolated_test_database handles real PostgreSQL CREATE DATABASE denial
+        # Verify real PostgreSQL duplicate database (SQLSTATE 42P04) fails closed without fallback
+        orig_builder = db_safety._build_ephemeral_db_name
+        existing_db_name = parsed_url.path.lstrip("/")
+
+        def _existing_db_name(base_db: str) -> str:
+            return existing_db_name
+
+        db_safety._build_ephemeral_db_name = _existing_db_name
+        try:
+            with pytest.raises(ProgrammingError) as dup_exc:
+                with isolated_test_database(db_url, allow_dedicated_fallback=True):
+                    pass
+            assert getattr(dup_exc.value.orig, "sqlstate", None) == "42P04"
+        finally:
+            db_safety._build_ephemeral_db_name = orig_builder
+
+        # Verify isolated_test_database handles real PostgreSQL SQLSTATE 42501 denial
         # by falling back strictly to the already-validated dedicated TEST_DATABASE_URL.
         with isolated_test_database(app_url, allow_dedicated_fallback=True) as denied_db:
             assert denied_db.created_ephemeral is False

@@ -21,10 +21,13 @@ Naming & Isolation Policy
 4. Ephemeral Database & Permission-Denied Fallback Policy:
    ``isolated_test_database`` attempts to create an ephemeral ``<base>_iso_<hex>`` database and
    guarantees ``DROP DATABASE ... WITH (FORCE)`` cleanup on both success and failure (including
-   failures during ``ALTER DATABASE`` setup). If PostgreSQL denies ``CREATE DATABASE`` (SQL
-   ``ProgrammingError`` / insufficient privilege), fallback to the pre-validated dedicated
-   ``TEST_DATABASE_URL`` database is permitted when ``allow_dedicated_fallback=True`` (default)
-   and rejected when ``allow_dedicated_fallback=False``; it NEVER silently targets ``DATABASE_URL``.
+   failures during ``ALTER DATABASE`` setup). If PostgreSQL denies ``CREATE DATABASE`` explicitly
+   with SQLSTATE ``42501`` (insufficient privilege), fallback to the pre-validated dedicated
+   ``TEST_DATABASE_URL`` database is permitted when fallback is enabled
+   (``allow_dedicated_fallback=True``, or default while ``REQUIRE_EPHEMERAL_TEST_DB != "1"``)
+   and rejected otherwise. All other errors (e.g. SQLSTATE ``42P04`` duplicate database, syntax
+   errors, connection errors, unexpected SQL errors) fail closed without fallback, and it
+   NEVER silently targets ``DATABASE_URL``.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ import uuid
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import ProgrammingError
 
+_INSUFFICIENT_PRIVILEGE_SQLSTATE = "42501"
 _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*$")
 _MAX_PG_IDENT_LEN = 63
 _ALLOWED_TEST_TOKENS: frozenset[str] = frozenset({"test", "ci", "scratch", "drill"})
@@ -108,6 +112,20 @@ def _build_ephemeral_db_name(base_db: str) -> str:
         return f"{base_db}{suffix}"
     trimmed = base_db[:max_prefix].rstrip("_")
     return f"{trimmed or 'test'}{suffix}"
+
+
+def _extract_pg_sqlstate(exc: ProgrammingError) -> str | None:
+    """Extract the 5-character PostgreSQL SQLSTATE from an underlying DBAPI error."""
+    orig = getattr(exc, "orig", None)
+    if orig is None:
+        return None
+    diag = getattr(orig, "diag", None)
+    sqlstate = (
+        getattr(orig, "sqlstate", None)
+        or getattr(orig, "pgcode", None)
+        or (getattr(diag, "sqlstate", None) if diag is not None else None)
+    )
+    return str(sqlstate) if isinstance(sqlstate, str) and sqlstate else None
 
 
 def validate_test_database_target(
@@ -186,11 +204,14 @@ def isolated_test_database(
 ) -> Iterator[IsolatedTestDatabase]:
     """Create and clean up an isolated temporary test database when CREATE DATABASE is permitted.
 
-    When ``CREATE DATABASE`` is denied with PostgreSQL ``ProgrammingError`` (e.g., a least-
-    privilege role bound to a pre-created dedicated test database), fallback to the already-
-    validated ``TEST_DATABASE_URL`` target is permitted only when fallback is enabled
-    (``allow_dedicated_fallback=True``, or ``allow_dedicated_fallback is None`` while
-    ``REQUIRE_EPHEMERAL_TEST_DB != "1"``). This helper never falls back to ``DATABASE_URL``.
+    When ``CREATE DATABASE`` fails explicitly with PostgreSQL SQLSTATE ``42501``
+    (``insufficient_privilege`` — e.g., a least-privilege role bound to a pre-created dedicated
+    test database), fallback to the already-validated ``TEST_DATABASE_URL`` target is permitted
+    only when fallback is enabled (``allow_dedicated_fallback=True``, or
+    ``allow_dedicated_fallback is None`` while ``REQUIRE_EPHEMERAL_TEST_DB != "1"``).
+    Non-``42501`` errors (such as ``42P04`` duplicate database, syntax errors, or connection
+    failures) always fail closed without fallback, and this helper never falls back to
+    ``DATABASE_URL``.
     """
     validated_url = validate_test_database_target(
         base_test_url,
@@ -214,10 +235,13 @@ def isolated_test_database(
         except ProgrammingError as exc:
             if created:
                 raise
+            sqlstate = _extract_pg_sqlstate(exc)
+            if sqlstate != _INSUFFICIENT_PRIVILEGE_SQLSTATE:
+                raise
             if not fallback_allowed:
                 raise UnsafeTestDatabaseError(
-                    "CREATE DATABASE permission denied on TEST_DATABASE_URL and "
-                    "dedicated test-DB fallback is disabled; refusing to run in shared test DB."
+                    "CREATE DATABASE permission denied (SQLSTATE 42501) on TEST_DATABASE_URL "
+                    "and dedicated test-DB fallback is disabled; refusing to run in shared test DB."
                 ) from exc
 
         if created:
