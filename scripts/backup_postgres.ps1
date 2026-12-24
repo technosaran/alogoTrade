@@ -33,6 +33,22 @@ function Import-DotEnvIfPresent {
     }
 }
 
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($FilePath)
+        try {
+            $hashBytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hashBytes) -replace "-", "").ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 Import-DotEnvIfPresent -EnvFilePath (Join-Path $RepoRoot ".env")
 
 $DbHost = if ($env:POSTGRES_HOST) { $env:POSTGRES_HOST } else { "127.0.0.1" }
@@ -92,7 +108,7 @@ try {
         throw "Backup file '$DumpPath' is empty."
     }
 
-    $Hash = (Get-FileHash -Path $DumpPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Hash = Get-Sha256Hex -FilePath $DumpPath
     [System.IO.File]::WriteAllText(
         $ChecksumPath,
         "$Hash  $DumpFileName`n",

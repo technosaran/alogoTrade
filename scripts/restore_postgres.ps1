@@ -31,6 +31,22 @@ function Import-DotEnvIfPresent {
     }
 }
 
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($FilePath)
+        try {
+            $hashBytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hashBytes) -replace "-", "").ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 Import-DotEnvIfPresent -EnvFilePath (Join-Path $RepoRoot ".env")
 
 if (-not (Test-Path $BackupFile)) {
@@ -45,7 +61,7 @@ if (-not (Test-Path $ChecksumFile)) {
 
 $ExpectedLine = (Get-Content $ChecksumFile -First 1).TrimStart([char]0xFEFF).Trim()
 $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
-$ActualHash = (Get-FileHash -Path $ResolvedBackup -Algorithm SHA256).Hash.ToLowerInvariant()
+$ActualHash = Get-Sha256Hex -FilePath $ResolvedBackup
 if ($ExpectedHash -ne $ActualHash) {
     Write-Error "SHA256 checksum mismatch for $ResolvedBackup. Aborting restore."
 }
