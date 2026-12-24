@@ -223,19 +223,30 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 
 ---
 
-## 14. Verification Tiers & User Actions Still Required
+## 14. Verification Tiers, Test DB Configuration & User Actions Still Required
 
 Keep the four verification tiers strictly distinct:
 
-1. **Automated GitHub Actions CI (`ubuntu-latest`):**
-   - Verifies Ruff formatting/lint, Mypy, backend unit/E2E tests, frontend ESLint/TSC/Vitest/Next.js build, PostgreSQL 16.8 integration + Alembic lifecycle + Bash backup/restore integration against an ephemeral CI container, and Docker Compose build/health/readiness.
+1. **Automated GitHub Actions CI (`ubuntu-latest`, `ubuntu-24.04`, `windows-latest`):**
+   - Verifies Ruff formatting/lint, Mypy, backend unit/E2E tests (with `REQUIRE_BASH_TESTS=1`), dedicated **Windows** runner backup/restore script checks (`REQUIRE_POWERSHELL_TESTS=1`), frontend ESLint/TSC/Vitest/Next.js build, PostgreSQL 16.8 integration + Alembic lifecycle + crash/recovery + native Bash backup/restore integration against an ephemeral CI container, and Docker Compose build/health/readiness.
    - CI passing proves code and ephemeral container behavior; it does **not** prove your local workstation database, `.env`, or external backup media are configured.
-2. **Automated Repository Test Suites:**
-   - [test_backup_restore_scripts.py](../../tests/unit/test_backup_restore_scripts.py) tests `scripts/backup_postgres.ps1`, `scripts/restore_postgres.ps1`, `scripts/backup_postgres.sh`, and `scripts/restore_postgres.sh` edge cases (invalid names, empty dumps, missing/mismatched checksums, overwrite guard, confirmation mismatch/match) using isolated temporary directories and deterministic stub CLI binaries so both PowerShell and Bash branches run without touching real databases.
-   - [test_postgres_connectivity.py](../../tests/integration/test_postgres_connectivity.py) runs against live PostgreSQL (`TEST_DATABASE_URL` / `DATABASE_URL`), verifying migrations (`0001`–`0009`), concurrency locking, least-privilege role & `ALTER DEFAULT PRIVILEGES`, DB-level `UPDATE`/`DELETE`/`TRUNCATE` rejection, and live Bash backup/restore + reconciliation on restored data (when native `pg_dump`/`psql`/`bash` exist).
-3. **Local Operational Drills (Isolated Temporary Docker PostgreSQL Containers Only):**
-   - Verified locally against temporary `postgres:16.8-alpine` test databases (leaving any user data volume untouched): UTC initialization, `quant_app_role` + default privileges, 20 HTTP paper trading scenarios, abrupt OS `TerminateProcess` crash + fresh `uvicorn` restart + idempotent bar replay + `BALANCED` reconciliation, PowerShell & Git Bash `pg_dump`/`pg_restore` into scratch databases with SHA-256 verification, explicit overwrite confirmation on scratch DB, and direct reconciliation on the restored database.
-   - **Host Environment Note:** Native Windows `psql`/`pg_dump`/`pg_restore` binaries are not installed on this workstation; local PostgreSQL drills ran via Docker Desktop (`-ContainerName` / `CONTAINER_NAME`).
+2. **Dedicated Test Database Configuration & Safety Guard:**
+   - Integration tests (`tests/integration/test_postgres_connectivity.py`, `tests/integration/test_crash_recovery_integration.py`) **never** read or fall back to `DATABASE_URL`.
+   - You **must** set an explicit `TEST_DATABASE_URL` whose database name clearly identifies a test/scratch database (`test`, `ci`, `scratch`, or `drill`, never `quant_trading` or `postgres`). When `CREATE DATABASE` permission exists, integration tests create and drop an isolated temporary `*_iso_<hex>` database automatically.
+   - **Exact Windows PowerShell Integration Test Commands (never targeting `quant_trading`):**
+     ```powershell
+     $env:TEST_DATABASE_URL = "postgresql+psycopg://quant_test:<test_pw>@127.0.0.1:5433/quant_test"
+     .\.venv\Scripts\python.exe -m pytest -v -rs tests\integration
+     Remove-Item Env:TEST_DATABASE_URL
+     ```
+   - **Non-Destructive Restore Drill Commands (PowerShell):**
+     ```powershell
+     .\scripts\backup_postgres.ps1 -ContainerName pqts-postgres
+     .\scripts\restore_postgres.ps1 -BackupFile .\backups\quant_trading_<TIMESTAMP>.dump -TargetDatabase quant_trading_restore_verify -ContainerName pqts-postgres
+     ```
+3. **Crash / Restart Scope & Local Operational Drills:**
+   - Both `test_crash_recovery_integration.py` and local workstation drills kill an active `uvicorn` OS process (`SIGKILL` / `TerminateProcess`) while PostgreSQL persists state; this proves **process-crash recovery against a durable PostgreSQL server**, NOT immunity from physical workstation power loss or OS disk-write-cache loss.
+   - Local drills also verified `quant_app_role` (`NOSUPERUSER`) + `ALTER DEFAULT PRIVILEGES`, PowerShell & Git Bash `pg_dump`/`pg_restore`, SHA-256 verification, explicit `-ConfirmOverwrite` on a scratch database, and direct `ExecutionReconciliationService` verification on restored databases.
 4. **User Actions Still Required Before Active Local Use:**
    - Create `.env` from `.env.example` with local-only credentials and `TRADING_MODE=paper` (`LIVE_TRADING_ENABLED=false`).
    - Start your active local PostgreSQL database, run `init.sql` (`UTC`), run `alembic upgrade head`, and provision `quant_app_role` + `ALTER DEFAULT PRIVILEGES`.

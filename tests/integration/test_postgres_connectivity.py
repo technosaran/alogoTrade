@@ -31,6 +31,7 @@ from backend.market_data.providers.csv_provider import CsvMarketDataProvider
 from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.database import DatabaseManager, check_database_connection
+from tests.integration.db_safety import isolated_test_database, resolve_safe_test_database_url
 
 
 def test_alembic_offline_sql_generation() -> None:
@@ -44,11 +45,17 @@ def test_alembic_offline_sql_generation() -> None:
 
 
 def test_live_postgresql_connectivity() -> None:
-    """Verify PostgreSQL UTC, 0002<->0001<->base migrations, triggers, constraints, and locking."""
-    db_url = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
-    if not db_url:
-        pytest.skip("PostgreSQL integration check skipped: DATABASE_URL/TEST_DATABASE_URL not set.")
+    """Verify PostgreSQL UTC, migrations, triggers, constraints, locking, and backup/restore."""
+    base_url = resolve_safe_test_database_url()
+    if not base_url:
+        pytest.skip("PostgreSQL integration check skipped: TEST_DATABASE_URL not set.")
 
+    with isolated_test_database(base_url) as iso_db:
+        _run_live_postgresql_suite(iso_db.url)
+
+
+def _run_live_postgresql_suite(db_url: str) -> None:
+    """Execute destructive migration & integration suite strictly on an isolated test DB."""
     settings = Settings(
         _env_file=None,
         DATABASE_URL=db_url,
@@ -672,6 +679,8 @@ def test_live_postgresql_connectivity() -> None:
                         .connect()
                         .execution_options(isolation_level="AUTOCOMMIT") as admin_conn
                     ):
-                        admin_conn.execute(text(f"DROP DATABASE IF EXISTS {scratch_db};"))
+                        admin_conn.execute(
+                            text(f'DROP DATABASE IF EXISTS "{scratch_db}" WITH (FORCE);')
+                        )
     finally:
         manager.dispose()

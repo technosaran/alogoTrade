@@ -145,6 +145,8 @@ def test_powershell_backup_restore_script_matrix(tmp_path: Path) -> None:
     """Verify PowerShell backup/restore scripts across valid, invalid, guard, and confirm paths."""
     ps = _find_powershell()
     if ps is None:
+        if os.getenv("REQUIRE_POWERSHELL_TESTS") == "1":
+            pytest.fail("REQUIRE_POWERSHELL_TESTS=1 set, but PowerShell was not found.")
         pytest.skip("PowerShell not available in current environment.")
 
     bin_dir = tmp_path / "bin"
@@ -184,10 +186,11 @@ def test_powershell_backup_restore_script_matrix(tmp_path: Path) -> None:
     res_bad_db = run_ps(BACKUP_PS1, ["-BackupDir", str(backup_dir)], db_override="bad;drop_db")
     assert res_bad_db.returncode != 0
 
-    # 2. Empty backup rejection (0-byte file)
+    # 2. Empty backup rejection (0-byte file) leaves no partial dump/checksum files
     (state_dir / "dump_mode.txt").write_text("empty", encoding="utf-8")
     res_empty = run_ps(BACKUP_PS1, ["-BackupDir", str(backup_dir)])
     assert res_empty.returncode != 0
+    assert list(backup_dir.glob("*")) == []
     (state_dir / "dump_mode.txt").write_text("valid", encoding="utf-8")
 
     # 3. Successful backup creation + non-empty + BOM-free SHA-256
@@ -271,11 +274,24 @@ def test_powershell_backup_restore_script_matrix(tmp_path: Path) -> None:
     assert res_confirm.returncode == 0, res_confirm.stderr
     assert (state_dir / "restored_quant_scratch.ok").exists()
 
+    # 11. Confirm source database 'quant_src' was never restored over, altered, or created
+    assert not (state_dir / "restored_quant_src.ok").exists()
+    assert not (state_dir / "tz_quant_src.txt").exists()
+    call_lines = (state_dir / "calls.log").read_text(encoding="utf-8").splitlines()
+    assert any(ln.startswith("pg_restore ") and " -d quant_scratch" in ln for ln in call_lines)
+    assert any(ln.startswith("createdb ") and ln.endswith(" quant_scratch") for ln in call_lines)
+    assert not any(
+        ln.startswith(("pg_restore ", "psql ")) and " -d quant_src" in ln for ln in call_lines
+    )
+    assert not any(ln.startswith("createdb ") and ln.endswith(" quant_src") for ln in call_lines)
+
 
 def test_bash_backup_restore_script_matrix(tmp_path: Path) -> None:
     """Verify Bash backup/restore scripts across valid, invalid, guard, and confirm paths."""
     bash_exe = _find_bash()
     if bash_exe is None:
+        if os.getenv("REQUIRE_BASH_TESTS") == "1":
+            pytest.fail("REQUIRE_BASH_TESTS=1 set, but Bash was not found.")
         pytest.skip("Bash shell not available in current environment.")
 
     bin_dir = tmp_path / "shbin"
@@ -322,9 +338,10 @@ def test_bash_backup_restore_script_matrix(tmp_path: Path) -> None:
     # 1. Invalid DB name rejection on backup
     assert run_bash(BACKUP_SH, "", db_override="bad;drop_db").returncode != 0
 
-    # 2. Empty backup rejection
+    # 2. Empty backup rejection leaves no partial dump/checksum files
     (state_dir / "dump_mode.txt").write_text("empty", encoding="utf-8")
     assert run_bash(BACKUP_SH, "").returncode != 0
+    assert list(backup_dir.glob("*")) == []
     (state_dir / "dump_mode.txt").write_text("valid", encoding="utf-8")
 
     # 3. Successful backup creation + non-empty + sha256
@@ -384,3 +401,14 @@ def test_bash_backup_restore_script_matrix(tmp_path: Path) -> None:
     )
     assert res_conf.returncode == 0, res_conf.stderr
     assert (state_dir / "restored_quant_sh_scratch.ok").exists()
+
+    # 11. Confirm source database 'quant_src' was never overwritten or altered
+    assert not (state_dir / "restored_quant_src.ok").exists()
+    assert not (state_dir / "tz_quant_src.txt").exists()
+    call_lines = (state_dir / "calls.log").read_text(encoding="utf-8").splitlines()
+    assert any(ln.startswith("pg_restore ") and " -d quant_sh_scratch" in ln for ln in call_lines)
+    assert any(ln.startswith("createdb ") and ln.endswith(" quant_sh_scratch") for ln in call_lines)
+    assert not any(
+        ln.startswith(("pg_restore ", "psql ")) and " -d quant_src" in ln for ln in call_lines
+    )
+    assert not any(ln.startswith("createdb ") and ln.endswith(" quant_src") for ln in call_lines)
