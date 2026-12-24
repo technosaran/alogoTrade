@@ -36,6 +36,8 @@ class RegisterInstrumentRequest(BaseModel):
     timezone: str | None = None
     isin: str | None = Field(default=None, max_length=32)
     segment: str = Field(default="CASH", max_length=32)
+    base_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    quote_currency: str | None = Field(default=None, min_length=3, max_length=3)
 
 
 class InstrumentResponse(BaseModel):
@@ -45,6 +47,8 @@ class InstrumentResponse(BaseModel):
     region: str
     asset_class: str
     currency: str
+    base_currency: str | None = None
+    quote_currency: str | None = None
     tick_size: StrictDecimal
     lot_size: StrictDecimal
     calendar_code: str

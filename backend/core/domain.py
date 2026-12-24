@@ -136,6 +136,8 @@ class InstrumentSpec:
     isin: str | None = None
     segment: str = "CASH"
     is_active: bool = True
+    base_currency: str | None = None
+    quote_currency: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

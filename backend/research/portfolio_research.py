@@ -212,10 +212,34 @@ def _load_and_apply_fx_conversions(
                     f"FX conversion dataset '{fx_ds.id}' references non-FX instrument "
                     f"'{fx_inst.symbol}' ({fx_inst.asset_class})."
                 )
-            if fx_inst.currency.strip().upper() != base_ccy:
+            if not fx_inst.base_currency or not fx_inst.quote_currency:
                 raise DomainValidationError(
-                    f"FX dataset '{fx_ds.id}' quotes '{fx_inst.currency}' instead of target "
-                    f"currency '{base_ccy}'."
+                    f"FX instrument '{fx_inst.symbol}' ({fx_inst.id}) lacks explicit "
+                    "base_currency/quote_currency metadata; cannot infer pair direction "
+                    "from symbol."
+                )
+            fx_base = fx_inst.base_currency.strip().upper()
+            fx_quote = fx_inst.quote_currency.strip().upper()
+            if fx_base == fx_quote or len(fx_base) != 3 or len(fx_quote) != 3:
+                raise DomainValidationError(
+                    f"FX instrument '{fx_inst.symbol}' has invalid base/quote metadata "
+                    f"({fx_base}/{fx_quote})."
+                )
+            if fx_base == base_ccy and fx_quote == m.currency:
+                raise DomainValidationError(
+                    f"Reversed FX currency pair '{fx_inst.symbol}' ({fx_base}/{fx_quote}) "
+                    f"cannot be used for {m.currency}->{base_ccy} conversion; "
+                    f"expected {m.currency}/{base_ccy}."
+                )
+            if fx_base != m.currency:
+                raise DomainValidationError(
+                    f"Incorrect FX base currency '{fx_base}' on '{fx_inst.symbol}' for "
+                    f"{m.currency}->{base_ccy} conversion; expected '{m.currency}'."
+                )
+            if fx_quote != base_ccy or fx_inst.currency.strip().upper() != base_ccy:
+                raise DomainValidationError(
+                    f"Incorrect FX quote currency '{fx_quote}' on '{fx_inst.symbol}' for "
+                    f"{m.currency}->{base_ccy} conversion; expected '{base_ccy}'."
                 )
             if fx_ds.timeframe.strip() != common_timeframe:
                 raise DomainValidationError(
@@ -256,6 +280,10 @@ def _load_and_apply_fx_conversions(
             prov = {
                 "from_currency": m.currency,
                 "to_currency": base_ccy,
+                "conversion_direction": f"{m.currency}->{base_ccy}",
+                "fx_pair": f"{fx_base}/{fx_quote}",
+                "fx_base_currency": fx_base,
+                "fx_quote_currency": fx_quote,
                 "fx_dataset_id": str(fx_ds.id),
                 "fx_dataset_version": fx_ds.version,
                 "fx_checksum_sha256": fx_ds.checksum_sha256,

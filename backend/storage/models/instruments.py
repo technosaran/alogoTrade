@@ -27,6 +27,10 @@ class InstrumentModel(Base):
         UniqueConstraint("exchange", "symbol"),
         CheckConstraint("tick_size > 0", name="tick_size_positive"),
         CheckConstraint("lot_size > 0", name="lot_size_positive"),
+        CheckConstraint(
+            "base_currency IS NULL OR quote_currency IS NULL OR base_currency <> quote_currency",
+            name="fx_distinct_currencies",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
@@ -35,6 +39,8 @@ class InstrumentModel(Base):
     region: Mapped[str] = mapped_column(String(16), nullable=False)
     asset_class: Mapped[str] = mapped_column(String(24), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    base_currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    quote_currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
     tick_size: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
     lot_size: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
     calendar_code: Mapped[str] = mapped_column(

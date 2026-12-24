@@ -288,6 +288,59 @@ def test_phase5_full_http_quant_research_pipeline() -> None:
                 assert rec_resp.status_code == 200
                 assert rec_resp.json()["data"] == []
 
+                # Verify FX instrument API explicit base/quote metadata enforcement
+                fx_bad_missing = client.post(
+                    "/api/v1/instruments",
+                    json={
+                        "symbol": "USDINR_BAD",
+                        "exchange": "NSE",
+                        "region": "INDIA",
+                        "asset_class": "FX",
+                        "currency": "INR",
+                        "tick_size": "0.0025",
+                        "lot_size": "1",
+                        "calendar_code": "NSE_CASH",
+                    },
+                )
+                assert fx_bad_missing.status_code == 422
+
+                eq_bad_meta = client.post(
+                    "/api/v1/instruments",
+                    json={
+                        "symbol": "EQ_BAD_META",
+                        "exchange": "NSE",
+                        "region": "INDIA",
+                        "asset_class": "EQUITY",
+                        "currency": "INR",
+                        "base_currency": "USD",
+                        "quote_currency": "INR",
+                        "tick_size": "0.05",
+                        "lot_size": "1",
+                        "calendar_code": "NSE_CASH",
+                    },
+                )
+                assert eq_bad_meta.status_code == 422
+
+                fx_ok = client.post(
+                    "/api/v1/instruments",
+                    json={
+                        "symbol": "USDINR",
+                        "exchange": "NSE",
+                        "region": "INDIA",
+                        "asset_class": "FX",
+                        "currency": "INR",
+                        "base_currency": "USD",
+                        "quote_currency": "INR",
+                        "tick_size": "0.0025",
+                        "lot_size": "1",
+                        "calendar_code": "NSE_CASH",
+                    },
+                )
+                assert fx_ok.status_code == 201
+                fx_payload = fx_ok.json()["data"]
+                assert fx_payload["base_currency"] == "USD"
+                assert fx_payload["quote_currency"] == "INR"
+
                 # Verify live trading kill switch remains permanently false
                 health_resp = client.get("/api/v1/health")
                 assert health_resp.status_code == 200

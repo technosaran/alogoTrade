@@ -41,6 +41,8 @@ export interface InstrumentItem {
   region: string;
   asset_class: string;
   currency: string;
+  base_currency?: string | null;
+  quote_currency?: string | null;
   tick_size: string;
   lot_size: string;
   calendar_code: string;

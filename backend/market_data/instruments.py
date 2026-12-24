@@ -35,6 +35,8 @@ class InstrumentService:
         timezone: str | None = None,
         isin: str | None = None,
         segment: str = "CASH",
+        base_currency: str | None = None,
+        quote_currency: str | None = None,
     ) -> InstrumentModel:
         """Validate and persist a new instrument in the master registry."""
         clean_symbol = symbol.strip().upper()
@@ -46,6 +48,36 @@ class InstrumentService:
             raise DomainValidationError("Instrument currency must be a 3-letter ISO-4217 code.")
         if tick_size <= ZERO or lot_size <= ZERO:
             raise DomainValidationError("tick_size and lot_size must be strictly positive.")
+
+        norm_base: str | None = None
+        norm_quote: str | None = None
+        if asset_class == AssetClass.FX:
+            if not base_currency or not quote_currency:
+                raise DomainValidationError(
+                    "FX instruments must specify explicit base_currency and quote_currency."
+                )
+            norm_base = base_currency.strip().upper()
+            norm_quote = quote_currency.strip().upper()
+            if (
+                len(norm_base) != 3
+                or not norm_base.isalpha()
+                or len(norm_quote) != 3
+                or not norm_quote.isalpha()
+            ):
+                raise DomainValidationError(
+                    "FX base_currency and quote_currency must be 3-letter ISO-4217 codes."
+                )
+            if norm_base == norm_quote:
+                raise DomainValidationError("FX base_currency and quote_currency must differ.")
+            if norm_quote != clean_currency:
+                raise DomainValidationError(
+                    f"FX instrument settlement currency '{clean_currency}' must match "
+                    f"quote_currency '{norm_quote}'."
+                )
+        elif base_currency is not None or quote_currency is not None:
+            raise DomainValidationError(
+                "base_currency and quote_currency are valid only for AssetClass.FX instruments."
+            )
 
         cal = self._calendars.get_calendar(session, calendar_code)
         resolved_tz = timezone.strip() if timezone else cal.timezone
@@ -64,6 +96,8 @@ class InstrumentService:
             region=region.value,
             asset_class=asset_class.value,
             currency=clean_currency,
+            base_currency=norm_base,
+            quote_currency=norm_quote,
             tick_size=tick_size,
             lot_size=lot_size,
             calendar_code=cal.code,
@@ -158,4 +192,6 @@ class InstrumentService:
             isin=model.isin,
             segment=model.segment,
             is_active=model.is_active,
+            base_currency=model.base_currency,
+            quote_currency=model.quote_currency,
         )

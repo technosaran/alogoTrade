@@ -41,6 +41,8 @@ def register_instrument(
         timezone=body.timezone,
         isin=body.isin,
         segment=body.segment,
+        base_currency=body.base_currency,
+        quote_currency=body.quote_currency,
     )
     AuditService().record(
         session,

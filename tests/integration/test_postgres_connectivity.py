@@ -687,7 +687,9 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                 audit_service=p5_audit,
             )
 
-        # Verify 0010 -> 0009 -> 0008 -> 0007 -> 0006 -> ... downgrade & re-upgrade
+        # Verify 0011 -> 0010 -> 0009 -> 0008 -> 0007 -> 0006 -> ... downgrade & re-upgrade
+        command.downgrade(alembic_cfg, "0010_phase5_quant_research")
+        command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "0009_phase3_remediation")
         command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "0008_phase3_paper_trading")
@@ -902,3 +904,211 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                         )
     finally:
         manager.dispose()
+
+
+def test_postgres_real_advisory_lock_concurrent_job_admission() -> None:
+    """Prove real PostgreSQL advisory-lock concurrency using separate sessions & ephemeral DB."""
+    explicit_test_url = resolve_safe_test_database_url()
+    if explicit_test_url is None:
+        if os.environ.get("REQUIRE_POSTGRES_TESTS") == "1":
+            pytest.fail("TEST_DATABASE_URL is not configured but REQUIRE_POSTGRES_TESTS=1")
+        pytest.skip("Set explicit TEST_DATABASE_URL to run PostgreSQL concurrency tests.")
+
+    alembic_cfg = Config("alembic.ini")
+    with isolated_test_database(explicit_test_url) as iso_db:
+        safe_url = iso_db.url
+        alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
+        command.upgrade(alembic_cfg, "head")
+
+        settings = Settings(_env_file=None, DATABASE_URL=safe_url, TRADING_MODE="paper")
+        manager = DatabaseManager(settings)
+        try:
+            factory = manager.get_session_factory()
+            audit = AuditService()
+
+            from concurrent.futures import ThreadPoolExecutor as _Pool
+            import threading as _th
+
+            from backend.core.exceptions import ConflictError as _Conflict
+            from backend.research.job_runner import _RESEARCH_ADMISSION_LOCK_KEY
+            from backend.storage.models.phase5_research import ResearchExperimentModel
+
+            # 1. Verify empty table simultaneous barrier (limit=2, 6 threads -> strictly 2 succeed)
+            barrier_empty = _th.Barrier(6)
+
+            def _submit(idx: int, idemp: str | None = None, limit: int = 2) -> str:
+                barrier_empty.wait(timeout=10.0)
+                try:
+                    eid, _ = create_or_get_pending_experiment(
+                        factory=factory,
+                        fallback_session=None,
+                        experiment_type="OPTIMIZATION",
+                        name=f"PG-Real-Burst-{idx}",
+                        strategy_id="sma_crossover",
+                        strategy_version="1.0.0",
+                        dataset_id=None,
+                        dataset_version=None,
+                        dataset_checksum_sha256=None,
+                        timeframe="1d",
+                        random_seed=idx,
+                        config_json={},
+                        assumptions_json={},
+                        warnings_json=[],
+                        progress_total=4,
+                        max_concurrent_jobs=limit,
+                        idempotency_key=idemp,
+                        request_id=f"pg-real-{idx}",
+                        audit_service=audit,
+                    )
+                    return f"OK:{eid}"
+                except _Conflict:
+                    return "CONFLICT"
+
+            with _Pool(max_workers=6) as pool:
+                empty_res = list(pool.map(_submit, range(6)))
+            assert sum(1 for r in empty_res if r.startswith("OK:")) == 2
+            assert sum(1 for r in empty_res if r == "CONFLICT") == 4
+
+            with factory() as chk_sess:
+                active_cnt = chk_sess.execute(
+                    text(
+                        "SELECT COUNT(*) FROM research_experiments "
+                        "WHERE status IN ('PENDING', 'RUNNING', 'CANCEL_REQUESTED')"
+                    )
+                ).scalar_one()
+                assert active_cnt == 2
+
+            # 2. Limit already reached -> rollback releases advisory lock immediately
+            with pytest.raises(_Conflict):
+                create_or_get_pending_experiment(
+                    factory=factory,
+                    fallback_session=None,
+                    experiment_type="OPTIMIZATION",
+                    name="PG-Limit-Reached",
+                    strategy_id="sma_crossover",
+                    strategy_version="1.0.0",
+                    dataset_id=None,
+                    dataset_version=None,
+                    dataset_checksum_sha256=None,
+                    timeframe="1d",
+                    random_seed=1,
+                    config_json={},
+                    assumptions_json={},
+                    warnings_json=[],
+                    progress_total=4,
+                    max_concurrent_jobs=2,
+                    idempotency_key=None,
+                    request_id="pg-reached",
+                    audit_service=audit,
+                )
+
+            # Free 1 slot -> verify exactly 1 slot remains under concurrent barrier
+            with factory() as upd_sess:
+                first_row = upd_sess.query(ResearchExperimentModel).first()
+                assert first_row is not None
+                first_row.status = "COMPLETED"
+                upd_sess.commit()
+
+            barrier_one = _th.Barrier(4)
+
+            def _submit_one(idx: int) -> str:
+                barrier_one.wait(timeout=10.0)
+                try:
+                    eid, _ = create_or_get_pending_experiment(
+                        factory=factory,
+                        fallback_session=None,
+                        experiment_type="OPTIMIZATION",
+                        name=f"PG-OneSlot-{idx}",
+                        strategy_id="sma_crossover",
+                        strategy_version="1.0.0",
+                        dataset_id=None,
+                        dataset_version=None,
+                        dataset_checksum_sha256=None,
+                        timeframe="1d",
+                        random_seed=idx,
+                        config_json={},
+                        assumptions_json={},
+                        warnings_json=[],
+                        progress_total=4,
+                        max_concurrent_jobs=2,
+                        idempotency_key=None,
+                        request_id=f"pg-oneslot-{idx}",
+                        audit_service=audit,
+                    )
+                    return f"OK:{eid}"
+                except _Conflict:
+                    return "CONFLICT"
+
+            with _Pool(max_workers=4) as pool:
+                one_res = list(pool.map(_submit_one, range(4)))
+            assert sum(1 for r in one_res if r.startswith("OK:")) == 1
+            assert sum(1 for r in one_res if r == "CONFLICT") == 3
+
+            # 3. Verify explicit advisory lock serialization & rollback release across 2 connections
+            with factory() as locker_sess, factory() as other_sess:
+                locker_sess.execute(
+                    text("SELECT pg_advisory_xact_lock(:k)"),
+                    {"k": _RESEARCH_ADMISSION_LOCK_KEY},
+                )
+                lock_row_cnt = locker_sess.execute(
+                    text(
+                        "SELECT COUNT(*) FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND objid = :k AND granted = true"
+                    ),
+                    {"k": _RESEARCH_ADMISSION_LOCK_KEY},
+                ).scalar_one()
+                assert lock_row_cnt >= 1
+                acquired_while_held = other_sess.execute(
+                    text("SELECT pg_try_advisory_xact_lock(:k)"),
+                    {"k": _RESEARCH_ADMISSION_LOCK_KEY},
+                ).scalar_one()
+                assert acquired_while_held is False
+                other_sess.rollback()
+                locker_sess.rollback()
+                acquired_after_rollback = other_sess.execute(
+                    text("SELECT pg_try_advisory_xact_lock(:k)"),
+                    {"k": _RESEARCH_ADMISSION_LOCK_KEY},
+                ).scalar_one()
+                assert acquired_after_rollback is True
+                other_sess.rollback()
+
+            # 4. Recover all active jobs, then verify simultaneous identical idempotency keys
+            recover_abandoned_experiments(
+                factory=factory,
+                fallback_session=None,
+                request_id="pg-recover-all",
+                audit_service=audit,
+            )
+
+            barrier_idemp = _th.Barrier(5)
+
+            def _submit_idemp(idx: int) -> str:
+                barrier_idemp.wait(timeout=10.0)
+                eid, _ = create_or_get_pending_experiment(
+                    factory=factory,
+                    fallback_session=None,
+                    experiment_type="WALK_FORWARD",
+                    name="PG-Concurrent-Idemp",
+                    strategy_id="sma_crossover",
+                    strategy_version="1.0.0",
+                    dataset_id=None,
+                    dataset_version=None,
+                    dataset_checksum_sha256=None,
+                    timeframe="1d",
+                    random_seed=idx,
+                    config_json={},
+                    assumptions_json={},
+                    warnings_json=[],
+                    progress_total=3,
+                    max_concurrent_jobs=2,
+                    idempotency_key="pg-isolated-idemp-key",
+                    request_id=f"pg-idemp-isolated-{idx}",
+                    audit_service=audit,
+                )
+                return str(eid)
+
+            with _Pool(max_workers=5) as pool:
+                idemp_ids = list(pool.map(_submit_idemp, range(5)))
+            assert len(set(idemp_ids)) == 1
+        finally:
+            manager.dispose()

@@ -692,11 +692,40 @@ def test_portfolio_timeframe_calendar_currency_alignment_and_annualization(
 def test_portfolio_persisted_fx_dataset_conversion_and_validation(
     file_db: tuple[sessionmaker[Session], Session],
 ) -> None:
-    """Verify explicit AssetClass.FX conversion works and invalid FX inputs fail closed."""
+    """Verify explicit FX base/quote direction validation across all failure & multi-ccy cases."""
     _, sess = file_db
     ds_svc = HistoricalDatasetService()
     bt_engine = BacktestingEngine(settings=_settings())
     port_svc = PortfolioResearchService(settings=_settings())
+    inst_svc = InstrumentService()
+
+    # Registration validations for explicit FX metadata
+    with pytest.raises(DomainValidationError, match="base_currency and quote_currency"):
+        inst_svc.register_instrument(
+            sess,
+            symbol="BAD_NO_META",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.FX,
+            currency="INR",
+            tick_size=Decimal("0.0025"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+        )
+    with pytest.raises(DomainValidationError, match="AssetClass.FX"):
+        inst_svc.register_instrument(
+            sess,
+            symbol="BAD_EQ_META",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            base_currency="USD",
+            quote_currency="INR",
+        )
 
     inr_inst = _reg_inst(
         sess,
@@ -706,7 +735,6 @@ def test_portfolio_persisted_fx_dataset_conversion_and_validation(
         currency="INR",
         calendar_code="NSE_CASH",
     )
-    # Cross-currency USD sleeve traded under compatible NSE_CASH calendar
     usd_inst = _reg_inst(
         sess,
         symbol="USD_GDR",
@@ -715,17 +743,88 @@ def test_portfolio_persisted_fx_dataset_conversion_and_validation(
         currency="USD",
         calendar_code="NSE_CASH",
     )
-    fx_usdinr = InstrumentService().register_instrument(
+    eur_inst = _reg_inst(
+        sess,
+        symbol="EUR_GDR",
+        exchange="NSE",
+        region=MarketRegion.GLOBAL,
+        currency="EUR",
+        calendar_code="NSE_CASH",
+    )
+
+    # Valid USD->INR pair & EUR->INR pair
+    fx_usdinr = inst_svc.register_instrument(
         sess,
         symbol="USDINR",
         exchange="NSE",
         region=MarketRegion.INDIA,
         asset_class=AssetClass.FX,
         currency="INR",
+        base_currency="USD",
+        quote_currency="INR",
         tick_size=Decimal("0.0025"),
         lot_size=Decimal("1"),
         calendar_code="NSE_CASH",
     )
+    fx_eurinr = inst_svc.register_instrument(
+        sess,
+        symbol="EURINR",
+        exchange="NSE",
+        region=MarketRegion.INDIA,
+        asset_class=AssetClass.FX,
+        currency="INR",
+        base_currency="EUR",
+        quote_currency="INR",
+        tick_size=Decimal("0.0025"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+    )
+    # Reversed INR->USD pair (deceptively named symbol to prove symbol strings are NEVER trusted)
+    fx_inrusd_reversed = inst_svc.register_instrument(
+        sess,
+        symbol="USDINR_MISLEADING",
+        exchange="NSE",
+        region=MarketRegion.INDIA,
+        asset_class=AssetClass.FX,
+        currency="USD",
+        base_currency="INR",
+        quote_currency="USD",
+        tick_size=Decimal("0.0001"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+    )
+    # Wrong quote currency pair USD->GBP
+    fx_usdgbp = inst_svc.register_instrument(
+        sess,
+        symbol="USDGBP",
+        exchange="NSE",
+        region=MarketRegion.GLOBAL,
+        asset_class=AssetClass.FX,
+        currency="GBP",
+        base_currency="USD",
+        quote_currency="GBP",
+        tick_size=Decimal("0.0001"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+    )
+    # Legacy FX instrument lacking base/quote metadata (insert via ORM to simulate pre-0011 row)
+    fx_missing_meta = InstrumentModel(
+        symbol="USDINR_LEGACY",
+        exchange="NSE",
+        region="INDIA",
+        asset_class="FX",
+        currency="INR",
+        base_currency=None,
+        quote_currency=None,
+        tick_size=Decimal("0.0025"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+        timezone="Asia/Kolkata",
+        segment="CASH",
+        is_active=True,
+    )
+    sess.add(fx_missing_meta)
+    sess.flush()
 
     csv_inr = _synthetic_open_bars_csv(
         sess, calendar_code="NSE_CASH", tz_name="Asia/Kolkata", timeframe="1d", num_bars=45
@@ -738,7 +837,16 @@ def test_portfolio_persisted_fx_dataset_conversion_and_validation(
         num_bars=45,
         shift_phase=2,
     )
-    csv_fx = _synthetic_open_bars_csv(
+    csv_eur = _synthetic_open_bars_csv(
+        sess,
+        calendar_code="NSE_CASH",
+        tz_name="Asia/Kolkata",
+        timeframe="1d",
+        num_bars=45,
+        amplitude=Decimal("5"),
+        shift_phase=4,
+    )
+    csv_fx_a = _synthetic_open_bars_csv(
         sess,
         calendar_code="NSE_CASH",
         tz_name="Asia/Kolkata",
@@ -746,6 +854,15 @@ def test_portfolio_persisted_fx_dataset_conversion_and_validation(
         num_bars=45,
         amplitude=Decimal("0.5"),
         shift_phase=1,
+    )
+    csv_fx_b = _synthetic_open_bars_csv(
+        sess,
+        calendar_code="NSE_CASH",
+        tz_name="Asia/Kolkata",
+        timeframe="1d",
+        num_bars=45,
+        amplitude=Decimal("0.7"),
+        shift_phase=3,
     )
 
     ds_inr = ds_svc.import_csv_dataset(
@@ -762,15 +879,55 @@ def test_portfolio_persisted_fx_dataset_conversion_and_validation(
         timeframe="1d",
         csv_text=csv_usd,
         source="synthetic_fx_test",
-        license_note="Synthetic USD sleeve fixture.",
+        license_note="Synthetic USD equity fixture.",
     )
-    ds_fx = ds_svc.import_csv_dataset(
+    ds_eur = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=eur_inst.id,
+        timeframe="1d",
+        csv_text=csv_eur,
+        source="synthetic_fx_test",
+        license_note="Synthetic EUR equity fixture.",
+    )
+    ds_usdinr = ds_svc.import_csv_dataset(
         sess,
         instrument_id=fx_usdinr.id,
         timeframe="1d",
-        csv_text=csv_fx,
+        csv_text=csv_fx_a,
         source="synthetic_fx_test",
         license_note="Synthetic USDINR FX fixture.",
+    )
+    ds_eurinr = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=fx_eurinr.id,
+        timeframe="1d",
+        csv_text=csv_fx_b,
+        source="synthetic_fx_test",
+        license_note="Synthetic EURINR FX fixture.",
+    )
+    ds_rev = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=fx_inrusd_reversed.id,
+        timeframe="1d",
+        csv_text=csv_fx_a,
+        source="synthetic_fx_test",
+        license_note="Synthetic reversed FX fixture.",
+    )
+    ds_usdgbp = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=fx_usdgbp.id,
+        timeframe="1d",
+        csv_text=csv_fx_a,
+        source="synthetic_fx_test",
+        license_note="Synthetic wrong quote FX fixture.",
+    )
+    ds_missing = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=fx_missing_meta.id,
+        timeframe="1d",
+        csv_text=csv_fx_a,
+        source="synthetic_fx_test",
+        license_note="Synthetic missing metadata FX fixture.",
     )
     sess.commit()
 
@@ -788,25 +945,124 @@ def test_portfolio_persisted_fx_dataset_conversion_and_validation(
         strategy_params={"fast_period": 2, "slow_period": 6},
         initial_capital=Decimal("100000"),
     )
+    from datetime import date as _date
+
+    from backend.storage.models.orders_and_audit import FeeScheduleModel
+
+    sess.add(
+        FeeScheduleModel(
+            schedule_code="EU_GLOBAL_EQ_EST_2026",
+            name="Test EUR Equity Schedule",
+            region="GLOBAL",
+            exchange="NSE",
+            segment="CASH",
+            currency="EUR",
+            effective_from=_date(2026, 1, 1),
+            effective_to=None,
+            is_estimate=True,
+            commission_bps=Decimal("1"),
+            commission_flat=Decimal("0"),
+            min_commission=Decimal("1.00"),
+            stt_buy_bps=Decimal("0"),
+            stt_sell_bps=Decimal("0"),
+            exchange_txn_bps=Decimal("0"),
+            sebi_turnover_bps=Decimal("0"),
+            stamp_duty_buy_bps=Decimal("0"),
+            gst_on_charges_bps=Decimal("0"),
+            sec_sell_bps=Decimal("0"),
+            notes="Test EUR fee schedule",
+        )
+    )
+    sess.flush()
+
+    bt_eur = bt_engine.run_backtest(
+        sess,
+        dataset_id=ds_eur.dataset.id,
+        strategy_id="rsi_threshold",
+        strategy_params={"rsi_period": 4, "oversold": "45", "overbought": "55"},
+        initial_capital=Decimal("100000"),
+    )
     sess.commit()
 
-    # Valid explicit FX conversion succeeds with provenance persisted
-    _, pr_fx = port_svc.run_portfolio_research(
+    # 1. Valid USD->INR conversion
+    exp_fx, pr_fx = port_svc.run_portfolio_research(
         sess,
-        name="FX-Converted-INR",
+        name="FX-Valid-USD-INR",
         backtest_run_ids=[bt_inr.id, bt_usd.id],
         target_currency="INR",
-        fx_dataset_by_currency={"USD": ds_fx.dataset.id},
+        fx_dataset_by_currency={"USD": ds_usdinr.dataset.id},
         optimization_method="MIN_VARIANCE",
         min_weight=Decimal("0.20"),
         max_weight=Decimal("0.80"),
     )
     assert pr_fx.constraints_json["currency"] == "INR"
     assert pr_fx.constraints_json["fx_conversion_policy"] == "PERSISTED_FX_DATASETS_TO_INR"
-    assert len(pr_fx.constraints_json["fx_datasets_used"]) == 1  # type: ignore[arg-type]
-    assert sum(Decimal(v) for v in pr_fx.weights_json.values()) == Decimal("1.00000000")
+    fx_used = pr_fx.constraints_json["fx_datasets_used"]
+    assert len(fx_used) == 1  # type: ignore[arg-type]
+    assert fx_used[0]["fx_pair"] == "USD/INR"  # type: ignore[index]
+    assert fx_used[0]["conversion_direction"] == "USD->INR"  # type: ignore[index]
+    assert exp_fx.assumptions_json["fx_datasets_used"] == fx_used
 
-    # Passing a non-FX equity dataset as FX rate fails closed
+    # 2. Reversed INR/USD pair MUST fail closed (even with misleading symbol)
+    with pytest.raises(DomainValidationError, match="Reversed FX currency pair"):
+        port_svc.run_portfolio_research(
+            sess,
+            name="FX-Reversed-Reject",
+            backtest_run_ids=[bt_inr.id, bt_usd.id],
+            target_currency="INR",
+            fx_dataset_by_currency={"USD": ds_rev.dataset.id},
+        )
+
+    # 3. Incorrect base currency (EUR/INR supplied for USD->INR) fails closed
+    with pytest.raises(DomainValidationError, match="Incorrect FX base currency"):
+        port_svc.run_portfolio_research(
+            sess,
+            name="FX-WrongBase-Reject",
+            backtest_run_ids=[bt_inr.id, bt_usd.id],
+            target_currency="INR",
+            fx_dataset_by_currency={"USD": ds_eurinr.dataset.id},
+        )
+
+    # 4. Incorrect quote currency (USD/GBP supplied for USD->INR) fails closed
+    with pytest.raises(DomainValidationError, match="Incorrect FX quote currency"):
+        port_svc.run_portfolio_research(
+            sess,
+            name="FX-WrongQuote-Reject",
+            backtest_run_ids=[bt_inr.id, bt_usd.id],
+            target_currency="INR",
+            fx_dataset_by_currency={"USD": ds_usdgbp.dataset.id},
+        )
+
+    # 5. Legacy FX metadata missing base/quote MUST fail closed (never infer from symbol)
+    with pytest.raises(DomainValidationError, match="lacks explicit base_currency/quote_currency"):
+        port_svc.run_portfolio_research(
+            sess,
+            name="FX-MissingMeta-Reject",
+            backtest_run_ids=[bt_inr.id, bt_usd.id],
+            target_currency="INR",
+            fx_dataset_by_currency={"USD": ds_missing.dataset.id},
+        )
+
+    # 6. Multiple source currencies (INR + USD + EUR -> INR) via separate FX datasets
+    _, pr_multi_fx = port_svc.run_portfolio_research(
+        sess,
+        name="FX-MultiSource-USD-EUR-to-INR",
+        backtest_run_ids=[bt_inr.id, bt_usd.id, bt_eur.id],
+        target_currency="INR",
+        fx_dataset_by_currency={"USD": ds_usdinr.dataset.id, "EUR": ds_eurinr.dataset.id},
+        optimization_method="RISK_PARITY",
+        min_weight=Decimal("0.15"),
+        max_weight=Decimal("0.60"),
+    )
+    used_multi = pr_multi_fx.constraints_json["fx_datasets_used"]
+    assert isinstance(used_multi, list)
+    assert {entry["conversion_direction"] for entry in used_multi} == {
+        "USD->INR",
+        "EUR->INR",
+    }
+    assert sum(Decimal(v) for v in pr_multi_fx.weights_json.values()) == Decimal("1.00000000")
+
+    # Non-FX instrument also still rejected
     with pytest.raises(DomainValidationError, match="non-FX instrument"):
         port_svc.run_portfolio_research(
             sess,
@@ -814,14 +1070,4 @@ def test_portfolio_persisted_fx_dataset_conversion_and_validation(
             backtest_run_ids=[bt_inr.id, bt_usd.id],
             target_currency="INR",
             fx_dataset_by_currency={"USD": ds_inr.dataset.id},
-        )
-
-    # Missing mapping for non-base currency fails closed cleanly
-    with pytest.raises(DomainValidationError, match="missing FX conversion dataset"):
-        port_svc.run_portfolio_research(
-            sess,
-            name="FX-MissingKey-Reject",
-            backtest_run_ids=[bt_inr.id, bt_usd.id],
-            target_currency="USD",
-            fx_dataset_by_currency={"EUR": ds_fx.dataset.id},
         )
