@@ -31,7 +31,11 @@ from backend.market_data.providers.csv_provider import CsvMarketDataProvider
 from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.database import DatabaseManager, check_database_connection
-from tests.integration.db_safety import isolated_test_database, resolve_safe_test_database_url
+from tests.integration.db_safety import (
+    UnsafeTestDatabaseError,
+    isolated_test_database,
+    resolve_safe_test_database_url,
+)
 
 
 def test_alembic_offline_sql_generation() -> None:
@@ -581,6 +585,14 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             f"postgresql+psycopg://quant_p41_app:p41_app_pw@"
             f"{parsed_url.hostname or '127.0.0.1'}:{parsed_url.port or 5432}{parsed_url.path}"
         )
+        # Verify isolated_test_database handles real PostgreSQL CREATE DATABASE denial
+        # by falling back strictly to the already-validated dedicated TEST_DATABASE_URL.
+        with isolated_test_database(app_url) as denied_db:
+            assert denied_db.created_ephemeral is False
+            assert denied_db.url == app_url
+        with pytest.raises(UnsafeTestDatabaseError, match="allow_dedicated_fallback=False"):
+            with isolated_test_database(app_url, allow_dedicated_fallback=False):
+                pass
         app_mgr = DatabaseManager(
             Settings(_env_file=None, DATABASE_URL=app_url, TRADING_MODE="paper")
         )
