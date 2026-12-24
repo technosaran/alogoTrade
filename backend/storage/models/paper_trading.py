@@ -15,6 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     event,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -43,6 +44,17 @@ class PaperTradingSessionModel(Base):
             name="paper_session_gap_policy_valid",
         ),
         Index("ix_paper_sessions_account_status", "account_id", "status"),
+        Index(
+            "uq_paper_session_active_strategy_version",
+            "strategy_version_id",
+            unique=True,
+            sqlite_where=text(
+                "strategy_version_id IS NOT NULL AND status IN ('CREATED', 'RUNNING', 'PAUSED')"
+            ),
+            postgresql_where=text(
+                "strategy_version_id IS NOT NULL AND status IN ('CREATED', 'RUNNING', 'PAUSED')"
+            ),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
@@ -58,6 +70,11 @@ class PaperTradingSessionModel(Base):
         nullable=False,
     )
     strategy_id: Mapped[str] = mapped_column(String(64), nullable=False, default="manual-paper")
+    strategy_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     strategy_params: Mapped[dict[str, object]] = mapped_column(
         JSON_VARIANT_TYPE, nullable=False, default=dict
     )

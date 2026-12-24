@@ -96,6 +96,19 @@ class LiveTradingDisabledError(AppError):
         )
 
 
+class AuthorizationError(AppError):
+    """Raised when an operation lacks required reviewer authorization."""
+
+    def __init__(
+        self, message: str = "Reviewer authorization is required for this action."
+    ) -> None:
+        super().__init__(
+            message,
+            code="AUTHORIZATION_REQUIRED",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+
 def _request_context(request: Request) -> tuple[str, str]:
     request_id = getattr(request.state, "request_id", "unknown")
     version = getattr(request.app.state, "app_version", "0.1.0")

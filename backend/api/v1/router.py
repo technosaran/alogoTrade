@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from backend.api.v1.audit import router as audit_router
 from backend.api.v1.calendars import router as calendars_router
+from backend.api.v1.governance import router as governance_router
 from backend.api.v1.instruments import router as instruments_router
 from backend.api.v1.market_data import router as market_data_router
 from backend.api.v1.orders import router as orders_router
@@ -25,4 +26,5 @@ api_v1_router.include_router(orders_router)
 api_v1_router.include_router(paper_trading_router)
 api_v1_router.include_router(research_router)
 api_v1_router.include_router(research_phase5_router)
+api_v1_router.include_router(governance_router)
 api_v1_router.include_router(audit_router)

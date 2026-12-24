@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     PAPER_ALLOW_EOD_FILLS: bool = False
     MAX_CONCURRENT_RESEARCH_JOBS: int = Field(default=2, ge=1, le=8)
     MAX_OPTIMIZATION_TRIALS_CAP: int = Field(default=200, ge=1, le=1000)
+    PROMOTION_REVIEWER_TOKEN: SecretStr | None = Field(default=None)
+    PROMOTION_AUTHORIZED_REVIEWERS: list[str] = Field(default_factory=list)
 
     @field_validator("API_V1_PREFIX")
     @classmethod

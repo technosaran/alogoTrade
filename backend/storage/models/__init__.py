@@ -5,6 +5,12 @@ from backend.storage.models.calendars import (
     CalendarVerificationHistoryModel,
     TradingCalendarModel,
 )
+from backend.storage.models.governance import (
+    PaperDeploymentSnapshotModel,
+    PromotionAuditEventModel,
+    StrategyPromotionModel,
+    StrategyVersionModel,
+)
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.market_data import IngestionRunModel, OhlcvBarModel
 from backend.storage.models.orders_and_audit import (
@@ -66,17 +72,21 @@ __all__ = [
     "OrderFillModel",
     "OrderModel",
     "OrderStateTransitionModel",
+    "PaperDeploymentSnapshotModel",
     "PaperSessionEventModel",
     "PaperTradingSessionModel",
     "PortfolioAccountModel",
     "PortfolioCorporateActionModel",
     "PortfolioResearchRunModel",
     "PositionModel",
+    "PromotionAuditEventModel",
     "ResearchExperimentModel",
     "RiskEvaluationModel",
     "RiskPolicyModel",
     "RobustnessResultModel",
     "StrategyComparisonRunModel",
+    "StrategyPromotionModel",
+    "StrategyVersionModel",
     "TradingCalendarModel",
     "WalkForwardWindowModel",
 ]

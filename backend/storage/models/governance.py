@@ -1,0 +1,504 @@
+"""Phase 5.5 strategy versioning, promotion state machine, human approval, and deployment models."""
+
+from datetime import UTC, datetime
+from decimal import Decimal
+import uuid
+
+from sqlalchemy import (
+    DDL,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    event,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, object_session
+
+from backend.core.exceptions import ConflictError
+from backend.storage.base import Base
+from backend.storage.models.types import BIGINT_PK_TYPE, JSON_VARIANT_TYPE, MONEY_NUMERIC
+
+PROMOTION_STATES: tuple[str, ...] = (
+    "DRAFT",
+    "RESEARCH_VALIDATION_PENDING",
+    "RESEARCH_REJECTED",
+    "ELIGIBLE_FOR_REVIEW",
+    "APPROVED_FOR_PAPER",
+    "PAPER_ACTIVE",
+    "PAPER_PAUSED",
+    "PAPER_REJECTED",
+    "PAPER_ARCHIVED",
+)
+
+PROMOTION_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "DRAFT": frozenset({"RESEARCH_VALIDATION_PENDING", "PAPER_REJECTED", "PAPER_ARCHIVED"}),
+    "RESEARCH_VALIDATION_PENDING": frozenset({"ELIGIBLE_FOR_REVIEW", "RESEARCH_REJECTED"}),
+    "RESEARCH_REJECTED": frozenset({"RESEARCH_VALIDATION_PENDING", "PAPER_ARCHIVED"}),
+    "ELIGIBLE_FOR_REVIEW": frozenset(
+        {"APPROVED_FOR_PAPER", "PAPER_REJECTED", "RESEARCH_VALIDATION_PENDING"}
+    ),
+    "APPROVED_FOR_PAPER": frozenset({"PAPER_ACTIVE", "PAPER_PAUSED", "PAPER_ARCHIVED"}),
+    "PAPER_ACTIVE": frozenset({"PAPER_PAUSED", "PAPER_ARCHIVED"}),
+    "PAPER_PAUSED": frozenset({"PAPER_ACTIVE", "PAPER_ARCHIVED"}),
+    "PAPER_REJECTED": frozenset({"PAPER_ARCHIVED"}),
+    # Reactivating an archived strategy requires fresh validation & fresh human review.
+    "PAPER_ARCHIVED": frozenset({"RESEARCH_VALIDATION_PENDING"}),
+}
+
+
+class StrategyVersionModel(Base):
+    """Immutable versioned strategy snapshot capturing code, parameters, universe, and evidence."""
+
+    __tablename__ = "strategy_versions"
+    __table_args__ = (
+        CheckConstraint("version_number >= 1", name="sv_version_number_positive"),
+        CheckConstraint("slippage_bps >= 0", name="sv_slippage_non_negative"),
+        CheckConstraint(
+            "lifecycle_status IN ('DRAFT', 'RESEARCH_VALIDATION_PENDING', "
+            "'RESEARCH_REJECTED', 'ELIGIBLE_FOR_REVIEW', 'APPROVED_FOR_PAPER', "
+            "'PAPER_ACTIVE', 'PAPER_PAUSED', 'PAPER_REJECTED', 'PAPER_ARCHIVED')",
+            name="sv_lifecycle_status_valid",
+        ),
+        UniqueConstraint("strategy_id", "version_number", name="uq_strategy_version_num"),
+        Index("ix_strategy_versions_strategy_status", "strategy_id", "lifecycle_status"),
+        Index("ix_strategy_versions_created", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    strategy_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version_number: Mapped[int] = mapped_column(Integer(), nullable=False)
+    version_tag: Mapped[str] = mapped_column(String(64), nullable=False)
+    config_hash_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    strategy_source_ref: Mapped[str] = mapped_column(String(256), nullable=False)
+    strategy_code_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    parameters_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    instrument_universe_json: Mapped[list[dict[str, object]]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=list
+    )
+    market_region: Mapped[str] = mapped_column(String(32), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(16), nullable=False)
+    indicator_config_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    entry_rules: Mapped[str] = mapped_column(Text(), nullable=False)
+    exit_rules: Mapped[str] = mapped_column(Text(), nullable=False)
+    position_sizing_rule: Mapped[str] = mapped_column(Text(), nullable=False)
+    risk_constraints_rule: Mapped[str] = mapped_column(Text(), nullable=False)
+    risk_config_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    backtest_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("backtest_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    walk_forward_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    monte_carlo_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    bootstrap_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    overfitting_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    sensitivity_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("historical_datasets.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    dataset_version: Mapped[int] = mapped_column(Integer(), nullable=False)
+    dataset_checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    data_provenance_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    calendar_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    calendar_verification_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    calendar_provenance_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    fee_schedule_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    fee_assumptions_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    slippage_bps: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    execution_assumptions_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    is_locked: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=False)
+    lifecycle_status: Mapped[str] = mapped_column(String(32), nullable=False, default="DRAFT")
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="researcher")
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class StrategyPromotionModel(Base):
+    """Promotion governance record linking StrategyVersion to eligibility, review, and approval."""
+
+    __tablename__ = "strategy_promotions"
+    __table_args__ = (
+        CheckConstraint(
+            "current_state IN ('DRAFT', 'RESEARCH_VALIDATION_PENDING', "
+            "'RESEARCH_REJECTED', 'ELIGIBLE_FOR_REVIEW', 'APPROVED_FOR_PAPER', "
+            "'PAPER_ACTIVE', 'PAPER_PAUSED', 'PAPER_REJECTED', 'PAPER_ARCHIVED')",
+            name="sp_current_state_valid",
+        ),
+        CheckConstraint(
+            "eligibility_status IN ('NOT_EVALUATED', 'ELIGIBLE', 'REVIEW_REQUIRED', 'BLOCKED')",
+            name="sp_eligibility_status_valid",
+        ),
+        UniqueConstraint("strategy_version_id", name="uq_sp_strategy_version"),
+        Index("ix_strategy_promotions_state", "current_state", "updated_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    strategy_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    current_state: Mapped[str] = mapped_column(String(32), nullable=False, default="DRAFT")
+    eligibility_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="NOT_EVALUATED"
+    )
+    eligibility_policy_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    eligibility_report_json: Mapped[dict[str, object] | None] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=True
+    )
+    reviewer_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reviewer_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approval_timestamp: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    approval_decision: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    approval_notes: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    validation_evidence_json: Mapped[dict[str, object] | None] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=True
+    )
+    approved_risk_config_json: Mapped[dict[str, object] | None] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=True
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class PromotionAuditEventModel(Base):
+    """Immutable append-only transition log for research-to-paper promotion governance."""
+
+    __tablename__ = "promotion_audit_events"
+    __table_args__ = (
+        CheckConstraint(
+            "to_state IN ('DRAFT', 'RESEARCH_VALIDATION_PENDING', "
+            "'RESEARCH_REJECTED', 'ELIGIBLE_FOR_REVIEW', 'APPROVED_FOR_PAPER', "
+            "'PAPER_ACTIVE', 'PAPER_PAUSED', 'PAPER_REJECTED', 'PAPER_ARCHIVED')",
+            name="pae_to_state_valid",
+        ),
+        Index("ix_promotion_audit_events_promo_time", "promotion_id", "occurred_at"),
+        Index("ix_promotion_audit_events_sv_time", "strategy_version_id", "occurred_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK_TYPE, primary_key=True, autoincrement=True)
+    promotion_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("strategy_promotions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    strategy_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    from_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    to_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    action: Mapped[str] = mapped_column(String(48), nullable=False)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    evidence_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class PaperDeploymentSnapshotModel(Base):
+    """Immutable deployment snapshot linking an approved strategy version to paper execution."""
+
+    __tablename__ = "paper_deployment_snapshots"
+    __table_args__ = (
+        CheckConstraint("snapshot_version >= 1", name="pds_snapshot_version_positive"),
+        CheckConstraint("starting_paper_capital > 0", name="pds_starting_capital_positive"),
+        CheckConstraint(
+            "deployment_status IN ('APPROVED_READY', 'ACTIVE', 'PAUSED', 'ARCHIVED')",
+            name="pds_deployment_status_valid",
+        ),
+        UniqueConstraint("paper_session_id", name="uq_pds_paper_session"),
+        UniqueConstraint(
+            "strategy_version_id", "snapshot_version", name="uq_pds_sv_snapshot_version"
+        ),
+        Index("ix_pds_strategy_version_status", "strategy_version_id", "deployment_status"),
+        Index("ix_pds_account_status", "account_id", "deployment_status"),
+        Index(
+            "uq_pds_one_live_deployment_per_version",
+            "strategy_version_id",
+            unique=True,
+            sqlite_where=text("deployment_status IN ('APPROVED_READY', 'ACTIVE', 'PAUSED')"),
+            postgresql_where=text("deployment_status IN ('APPROVED_READY', 'ACTIVE', 'PAUSED')"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    snapshot_version: Mapped[int] = mapped_column(Integer(), nullable=False, default=1)
+    strategy_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    promotion_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("strategy_promotions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    paper_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("paper_trading_sessions.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("portfolio_accounts.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    instrument_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("instruments.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    instrument_universe_json: Mapped[list[dict[str, object]]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=list
+    )
+    parameters_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    risk_config_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    starting_paper_capital: Mapped[Decimal] = mapped_column(MONEY_NUMERIC, nullable=False)
+    calendar_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    calendar_verification_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    fee_schedule_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    execution_assumptions_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("historical_datasets.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    dataset_version: Mapped[int] = mapped_column(Integer(), nullable=False)
+    dataset_checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_config_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    snapshot_checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    deployment_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="APPROVED_READY"
+    )
+    approved_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+_IMMUTABLE_SV_COLUMNS: tuple[str, ...] = (
+    "strategy_id",
+    "version_number",
+    "version_tag",
+    "config_hash_sha256",
+    "strategy_source_ref",
+    "strategy_code_version",
+    "parameters_json",
+    "instrument_universe_json",
+    "market_region",
+    "timeframe",
+    "indicator_config_json",
+    "entry_rules",
+    "exit_rules",
+    "position_sizing_rule",
+    "risk_constraints_rule",
+    "risk_config_json",
+    "backtest_run_id",
+    "dataset_id",
+    "dataset_version",
+    "dataset_checksum_sha256",
+    "data_provenance_json",
+    "calendar_code",
+    "calendar_verification_status",
+    "calendar_provenance_json",
+    "fee_schedule_code",
+    "fee_assumptions_json",
+    "slippage_bps",
+    "execution_assumptions_json",
+    "created_by",
+    "created_at",
+)
+
+
+def _guard_strategy_version_immutability(
+    mapper: object, connection: object, target: object
+) -> None:
+    """Block edits to StrategyVersion configuration once locked or created beyond DRAFT."""
+    if not isinstance(target, StrategyVersionModel):
+        return
+    sess = object_session(target)
+    if sess is None:
+        return
+    from sqlalchemy import inspect as sa_inspect
+
+    state = sa_inspect(target)
+    # Core config columns are immutable; only lifecycle_status and is_locked may advance.
+    for col in _IMMUTABLE_SV_COLUMNS:
+        hist = state.attrs[col].history
+        if hist.has_changes():
+            raise ConflictError(
+                f"StrategyVersionModel.{col} is immutable; create a new strategy version."
+            )
+    if state.attrs["is_locked"].history.has_changes():
+        old_locked = (
+            bool(state.attrs["is_locked"].history.deleted[0])
+            if state.attrs["is_locked"].history.deleted
+            else False
+        )
+        if old_locked and not target.is_locked:
+            raise ConflictError("Locked StrategyVersion cannot be unlocked.")
+
+
+def _guard_strategy_version_delete(mapper: object, connection: object, target: object) -> None:
+    raise ConflictError("StrategyVersionModel records cannot be deleted once recorded.")
+
+
+_IMMUTABLE_PDS_COLUMNS: tuple[str, ...] = (
+    "snapshot_version",
+    "strategy_version_id",
+    "promotion_id",
+    "account_id",
+    "instrument_id",
+    "instrument_universe_json",
+    "parameters_json",
+    "risk_config_json",
+    "starting_paper_capital",
+    "calendar_code",
+    "calendar_verification_status",
+    "fee_schedule_code",
+    "execution_assumptions_json",
+    "dataset_id",
+    "dataset_version",
+    "dataset_checksum_sha256",
+    "session_config_json",
+    "snapshot_checksum_sha256",
+    "approved_by",
+    "approved_at",
+    "created_at",
+)
+
+
+def _guard_snapshot_immutability(mapper: object, connection: object, target: object) -> None:
+    if not isinstance(target, PaperDeploymentSnapshotModel):
+        return
+    from sqlalchemy import inspect as sa_inspect
+
+    state = sa_inspect(target)
+    for col in _IMMUTABLE_PDS_COLUMNS:
+        if state.attrs[col].history.has_changes():
+            raise ConflictError(
+                f"PaperDeploymentSnapshotModel.{col} is immutable; create a new snapshot version."
+            )
+
+
+def _guard_snapshot_delete(mapper: object, connection: object, target: object) -> None:
+    raise ConflictError("PaperDeploymentSnapshotModel records cannot be deleted.")
+
+
+def _reject_immutable_promotion_audit(mapper: object, connection: object, target: object) -> None:
+    raise ConflictError(
+        f"{type(target).__name__} records are immutable and cannot be modified or deleted."
+    )
+
+
+event.listen(StrategyVersionModel, "before_update", _guard_strategy_version_immutability)
+event.listen(StrategyVersionModel, "before_delete", _guard_strategy_version_delete)
+event.listen(PaperDeploymentSnapshotModel, "before_update", _guard_snapshot_immutability)
+event.listen(PaperDeploymentSnapshotModel, "before_delete", _guard_snapshot_delete)
+event.listen(PromotionAuditEventModel, "before_update", _reject_immutable_promotion_audit)
+event.listen(PromotionAuditEventModel, "before_delete", _reject_immutable_promotion_audit)
+
+event.listen(
+    PromotionAuditEventModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_promotion_audit_events_no_update "
+        "BEFORE UPDATE ON promotion_audit_events "
+        "BEGIN SELECT RAISE(ABORT, 'promotion_audit_events records are immutable'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    PromotionAuditEventModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_promotion_audit_events_no_delete "
+        "BEFORE DELETE ON promotion_audit_events "
+        "BEGIN SELECT RAISE(ABORT, 'promotion_audit_events records are immutable'); END;"
+    ).execute_if(dialect="sqlite"),
+)

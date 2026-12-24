@@ -340,6 +340,55 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                 conn2.commit()
             conn2.rollback()
 
+            # Phase 5.5 PostgreSQL verification: immutable promotion audit & deployment guards
+            from backend.governance.eligibility import EligibilityPolicyConfig
+            from backend.governance.service import PromotionGovernanceService
+
+            with manager.get_session_factory()() as pg_gov_sess:
+                gov_svc = PromotionGovernanceService(settings=settings)
+                pg_sv, pg_promo = gov_svc.create_strategy_version(
+                    pg_gov_sess,
+                    backtest_run_id=bt_run.id,
+                    created_by="pg-researcher",
+                )
+                gov_svc.evaluate_eligibility(
+                    pg_gov_sess,
+                    pg_promo.id,
+                    policy=EligibilityPolicyConfig(
+                        require_walk_forward=False,
+                        require_verified_calendar=False,
+                        min_sample_bars=5,
+                        min_trades_count=0,
+                    ),
+                    actor="pg-researcher",
+                )
+                pg_promo_app, pg_snap = gov_svc.review_promotion(
+                    pg_gov_sess,
+                    pg_promo.id,
+                    decision="APPROVED",
+                    reviewer_id="pg-pm",
+                    reviewer_role="PORTFOLIO_MANAGER",
+                    account_id=acct_id,
+                    starting_paper_capital=Decimal("50000.00"),
+                    approval_notes="PG integration test governance approval.",
+                    override_warnings=True,
+                )
+                assert pg_snap is not None and pg_promo_app.current_state == "APPROVED_FOR_PAPER"
+                pg_snap_act, pg_ps = gov_svc.activate_paper_deployment(
+                    pg_gov_sess, pg_snap.id, actor="pg-operator"
+                )
+                assert pg_ps.status == "RUNNING" and pg_snap_act.deployment_status == "ACTIVE"
+                pg_gov_sess.commit()
+
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("UPDATE promotion_audit_events SET reason = 'tampered'"))
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("DELETE FROM promotion_audit_events"))
+                conn2.commit()
+            conn2.rollback()
+
         # Verify transaction rollback leaves calendar/history untouched on failed import
         with manager.get_session_factory()() as rb_sess:
             before_cal = MarketCalendarService().get_calendar(rb_sess, "NSE_CASH")
