@@ -177,3 +177,158 @@ export function ComparisonEquityChart({
     </div>
   );
 }
+
+export function WalkForwardWindowChart({
+  windows,
+}: {
+  windows: Array<{ window_index: number; val_return_pct: number | null; oos_return_pct: number | null }>;
+}) {
+  if (windows.length === 0) {
+    return (
+      <div className="flex h-36 items-center justify-center rounded-md border border-dashed border-border text-xs text-muted-foreground">
+        Run walk-forward validation to inspect IS vs OOS window returns.
+      </div>
+    );
+  }
+  const allVals = windows
+    .flatMap((w) => [w.val_return_pct ?? 0, w.oos_return_pct ?? 0])
+    .concat([0]);
+  const maxAbs = Math.max(1, ...allVals.map((v) => Math.abs(v)));
+  const zeroY = 85;
+  const scale = 65 / maxAbs;
+  const colW = Math.max(36, Math.floor(600 / windows.length));
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-4 text-xs text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2.5 w-2.5 rounded-sm bg-blue-500" /> Validation Return %
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-500" /> Out-of-Sample Return %
+        </span>
+      </div>
+      <svg
+        viewBox="0 0 640 175"
+        role="img"
+        aria-label="Walk-Forward Validation vs Out-of-Sample Returns"
+        className="h-44 w-full rounded-md border border-border bg-muted/20"
+      >
+        <line x1="16" y1={zeroY} x2="624" y2={zeroY} stroke="#64748b" strokeDasharray="3,3" />
+        {windows.map((w, idx) => {
+          const xBase = 24 + idx * colW;
+          const vVal = w.val_return_pct ?? 0;
+          const oVal = w.oos_return_pct ?? 0;
+          const vH = Math.abs(vVal) * scale;
+          const oH = Math.abs(oVal) * scale;
+          const vY = vVal >= 0 ? zeroY - vH : zeroY;
+          const oY = oVal >= 0 ? zeroY - oH : zeroY;
+          return (
+            <g key={w.window_index}>
+              <rect x={xBase} y={vY} width="12" height={Math.max(2, vH)} fill="#3b82f6" />
+              <rect x={xBase + 15} y={oY} width="12" height={Math.max(2, oH)} fill="#10b981" />
+              <text x={xBase + 6} y="166" fontSize="10" fill="#94a3b8">
+                W{w.window_index}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+export function SensitivityBarChart({
+  points,
+  parameterName,
+}: {
+  points: Array<{ label: string; score: number | null; is_baseline?: boolean }>;
+  parameterName: string;
+}) {
+  if (points.length === 0) {
+    return null;
+  }
+  const numericScores = points.map((p) => p.score ?? 0);
+  const maxAbs = Math.max(1, ...numericScores.map((s) => Math.abs(s)));
+  const zeroY = 80;
+  const scale = 60 / maxAbs;
+  const stepX = Math.max(40, Math.floor(580 / points.length));
+
+  return (
+    <svg
+      viewBox="0 0 640 165"
+      role="img"
+      aria-label={`Sensitivity Curve for ${parameterName}`}
+      className="h-40 w-full rounded-md border border-border bg-muted/20"
+    >
+      <line x1="16" y1={zeroY} x2="624" y2={zeroY} stroke="#64748b" strokeDasharray="3,3" />
+      {points.map((pt, idx) => {
+        const val = pt.score ?? 0;
+        const h = Math.abs(val) * scale;
+        const y = val >= 0 ? zeroY - h : zeroY;
+        const x = 28 + idx * stepX;
+        const fill = pt.is_baseline ? "#f59e0b" : val >= 0 ? "#10b981" : "#ef4444";
+        return (
+          <g key={`${pt.label}-${idx}`}>
+            <rect x={x} y={y} width="22" height={Math.max(2, h)} fill={fill} rx="2" />
+            <text x={x + 2} y="156" fontSize="10" fill="#94a3b8">
+              {pt.label}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+export function CorrelationHeatmap({
+  matrix,
+}: {
+  matrix: Record<string, Record<string, string>>;
+}) {
+  const labels = Object.keys(matrix);
+  if (labels.length === 0) return null;
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full border-collapse text-xs">
+        <thead>
+          <tr>
+            <th className="border border-border p-1.5 text-left text-muted-foreground">Sleeve</th>
+            {labels.map((lbl) => (
+              <th key={lbl} className="border border-border p-1.5 font-mono text-muted-foreground">
+                {lbl.slice(0, 14)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {labels.map((rowLbl) => (
+            <tr key={rowLbl}>
+              <td className="border border-border p-1.5 font-mono font-medium">
+                {rowLbl.slice(0, 18)}
+              </td>
+              {labels.map((colLbl) => {
+                const raw = Number(matrix[rowLbl]?.[colLbl] ?? "0");
+                const alpha = Math.min(0.45, Math.abs(raw) * 0.45);
+                const bg =
+                  raw >= 0
+                    ? `rgba(16, 185, 129, ${alpha.toFixed(2)})`
+                    : `rgba(239, 68, 68, ${alpha.toFixed(2)})`;
+                return (
+                  <td
+                    key={colLbl}
+                    className="border border-border p-1.5 text-center font-mono"
+                    style={{ backgroundColor: bg }}
+                  >
+                    {matrix[rowLbl]?.[colLbl] ?? "0.00"}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}

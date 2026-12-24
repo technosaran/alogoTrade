@@ -421,3 +421,291 @@ export function compareBacktests(
     body: { run_ids: runIds },
   });
 }
+
+// --- Phase 5 Quantitative Research & Strategy Optimization API ---
+
+export interface ResearchExperimentItem {
+  id: string;
+  experiment_type: string;
+  name: string;
+  status: string;
+  strategy_id: string | null;
+  strategy_version: string | null;
+  dataset_id: string | null;
+  dataset_version: number | null;
+  dataset_checksum_sha256: string | null;
+  timeframe: string | null;
+  random_seed: number | null;
+  config: Record<string, unknown>;
+  assumptions: Record<string, unknown>;
+  summary: Record<string, unknown> | null;
+  warnings: string[];
+  error_message: string | null;
+  cancel_requested: boolean;
+  progress_completed: number;
+  progress_total: number;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface WalkForwardWindowItem {
+  window_index: number;
+  window_mode: string;
+  train_start: string;
+  train_end: string;
+  val_start: string;
+  val_end: string;
+  oos_start: string;
+  oos_end: string;
+  purge_bars: number;
+  embargo_bars: number;
+  warmup_bars: number;
+  selected_params: Record<string, unknown>;
+  selection_objective: string;
+  train_metrics: Record<string, unknown>;
+  val_metrics: Record<string, unknown>;
+  oos_metrics: Record<string, unknown>;
+  oos_initial_equity: string;
+  oos_final_equity: string;
+  oos_net_return_pct: string | null;
+  oos_trades_count: number;
+  insufficient_data: boolean;
+  status: string;
+}
+
+export interface WalkForwardRunResult {
+  experiment: ResearchExperimentItem;
+  windows: WalkForwardWindowItem[];
+}
+
+export interface OptimizationTrialItem {
+  trial_index: number;
+  params: Record<string, unknown>;
+  params_hash: string;
+  status: string;
+  train_score: string | null;
+  val_score: string | null;
+  train_metrics: Record<string, unknown> | null;
+  val_metrics: Record<string, unknown> | null;
+  is_selected: boolean;
+  failure_reason: string | null;
+}
+
+export interface OptimizationRunResult {
+  experiment: ResearchExperimentItem;
+  trials: OptimizationTrialItem[];
+}
+
+export interface RobustnessResultPayload {
+  experiment: ResearchExperimentItem;
+  robustness_id: string;
+  analysis_type: string;
+  sample_size: number;
+  sufficient_sample: boolean;
+  assumptions: Record<string, unknown>;
+  results: Record<string, unknown>;
+}
+
+export interface PortfolioAnalysisResult {
+  experiment: ResearchExperimentItem;
+  portfolio_run_id: string;
+  optimization_method: string;
+  estimation_start: string;
+  estimation_end: string;
+  oos_start: string;
+  oos_end: string;
+  weights: Record<string, string>;
+  correlation_matrix: Record<string, Record<string, string>>;
+  covariance_matrix: Record<string, Record<string, string>>;
+  risk_contributions: Record<string, string>;
+  in_sample_metrics: Record<string, unknown>;
+  oos_metrics: Record<string, unknown>;
+  constraints: Record<string, unknown>;
+  warnings: string[];
+}
+
+export interface MultiComparisonResult {
+  experiment: ResearchExperimentItem;
+  comparison_id: string;
+  assumptions_matched: boolean;
+  weights: Record<string, string>;
+  scorecard: Array<{
+    backtest_run_id: string;
+    strategy_id: string;
+    strategy_version: string;
+    composite_score: string;
+    weight_coverage_pct: string;
+    metrics: Record<string, string>;
+  }>;
+  ranking: Array<{
+    rank: number;
+    backtest_run_id: string;
+    strategy_id: string;
+    composite_score: string;
+  }>;
+  warnings: string[];
+}
+
+export function fetchResearchExperiments(): Promise<BackendCheckResult<ResearchExperimentItem[]>> {
+  return requestEndpoint<ResearchExperimentItem[]>("/api/v1/research/experiments");
+}
+
+export function runWalkForward(body: {
+  name: string;
+  dataset_id: string;
+  strategy_id: string;
+  window_mode: "ROLLING" | "EXPANDING";
+  train_bars: number;
+  val_bars: number;
+  test_bars: number;
+  step_bars: number;
+  purge_bars?: number;
+  embargo_bars?: number;
+  warmup_bars?: number;
+  initial_capital?: string;
+  base_params?: Record<string, unknown>;
+  candidate_params_list?: Array<Record<string, unknown>>;
+  selection_objective?: string;
+  slippage_bps?: string;
+  gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+}): Promise<BackendCheckResult<WalkForwardRunResult>> {
+  return requestEndpoint<WalkForwardRunResult>("/api/v1/research/walk-forward", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runParameterOptimization(body: {
+  name: string;
+  dataset_id: string;
+  strategy_id: string;
+  axes: Array<{
+    name: string;
+    values?: Array<number | string>;
+    min_value?: number | string;
+    max_value?: number | string;
+    step?: number | string;
+  }>;
+  fixed_params?: Record<string, unknown>;
+  search_method: "GRID" | "RANDOM";
+  selection_objective?: string;
+  max_trials?: number;
+  random_seed?: number;
+  gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+}): Promise<BackendCheckResult<OptimizationRunResult>> {
+  return requestEndpoint<OptimizationRunResult>("/api/v1/research/optimize", {
+    method: "POST",
+    body,
+  });
+}
+
+export function recoverResearchExperiments(): Promise<
+  BackendCheckResult<ResearchExperimentItem[]>
+> {
+  return requestEndpoint<ResearchExperimentItem[]>("/api/v1/research/experiments/recover", {
+    method: "POST",
+  });
+}
+
+export function runMonteCarloAnalysis(body: {
+  name: string;
+  backtest_run_id: string;
+  simulations?: number;
+  random_seed?: number;
+  ruin_drawdown_threshold_pct?: string;
+  resample_mode?: "TRADES" | "RETURNS" | "BOTH";
+}): Promise<BackendCheckResult<RobustnessResultPayload>> {
+  return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/monte-carlo", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runBootstrapAnalysis(body: {
+  name: string;
+  backtest_run_id: string;
+  resamples?: number;
+  confidence_level?: string;
+  random_seed?: number;
+}): Promise<BackendCheckResult<RobustnessResultPayload>> {
+  return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/bootstrap", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runParameterSensitivity(body: {
+  name: string;
+  dataset_id: string;
+  strategy_id: string;
+  base_params: Record<string, unknown>;
+  parameter_name: string;
+  candidate_values: Array<number | string>;
+  objective?: string;
+  gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+}): Promise<BackendCheckResult<RobustnessResultPayload>> {
+  return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/sensitivity", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runOverfittingDiagnostics(body: {
+  name: string;
+  source_experiment_id?: string;
+  backtest_run_id?: string;
+  num_trials_tested?: number;
+}): Promise<BackendCheckResult<RobustnessResultPayload>> {
+  return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/overfitting", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runPortfolioResearch(body: {
+  name: string;
+  backtest_run_ids: string[];
+  optimization_method:
+    | "EQUAL_WEIGHT"
+    | "INVERSE_VOLATILITY"
+    | "MIN_VARIANCE"
+    | "RISK_PARITY"
+    | "MAX_SHARPE";
+  estimation_ratio?: string;
+  min_weight?: string;
+  max_weight?: string;
+}): Promise<BackendCheckResult<PortfolioAnalysisResult>> {
+  return requestEndpoint<PortfolioAnalysisResult>("/api/v1/research/portfolio-analysis", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runExecutionSensitivity(body: {
+  name: string;
+  dataset_id: string;
+  strategy_id: string;
+  strategy_params?: Record<string, unknown>;
+  slippage_bps_grid?: string[];
+  fee_multipliers?: string[];
+  spread_bps_grid?: string[];
+  execution_delay_bars_grid?: number[];
+  gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+}): Promise<BackendCheckResult<ResearchExperimentItem>> {
+  return requestEndpoint<ResearchExperimentItem>("/api/v1/research/execution-analysis", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runMultiCriteriaComparison(body: {
+  name: string;
+  backtest_run_ids: string[];
+  require_matching_assumptions?: boolean;
+}): Promise<BackendCheckResult<MultiComparisonResult>> {
+  return requestEndpoint<MultiComparisonResult>("/api/v1/research/compare-multi", {
+    method: "POST",
+    body,
+  });
+}

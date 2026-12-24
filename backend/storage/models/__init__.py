@@ -21,6 +21,14 @@ from backend.storage.models.paper_trading import (
     PaperSessionEventModel,
     PaperTradingSessionModel,
 )
+from backend.storage.models.phase5_research import (
+    OptimizationTrialModel,
+    PortfolioResearchRunModel,
+    ResearchExperimentModel,
+    RobustnessResultModel,
+    StrategyComparisonRunModel,
+    WalkForwardWindowModel,
+)
 from backend.storage.models.portfolio import (
     JournalEntryModel,
     LedgerPostingModel,
@@ -54,6 +62,7 @@ __all__ = [
     "JournalEntryModel",
     "LedgerPostingModel",
     "OhlcvBarModel",
+    "OptimizationTrialModel",
     "OrderFillModel",
     "OrderModel",
     "OrderStateTransitionModel",
@@ -61,8 +70,13 @@ __all__ = [
     "PaperTradingSessionModel",
     "PortfolioAccountModel",
     "PortfolioCorporateActionModel",
+    "PortfolioResearchRunModel",
     "PositionModel",
+    "ResearchExperimentModel",
     "RiskEvaluationModel",
     "RiskPolicyModel",
+    "RobustnessResultModel",
+    "StrategyComparisonRunModel",
     "TradingCalendarModel",
+    "WalkForwardWindowModel",
 ]

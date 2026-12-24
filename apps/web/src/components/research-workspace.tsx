@@ -12,6 +12,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { ComparisonEquityChart, DrawdownChart, EquityCurveChart } from "@/components/research-charts";
+import { Phase5QuantLab } from "@/components/phase5-quant-lab";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -1265,6 +1266,18 @@ export function ResearchWorkspace() {
           )}
         </CardContent>
       </Card>
+
+      <Phase5QuantLab
+        datasets={datasets}
+        strategies={strategies}
+        selectedDatasetId={selectedDatasetId}
+        selectedStrategyId={selectedStrategyId}
+        strategyParams={strategyParams}
+        backtests={backtests}
+        selectedRun={selectedRun}
+        compareIds={compareIds}
+        gapPolicy={gapPolicy}
+      />
     </div>
   );
 }

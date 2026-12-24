@@ -500,7 +500,24 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     p3_conn.commit()
                 p3_conn.rollback()
 
-        # Verify 0009 -> 0008 -> 0007 -> 0006 -> ... downgrade & re-upgrade
+        # Verify Phase 5 table persistence on PostgreSQL before testing migration chain
+        with manager.get_session_factory()() as p5_sess:
+            p5_sess.execute(
+                text(
+                    "INSERT INTO research_experiments "
+                    "(id, experiment_type, name, status, config_json, assumptions_json, "
+                    "warnings_json, cancel_requested, progress_completed, progress_total, "
+                    "created_at) "
+                    "VALUES (:eid, 'WALK_FORWARD', 'PG-Integration-WF', 'COMPLETED', "
+                    "'{}'::jsonb, '{}'::jsonb, '[]'::jsonb, false, 1, 1, NOW())"
+                ),
+                {"eid": str(uuid.uuid4())},
+            )
+            p5_sess.commit()
+
+        # Verify 0010 -> 0009 -> 0008 -> 0007 -> 0006 -> ... downgrade & re-upgrade
+        command.downgrade(alembic_cfg, "0009_phase3_remediation")
+        command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "0008_phase3_paper_trading")
         command.upgrade(alembic_cfg, "head")
         command.downgrade(alembic_cfg, "0007_calendar_verification")

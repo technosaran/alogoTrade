@@ -1,6 +1,6 @@
 # Personal Quantitative Algorithmic Trading System
 
-**Phase 0–4: Foundation, Core Engine, Strategy Research, Paper Trading & Operational Readiness** — Local-first, zero-cost, modular algorithmic trading platform targeting Indian (NSE/BSE) and global financial markets.
+**Phase 0–5: Foundation, Core Engine, Strategy Research, Paper Trading, Operational Readiness & Quantitative Optimization** — Local-first, zero-cost, modular algorithmic trading platform targeting Indian (NSE/BSE) and global financial markets.
 
 > **Safety Notice:** Live broker connectivity and real-money execution remain **strictly disabled** (`LIVE_TRADING_ENABLED=false`). Paper execution is isolated from both live trading and historical backtesting, operating deterministically on persisted OHLCV market data.
 
@@ -12,10 +12,10 @@ personal-quant-trading-system/
 ├── backend/
 │   ├── api/v1/               # FastAPI versioned endpoints (orders, paper-trading, research, etc.)
 │   ├── core/                 # Settings validation, Decimal money, domain models, Protocol ports
-│   ├── storage/              # SQLAlchemy 2.x models, UTC sessions, Alembic migrations (0001–0009)
+│   ├── storage/              # SQLAlchemy 2.x models, UTC sessions, Alembic migrations (0001–0010)
 │   ├── monitoring/           # Structured JSON logging with redaction, audit log, health/readiness
 │   ├── market_data/          # Offline CSV + Stooq adapters, versioned historical datasets, calendars
-│   ├── research/             # Zero-lookahead technical indicators & research analytics
+│   ├── research/             # Zero-lookahead indicators, walk-forward, optimizer, robustness, portfolio
 │   ├── strategies/           # Allowlisted deterministic strategy framework (no eval/exec)
 │   ├── backtesting/          # Deterministic historical backtest simulation & strategy comparison
 │   ├── portfolio/            # Immutable double-entry accounting ledger, reserves, dated realized P&L
@@ -36,7 +36,8 @@ See [Local Development Guide](docs/operations/local-development.md) for full Pyt
 - `POST /api/v1/orders`, `POST /api/v1/orders/{id}/cancel`, `POST /api/v1/orders/{id}/expire` — Idempotent Paper OMS
 - `POST /api/v1/paper-trading/sessions` (+ `/start`, `/pause`, `/resume`, `/stop`, `/process-bar`, `/process-pending`) — Persistent Paper Trading Sessions
 - `POST /api/v1/paper-trading/reconciliation/{account_id}` (+ `/recover`) — Accounting & Execution Recovery
-- Frontend UI: `/` (Foundation Status), `/research` (Backtesting & Datasets), `/paper` (Paper Trading & Reconciliation Workspace)
+- `POST /api/v1/research/walk-forward`, `/optimize`, `/robustness/*`, `/portfolio-analysis`, `/execution-analysis`, `/compare-multi` — Phase 5 Quant Research & Optimization
+- Frontend UI: `/` (Foundation Status), `/research` (Backtesting, Datasets & Phase 5 Quant Lab), `/paper` (Paper Trading & Reconciliation Workspace)
 
 ### Documentation
 - [System Overview](docs/architecture/system-overview.md)
@@ -44,6 +45,7 @@ See [Local Development Guide](docs/operations/local-development.md) for full Pyt
 - [Paper Trading, Execution Recovery & Reconciliation](docs/operations/paper-trading.md)
 - [OHLC Paper Execution Assumptions](docs/operations/paper-execution.md)
 - [Backtesting Methodology](docs/research/backtesting-methodology.md)
+- [Phase 5 Quantitative Research & Optimization](docs/research/phase5-quant-research.md)
 - [Initial Technology Decisions](docs/decisions/initial-technology-decisions.md)
 - [Security Baseline](docs/security/security-baseline.md)
 - [Operational Runbook (Phase 4 Setup, Trading, Recovery & DR)](docs/operations/operational-runbook.md)

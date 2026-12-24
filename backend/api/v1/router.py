@@ -10,6 +10,7 @@ from backend.api.v1.orders import router as orders_router
 from backend.api.v1.paper_trading import router as paper_trading_router
 from backend.api.v1.portfolio import router as portfolio_router
 from backend.api.v1.research import router as research_router
+from backend.api.v1.research_phase5 import router as research_phase5_router
 from backend.api.v1.risk import router as risk_router
 from backend.api.v1.system import router as system_router
 
@@ -23,4 +24,5 @@ api_v1_router.include_router(portfolio_router)
 api_v1_router.include_router(orders_router)
 api_v1_router.include_router(paper_trading_router)
 api_v1_router.include_router(research_router)
+api_v1_router.include_router(research_phase5_router)
 api_v1_router.include_router(audit_router)

@@ -129,6 +129,7 @@ def compute_backtest_metrics(
     trading_sessions_per_year: int = 252,
     dividends_received: Decimal = ZERO,
     splits_applied_count: int = 0,
+    total_traded_notional: Decimal = ZERO,
     extra_notes: Sequence[str] = (),
 ) -> dict[str, object]:
     """Compute comprehensive performance, reconciliation, and risk metrics safely."""
@@ -213,6 +214,8 @@ def compute_backtest_metrics(
             "breakeven_trades": 0,
             "average_holding_bars": None,
             "average_holding_hours": None,
+            "average_trade_return_pct": None,
+            "turnover_pct": "0",
             "exposure_pct": None,
             "total_transaction_costs": format_decimal(round_money(total_transaction_costs)),
             "total_slippage_cost": format_decimal(round_money(total_slippage_cost)),
@@ -376,6 +379,7 @@ def compute_backtest_metrics(
     expectancy_str: str | None = None
     avg_hold_bars_str: str | None = None
     avg_hold_hours_str: str | None = None
+    avg_trade_return_str: str | None = None
     risk_reward_str: str | None = None
 
     max_consecutive_losses = 0
@@ -397,6 +401,10 @@ def compute_backtest_metrics(
         )
         total_net_trades = sum((t.net_pnl for t in trades), ZERO)
         expectancy_str = format_decimal(round_money(total_net_trades / Decimal(num_trades)))
+        total_trade_ret_pct = sum((t.return_pct for t in trades), ZERO)
+        avg_trade_return_str = format_decimal(
+            round_money(total_trade_ret_pct / Decimal(num_trades))
+        )
         total_hold_bars = sum((t.holding_bars for t in trades), 0)
         total_hold_secs = sum((t.holding_seconds for t in trades), 0)
         avg_hold_bars_str = format_decimal(
@@ -482,6 +490,12 @@ def compute_backtest_metrics(
         "breakeven_trades": len(breakeven),
         "average_holding_bars": avg_hold_bars_str,
         "average_holding_hours": avg_hold_hours_str,
+        "average_trade_return_pct": avg_trade_return_str,
+        "turnover_pct": format_decimal(
+            round_money((total_traded_notional / initial_capital) * Decimal("100"))
+            if initial_capital > ZERO
+            else ZERO
+        ),
         "exposure_pct": format_decimal(exposure_pct),
         "total_transaction_costs": format_decimal(round_money(total_transaction_costs)),
         "total_slippage_cost": format_decimal(round_money(total_slippage_cost)),

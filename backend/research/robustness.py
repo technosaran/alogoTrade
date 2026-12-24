@@ -1,0 +1,920 @@
+"""Phase 5 robustness, Monte Carlo, bootstrap, sensitivity, and overfitting diagnostics."""
+
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from decimal import Decimal
+import math
+import uuid
+
+import numpy as np
+from scipy import stats
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.backtesting.engine import BacktestingEngine, BacktestRiskConfig, CorporateActionSpec
+from backend.core.config import Settings, get_settings
+from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
+from backend.core.money import ZERO, format_decimal, round_money
+from backend.monitoring.audit import AuditService
+from backend.research.context_loader import (
+    OBJECTIVE_METRICS,
+    ResearchConcurrencyGuard,
+    canonical_params_hash,
+    extract_objective_score,
+    load_simulation_context,
+    serialize_json_value,
+    serialize_metrics,
+)
+from backend.storage.models.phase5_research import (
+    OptimizationTrialModel,
+    ResearchExperimentModel,
+    RobustnessResultModel,
+    WalkForwardWindowModel,
+)
+from backend.storage.models.research import (
+    BacktestEquityPointModel,
+    BacktestRunModel,
+    BacktestTradeModel,
+)
+from backend.strategies.registry import StrategyRegistry
+
+MIN_MONTE_CARLO_TRADES = 10
+MIN_BOOTSTRAP_TRADES = 15
+MIN_BOOTSTRAP_RETURNS = 20
+MIN_DSR_OBSERVATIONS = 20
+
+
+def _compute_path_drawdowns_and_ruin(
+    paths: np.ndarray,
+    initial_capital: float,
+    ruin_equity_floor: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute terminal return %, max drawdown %, and ruin fraction across equity paths."""
+    initial_col = np.full((paths.shape[0], 1), initial_capital, dtype=float)
+    full_paths = np.concatenate([initial_col, paths], axis=1)
+    running_peaks = np.maximum.accumulate(full_paths, axis=1)
+    drawdowns = np.where(running_peaks > 0.0, (running_peaks - full_paths) / running_peaks, 1.0)
+    max_dd_pct = np.max(drawdowns, axis=1) * 100.0
+    terminal_ret_pct = ((full_paths[:, -1] - initial_capital) / initial_capital) * 100.0
+    ruined = np.any(full_paths <= ruin_equity_floor, axis=1)
+    ruin_prob = float(np.mean(ruined))
+    return terminal_ret_pct, max_dd_pct, ruin_prob
+
+
+def _percentiles_dict(values: np.ndarray) -> dict[str, str]:
+    """Compute standard distribution quantiles as formatted Decimal strings."""
+    return {
+        "p05": format_decimal(round_money(Decimal(str(float(np.percentile(values, 5)))))),
+        "p25": format_decimal(round_money(Decimal(str(float(np.percentile(values, 25)))))),
+        "p50": format_decimal(round_money(Decimal(str(float(np.percentile(values, 50)))))),
+        "p75": format_decimal(round_money(Decimal(str(float(np.percentile(values, 75)))))),
+        "p95": format_decimal(round_money(Decimal(str(float(np.percentile(values, 95)))))),
+        "mean": format_decimal(round_money(Decimal(str(float(np.mean(values)))))),
+    }
+
+
+def _compute_deflated_sharpe_ratio(
+    returns: np.ndarray,
+    *,
+    num_trials: int,
+    periods_per_year: float = 252.0,
+) -> dict[str, object]:
+    """Compute analytical Deflated Sharpe Ratio (Bailey & Lopez de Prado) conservatively."""
+    n_obs = len(returns)
+    if n_obs < MIN_DSR_OBSERVATIONS or num_trials < 2:
+        return {
+            "status": "Unavailable",
+            "reason": (
+                f"Requires at least {MIN_DSR_OBSERVATIONS} return observations "
+                f"(got {n_obs}) and num_trials >= 2 (got {num_trials})."
+            ),
+            "deflated_sharpe_ratio": "Unavailable",
+            "observed_sharpe_annualized": "Unavailable",
+            "expected_max_null_sharpe": "Unavailable",
+        }
+    std = float(np.std(returns, ddof=1))
+    if std <= 1e-12:
+        return {
+            "status": "Unavailable",
+            "reason": "Return series has near-zero variance; Sharpe statistics undefined.",
+            "deflated_sharpe_ratio": "Unavailable",
+            "observed_sharpe_annualized": "Unavailable",
+            "expected_max_null_sharpe": "Unavailable",
+        }
+
+    mean_r = float(np.mean(returns))
+    sr_non_ann = mean_r / std
+    sr_ann = sr_non_ann * math.sqrt(periods_per_year)
+    skew = float(stats.skew(returns, bias=False)) if n_obs > 3 else 0.0
+    # Fisher excess kurtosis -> standard kurtosis = excess + 3
+    excess_kurt = float(stats.kurtosis(returns, fisher=True, bias=False)) if n_obs > 4 else 0.0
+    kurt = excess_kurt + 3.0
+
+    # Variance of trial Sharpe ratios under null (or conservative approximation)
+    sr_var_null = max(1e-6, 1.0 / max(1, n_obs - 1))
+    euler_gamma = 0.5772156649015329
+    z1 = float(stats.norm.ppf(1.0 - (1.0 / num_trials)))
+    z2 = float(stats.norm.ppf(1.0 - (1.0 / (num_trials * math.e))))
+    expected_max_sr = math.sqrt(sr_var_null) * ((1.0 - euler_gamma) * z1 + euler_gamma * z2)
+
+    denom_inner = 1.0 - (skew * sr_non_ann) + (((kurt - 1.0) / 4.0) * (sr_non_ann**2))
+    if denom_inner <= 1e-12:
+        denom_inner = 1e-12
+    z_dsr = ((sr_non_ann - expected_max_sr) * math.sqrt(max(1, n_obs - 1))) / math.sqrt(denom_inner)
+    dsr_prob = float(stats.norm.cdf(z_dsr))
+
+    return {
+        "status": "COMPUTED",
+        "deflated_sharpe_ratio": format_decimal(round_money(Decimal(str(dsr_prob)))),
+        "observed_sharpe_non_annualized": format_decimal(round_money(Decimal(str(sr_non_ann)))),
+        "observed_sharpe_annualized": format_decimal(round_money(Decimal(str(sr_ann)))),
+        "expected_max_null_sharpe": format_decimal(round_money(Decimal(str(expected_max_sr)))),
+        "sample_skewness": format_decimal(round_money(Decimal(str(skew)))),
+        "sample_kurtosis": format_decimal(round_money(Decimal(str(kurt)))),
+        "num_trials_considered": num_trials,
+        "return_observations": n_obs,
+        "disclaimer": (
+            "DSR is a statistical diagnostic assuming approximate stationarity and independent "
+            "trials; high DSR does not guarantee future out-of-sample profitability."
+        ),
+    }
+
+
+class RobustnessAnalysisService:
+    """Runs Monte Carlo, Bootstrap CI, Sensitivity, and Overfitting diagnostics."""
+
+    def __init__(
+        self,
+        *,
+        backtesting_engine: BacktestingEngine | None = None,
+        audit_service: AuditService | None = None,
+        settings: Settings | None = None,
+    ) -> None:
+        self._engine = backtesting_engine or BacktestingEngine()
+        self._audit = audit_service or AuditService()
+        self._settings = settings or get_settings()
+
+    def _load_backtest_series(
+        self,
+        session: Session,
+        backtest_run_id: uuid.UUID,
+    ) -> tuple[BacktestRunModel, list[float], list[float]]:
+        """Load persisted net trade PnLs and bar-to-bar equity returns for a backtest run."""
+        run = session.get(BacktestRunModel, backtest_run_id)
+        if run is None:
+            raise ResourceNotFoundError(f"Backtest run '{backtest_run_id}' not found.")
+
+        trades = list(
+            session.execute(
+                select(BacktestTradeModel)
+                .where(BacktestTradeModel.backtest_run_id == run.id)
+                .order_by(BacktestTradeModel.exit_bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+        eq_points = list(
+            session.execute(
+                select(BacktestEquityPointModel)
+                .where(BacktestEquityPointModel.backtest_run_id == run.id)
+                .order_by(BacktestEquityPointModel.bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+
+        trade_pnls = [float(t.net_pnl) for t in trades]
+        bar_returns: list[float] = []
+        for idx in range(1, len(eq_points)):
+            prev_eq = float(eq_points[idx - 1].equity)
+            cur_eq = float(eq_points[idx].equity)
+            if prev_eq > 0.0:
+                bar_returns.append((cur_eq - prev_eq) / prev_eq)
+        return run, trade_pnls, bar_returns
+
+    def run_monte_carlo(
+        self,
+        session: Session,
+        *,
+        name: str,
+        backtest_run_id: uuid.UUID | None = None,
+        trade_pnls: Sequence[Decimal] | None = None,
+        bar_returns: Sequence[Decimal] | None = None,
+        initial_capital: Decimal | None = None,
+        simulations: int = 500,
+        random_seed: int = 42,
+        ruin_drawdown_threshold_pct: Decimal = Decimal("40"),
+        resample_mode: str = "BOTH",
+        idempotency_key: str | None = None,
+        request_id: str = "monte-carlo",
+    ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
+        """Run reproducible Monte Carlo resampling on trades and/or bar returns."""
+        if simulations < 50 or simulations > 10_000:
+            raise DomainValidationError("simulations must be in [50, 10000].")
+        if ruin_drawdown_threshold_pct <= ZERO or ruin_drawdown_threshold_pct >= Decimal("100"):
+            raise DomainValidationError("ruin_drawdown_threshold_pct must be in (0, 100).")
+        clean_mode = resample_mode.strip().upper()
+        if clean_mode not in {"TRADES", "RETURNS", "BOTH"}:
+            raise DomainValidationError("resample_mode must be 'TRADES', 'RETURNS', or 'BOTH'.")
+
+        if idempotency_key:
+            existing = session.execute(
+                select(ResearchExperimentModel).where(
+                    ResearchExperimentModel.idempotency_key == idempotency_key
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                res = session.execute(
+                    select(RobustnessResultModel).where(
+                        RobustnessResultModel.experiment_id == existing.id
+                    )
+                ).scalar_one()
+                return existing, res
+
+        loaded_run: BacktestRunModel | None = None
+        pnls: list[float]
+        rets: list[float]
+        cap_dec: Decimal
+        if backtest_run_id is not None:
+            loaded_run, pnls, rets = self._load_backtest_series(session, backtest_run_id)
+            cap_dec = initial_capital or loaded_run.initial_capital
+        else:
+            pnls = [float(x) for x in (trade_pnls or ())]
+            rets = [float(x) for x in (bar_returns or ())]
+            cap_dec = initial_capital or Decimal("100000.00")
+
+        if cap_dec <= ZERO:
+            raise DomainValidationError("initial_capital must be strictly positive.")
+
+        cap_f = float(cap_dec)
+        ruin_floor = cap_f * (1.0 - float(ruin_drawdown_threshold_pct) / 100.0)
+        rng = np.random.default_rng(random_seed)
+        warnings: list[str] = []
+
+        trade_res: dict[str, object]
+        if clean_mode in {"TRADES", "BOTH"}:
+            if len(pnls) < MIN_MONTE_CARLO_TRADES:
+                warnings.append(
+                    f"Trade sample size ({len(pnls)}) is below {MIN_MONTE_CARLO_TRADES}; "
+                    "trade Monte Carlo metrics reported as Unavailable."
+                )
+                trade_res = {
+                    "status": "Unavailable",
+                    "sample_size": len(pnls),
+                    "reason": f"Minimum {MIN_MONTE_CARLO_TRADES} closed trades required.",
+                }
+            else:
+                arr = np.asarray(pnls, dtype=float)
+                idx_mat = rng.integers(0, len(arr), size=(simulations, len(arr)))
+                sampled = arr[idx_mat]
+                paths = cap_f + np.cumsum(sampled, axis=1)
+                ret_dist, dd_dist, ruin_p = _compute_path_drawdowns_and_ruin(
+                    paths, cap_f, ruin_floor
+                )
+                trade_res = {
+                    "status": "COMPUTED",
+                    "sample_size": len(pnls),
+                    "return_pct_distribution": _percentiles_dict(ret_dist),
+                    "max_drawdown_pct_distribution": _percentiles_dict(dd_dist),
+                    "risk_of_ruin_probability": format_decimal(round_money(Decimal(str(ruin_p)))),
+                    "probability_positive_return": format_decimal(
+                        round_money(Decimal(str(float(np.mean(ret_dist > 0.0)))))
+                    ),
+                }
+        else:
+            trade_res = {"status": "NOT_REQUESTED"}
+
+        ret_res: dict[str, object]
+        if clean_mode in {"RETURNS", "BOTH"}:
+            if len(rets) < MIN_BOOTSTRAP_RETURNS:
+                warnings.append(
+                    f"Return series length ({len(rets)}) is below {MIN_BOOTSTRAP_RETURNS}; "
+                    "return Monte Carlo metrics reported as Unavailable."
+                )
+                ret_res = {
+                    "status": "Unavailable",
+                    "sample_size": len(rets),
+                    "reason": f"Minimum {MIN_BOOTSTRAP_RETURNS} bar returns required.",
+                }
+            else:
+                arr_r = np.asarray(rets, dtype=float)
+                idx_mat_r = rng.integers(0, len(arr_r), size=(simulations, len(arr_r)))
+                sampled_r = np.clip(1.0 + arr_r[idx_mat_r], 1e-6, None)
+                paths_r = cap_f * np.cumprod(sampled_r, axis=1)
+                ret_dist_r, dd_dist_r, ruin_p_r = _compute_path_drawdowns_and_ruin(
+                    paths_r, cap_f, ruin_floor
+                )
+                ret_res = {
+                    "status": "COMPUTED",
+                    "sample_size": len(rets),
+                    "return_pct_distribution": _percentiles_dict(ret_dist_r),
+                    "max_drawdown_pct_distribution": _percentiles_dict(dd_dist_r),
+                    "risk_of_ruin_probability": format_decimal(round_money(Decimal(str(ruin_p_r)))),
+                    "probability_positive_return": format_decimal(
+                        round_money(Decimal(str(float(np.mean(ret_dist_r > 0.0)))))
+                    ),
+                }
+        else:
+            ret_res = {"status": "NOT_REQUESTED"}
+
+        sufficient = (
+            (clean_mode == "TRADES" and len(pnls) >= MIN_MONTE_CARLO_TRADES)
+            or (clean_mode == "RETURNS" and len(rets) >= MIN_BOOTSTRAP_RETURNS)
+            or (
+                clean_mode == "BOTH"
+                and (len(pnls) >= MIN_MONTE_CARLO_TRADES or len(rets) >= MIN_BOOTSTRAP_RETURNS)
+            )
+        )
+        assumptions = {
+            "simulations": simulations,
+            "random_seed": random_seed,
+            "ruin_drawdown_threshold_pct": format_decimal(ruin_drawdown_threshold_pct),
+            "initial_capital": format_decimal(cap_dec),
+            "resampling_method": "IID with replacement (no serial autocorrelation preservation)",
+            "disclaimer": (
+                "Monte Carlo distributions reflect historical sample resampling under IID "
+                "assumptions and do NOT guarantee future returns or drawdown limits."
+            ),
+        }
+        now_utc = datetime.now(UTC)
+        exp = ResearchExperimentModel(
+            experiment_type="ROBUSTNESS",
+            name=name.strip(),
+            status="COMPLETED",
+            strategy_id=loaded_run.strategy_id if loaded_run else None,
+            strategy_version=loaded_run.strategy_version if loaded_run else None,
+            dataset_id=loaded_run.dataset_id if loaded_run else None,
+            dataset_version=loaded_run.dataset_version if loaded_run else None,
+            dataset_checksum_sha256=loaded_run.dataset_checksum_sha256 if loaded_run else None,
+            timeframe=loaded_run.timeframe if loaded_run else None,
+            random_seed=random_seed,
+            config_json={"analysis_type": "MONTE_CARLO", "resample_mode": clean_mode},
+            assumptions_json=assumptions,
+            summary_json={"trade_simulation": trade_res, "return_simulation": ret_res},
+            warnings_json=warnings,
+            progress_completed=1,
+            progress_total=1,
+            idempotency_key=idempotency_key,
+            started_at=now_utc,
+            completed_at=now_utc,
+            created_at=now_utc,
+        )
+        session.add(exp)
+        session.flush()
+
+        rob = RobustnessResultModel(
+            experiment_id=exp.id,
+            backtest_run_id=loaded_run.id if loaded_run else None,
+            analysis_type="MONTE_CARLO",
+            sample_size=max(len(pnls), len(rets)),
+            sufficient_sample=sufficient,
+            assumptions_json=assumptions,
+            results_json={"trade_simulation": trade_res, "return_simulation": ret_res},
+            created_at=now_utc,
+        )
+        session.add(rob)
+        session.flush()
+        self._audit.record(
+            session,
+            request_id=request_id,
+            event_type="RESEARCH_MONTE_CARLO_COMPLETED",
+            entity_type="research_experiment",
+            entity_id=str(exp.id),
+            actor="robustness_service",
+            payload={"simulations": simulations, "sufficient_sample": sufficient},
+            occurred_at=now_utc,
+        )
+        return exp, rob
+
+    def run_bootstrap(
+        self,
+        session: Session,
+        *,
+        name: str,
+        backtest_run_id: uuid.UUID | None = None,
+        trade_pnls: Sequence[Decimal] | None = None,
+        bar_returns: Sequence[Decimal] | None = None,
+        resamples: int = 1000,
+        confidence_level: Decimal = Decimal("0.95"),
+        random_seed: int = 42,
+        request_id: str = "bootstrap",
+    ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
+        """Compute percentile bootstrap confidence intervals or explicit Unavailable statuses."""
+        if resamples < 100 or resamples > 10_000:
+            raise DomainValidationError("resamples must be in [100, 10000].")
+        if confidence_level <= Decimal("0.50") or confidence_level >= Decimal("1.00"):
+            raise DomainValidationError("confidence_level must be in (0.50, 1.00).")
+
+        loaded_run: BacktestRunModel | None = None
+        if backtest_run_id is not None:
+            loaded_run, pnls, rets = self._load_backtest_series(session, backtest_run_id)
+        else:
+            pnls = [float(x) for x in (trade_pnls or ())]
+            rets = [float(x) for x in (bar_returns or ())]
+
+        alpha = float(Decimal("1") - confidence_level)
+        lo_q = (alpha / 2.0) * 100.0
+        hi_q = (1.0 - alpha / 2.0) * 100.0
+        rng = np.random.default_rng(random_seed)
+        warnings: list[str] = []
+        intervals: dict[str, object] = {}
+
+        if len(pnls) >= MIN_BOOTSTRAP_TRADES:
+            arr_t = np.asarray(pnls, dtype=float)
+            idx_t = rng.integers(0, len(arr_t), size=(resamples, len(arr_t)))
+            samp_t = arr_t[idx_t]
+            mean_pnls = np.mean(samp_t, axis=1)
+            win_rates = np.mean(samp_t > 0.0, axis=1) * 100.0
+            intervals["mean_trade_pnl"] = {
+                "status": "COMPUTED",
+                "sample_size": len(pnls),
+                "point_estimate": format_decimal(round_money(Decimal(str(float(np.mean(arr_t)))))),
+                "ci_low": format_decimal(
+                    round_money(Decimal(str(float(np.percentile(mean_pnls, lo_q)))))
+                ),
+                "ci_high": format_decimal(
+                    round_money(Decimal(str(float(np.percentile(mean_pnls, hi_q)))))
+                ),
+            }
+            intervals["win_rate_pct"] = {
+                "status": "COMPUTED",
+                "sample_size": len(pnls),
+                "point_estimate": format_decimal(
+                    round_money(Decimal(str(float(np.mean(arr_t > 0.0) * 100.0))))
+                ),
+                "ci_low": format_decimal(
+                    round_money(Decimal(str(float(np.percentile(win_rates, lo_q)))))
+                ),
+                "ci_high": format_decimal(
+                    round_money(Decimal(str(float(np.percentile(win_rates, hi_q)))))
+                ),
+            }
+        else:
+            warnings.append(
+                f"Trade sample ({len(pnls)}) < {MIN_BOOTSTRAP_TRADES}; "
+                "trade bootstrap CIs marked Unavailable."
+            )
+            intervals["mean_trade_pnl"] = {"status": "Unavailable", "sample_size": len(pnls)}
+            intervals["win_rate_pct"] = {"status": "Unavailable", "sample_size": len(pnls)}
+
+        if len(rets) >= MIN_BOOTSTRAP_RETURNS:
+            arr_r = np.asarray(rets, dtype=float)
+            idx_r = rng.integers(0, len(arr_r), size=(resamples, len(arr_r)))
+            samp_r = arr_r[idx_r]
+            means_r = np.mean(samp_r, axis=1)
+            stds_r = np.std(samp_r, axis=1, ddof=1)
+            valid_mask = stds_r > 1e-12
+            intervals["mean_bar_return_pct"] = {
+                "status": "COMPUTED",
+                "sample_size": len(rets),
+                "point_estimate": format_decimal(
+                    round_money(Decimal(str(float(np.mean(arr_r) * 100.0))))
+                ),
+                "ci_low": format_decimal(
+                    round_money(Decimal(str(float(np.percentile(means_r * 100.0, lo_q)))))
+                ),
+                "ci_high": format_decimal(
+                    round_money(Decimal(str(float(np.percentile(means_r * 100.0, hi_q)))))
+                ),
+            }
+            if np.all(valid_mask):
+                ann_sharpes = (means_r / stds_r) * math.sqrt(252.0)
+                pt_std = float(np.std(arr_r, ddof=1))
+                pt_sr = (float(np.mean(arr_r)) / pt_std) * math.sqrt(252.0)
+                intervals["annualized_sharpe"] = {
+                    "status": "COMPUTED",
+                    "sample_size": len(rets),
+                    "point_estimate": format_decimal(round_money(Decimal(str(pt_sr)))),
+                    "ci_low": format_decimal(
+                        round_money(Decimal(str(float(np.percentile(ann_sharpes, lo_q)))))
+                    ),
+                    "ci_high": format_decimal(
+                        round_money(Decimal(str(float(np.percentile(ann_sharpes, hi_q)))))
+                    ),
+                }
+            else:
+                intervals["annualized_sharpe"] = {
+                    "status": "Unavailable",
+                    "reason": "Zero variance in bootstrap resample(s).",
+                }
+        else:
+            warnings.append(
+                f"Return sample ({len(rets)}) < {MIN_BOOTSTRAP_RETURNS}; "
+                "return bootstrap CIs marked Unavailable."
+            )
+            intervals["mean_bar_return_pct"] = {"status": "Unavailable", "sample_size": len(rets)}
+            intervals["annualized_sharpe"] = {"status": "Unavailable", "sample_size": len(rets)}
+
+        sufficient = (len(pnls) >= MIN_BOOTSTRAP_TRADES) or (len(rets) >= MIN_BOOTSTRAP_RETURNS)
+        assumptions = {
+            "resamples": resamples,
+            "confidence_level": format_decimal(confidence_level),
+            "random_seed": random_seed,
+            "min_trades_threshold": MIN_BOOTSTRAP_TRADES,
+            "min_returns_threshold": MIN_BOOTSTRAP_RETURNS,
+            "disclaimer": (
+                "Bootstrap percentile CIs assume exchangeability and do not guarantee bounds."
+            ),
+        }
+        now_utc = datetime.now(UTC)
+        exp = ResearchExperimentModel(
+            experiment_type="ROBUSTNESS",
+            name=name.strip(),
+            status="COMPLETED",
+            strategy_id=loaded_run.strategy_id if loaded_run else None,
+            dataset_id=loaded_run.dataset_id if loaded_run else None,
+            random_seed=random_seed,
+            config_json={"analysis_type": "BOOTSTRAP"},
+            assumptions_json=assumptions,
+            summary_json={"confidence_intervals": intervals},
+            warnings_json=warnings,
+            progress_completed=1,
+            progress_total=1,
+            started_at=now_utc,
+            completed_at=now_utc,
+            created_at=now_utc,
+        )
+        session.add(exp)
+        session.flush()
+        rob = RobustnessResultModel(
+            experiment_id=exp.id,
+            backtest_run_id=loaded_run.id if loaded_run else None,
+            analysis_type="BOOTSTRAP",
+            sample_size=max(len(pnls), len(rets)),
+            sufficient_sample=sufficient,
+            assumptions_json=assumptions,
+            results_json={"confidence_intervals": intervals},
+            created_at=now_utc,
+        )
+        session.add(rob)
+        session.flush()
+        return exp, rob
+
+    def run_sensitivity(
+        self,
+        session: Session,
+        *,
+        name: str,
+        dataset_id: uuid.UUID,
+        strategy_id: str,
+        base_params: dict[str, object],
+        parameter_name: str,
+        candidate_values: Sequence[int | Decimal | str],
+        objective: str = "NET_RETURN_PCT",
+        initial_capital: Decimal = Decimal("100000.00"),
+        slippage_bps: Decimal = Decimal("5"),
+        gap_policy: str = "REJECT_INCOMPLETE",
+        fee_schedule_code: str | None = None,
+        corporate_actions: Sequence[CorporateActionSpec] = (),
+        risk_config: BacktestRiskConfig | None = None,
+        request_id: str = "sensitivity",
+    ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
+        """Evaluate local parameter sensitivity and flag fragile parameter regions."""
+        if (
+            not candidate_values
+            or len(candidate_values) > self._settings.MAX_OPTIMIZATION_TRIALS_CAP
+        ):
+            raise DomainValidationError(
+                f"candidate_values length must be in "
+                f"[1, {self._settings.MAX_OPTIMIZATION_TRIALS_CAP}]."
+            )
+        clean_obj = objective.strip().upper()
+        if clean_obj not in OBJECTIVE_METRICS:
+            raise DomainValidationError(f"Unsupported objective '{objective}'.")
+
+        ctx = load_simulation_context(
+            session,
+            dataset_id=dataset_id,
+            gap_policy=gap_policy,
+            fee_schedule_code=fee_schedule_code,
+            corporate_actions=corporate_actions,
+        )
+        strategy_meta = StrategyRegistry.get_metadata(strategy_id)
+        spec_names = {p.name for p in strategy_meta.parameters}
+        if parameter_name not in spec_names:
+            raise DomainValidationError(
+                f"Parameter '{parameter_name}' is invalid for strategy '{strategy_id}'."
+            )
+
+        base_strat = StrategyRegistry.create(strategy_id, params=dict(base_params))
+        base_strat.validate_compatibility(ctx.spec, ctx.dataset.timeframe)
+        base_hash = canonical_params_hash(base_strat.params)
+
+        points: list[dict[str, object]] = []
+        valid_scores: list[Decimal] = []
+        baseline_score: Decimal | None = None
+
+        with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
+            for val in candidate_values:
+                cand_params = dict(base_strat.params)
+                cand_params[parameter_name] = val
+                try:
+                    inst = StrategyRegistry.create(strategy_id, params=cand_params)
+                except DomainValidationError as exc:
+                    points.append(
+                        {
+                            "parameter_value": str(val),
+                            "status": "INVALID_CONSTRAINT",
+                            "reason": str(exc),
+                            "score": None,
+                        }
+                    )
+                    continue
+
+                sim = self._engine.simulate_in_memory(
+                    spec=ctx.spec,
+                    timeframe=ctx.dataset.timeframe,
+                    bars=ctx.bars,
+                    fee_schedule=ctx.fee_schedule,
+                    session_minutes=ctx.session_minutes,
+                    strategy_id=strategy_id,
+                    strategy_params=inst.params,
+                    initial_capital=initial_capital,
+                    slippage_bps=slippage_bps,
+                    risk_config=risk_config,
+                    gap_policy=ctx.gap_policy,
+                    corporate_actions=ctx.corporate_actions,
+                    dataset_checksum_sha256=ctx.dataset.checksum_sha256,
+                    dataset_status=ctx.dataset.status,
+                )
+                score = extract_objective_score(sim.metrics, clean_obj)
+                if score is not None:
+                    valid_scores.append(score)
+                is_base = canonical_params_hash(inst.params) == base_hash
+                if is_base:
+                    baseline_score = score
+                points.append(
+                    {
+                        "parameter_value": str(inst.params[parameter_name]),
+                        "is_baseline": is_base,
+                        "status": "COMPLETED",
+                        "score": format_decimal(score) if score is not None else "Unavailable",
+                        "total_return_pct": serialize_metrics(sim.metrics).get("total_return_pct"),
+                        "sharpe_ratio": serialize_metrics(sim.metrics).get("sharpe_ratio"),
+                        "max_drawdown_pct": serialize_metrics(sim.metrics).get("max_drawdown_pct"),
+                        "trades_count": len(sim.trades),
+                    }
+                )
+
+        if not valid_scores:
+            raise DomainValidationError(
+                "Zero valid sensitivity points produced a defined objective score."
+            )
+
+        mean_score = round_money(sum(valid_scores, ZERO) / Decimal(len(valid_scores)))
+        min_score = min(valid_scores)
+        max_score = max(valid_scores)
+        positive_frac = Decimal(sum(1 for s in valid_scores if s > ZERO)) / Decimal(
+            len(valid_scores)
+        )
+        # Fragility detection: baseline outperforms neighbor mean by >2x or majority are <= 0
+        fragile = False
+        fragility_reasons: list[str] = []
+        if positive_frac < Decimal("0.50"):
+            fragile = True
+            fragility_reasons.append(
+                "Fewer than 50% of valid neighboring parameter settings produced positive scores."
+            )
+        if (
+            baseline_score is not None
+            and mean_score > ZERO
+            and baseline_score > (mean_score * Decimal("2"))
+        ):
+            fragile = True
+            fragility_reasons.append(
+                "Baseline score exceeds neighborhood mean by >2x (sharp peak fragility)."
+            )
+        if baseline_score is not None and min_score < ZERO < baseline_score:
+            fragility_reasons.append(
+                "At least one valid neighboring setting produced negative performance."
+            )
+
+        assumptions = {
+            "parameter_name": parameter_name,
+            "objective": clean_obj,
+            "gap_policy": ctx.gap_policy,
+            "slippage_bps": format_decimal(slippage_bps),
+            "fee_schedule_id": ctx.fee_schedule.schedule_id,
+        }
+        summary = {
+            "baseline_params": serialize_json_value(base_strat.params),
+            "valid_points_count": len(valid_scores),
+            "baseline_score": format_decimal(baseline_score)
+            if baseline_score is not None
+            else "Unavailable",
+            "neighborhood_mean_score": format_decimal(mean_score),
+            "neighborhood_min_score": format_decimal(min_score),
+            "neighborhood_max_score": format_decimal(max_score),
+            "positive_fraction": format_decimal(round_money(positive_frac)),
+            "fragile": fragile,
+            "fragility_reasons": fragility_reasons,
+            "points": points,
+        }
+        now_utc = datetime.now(UTC)
+        exp = ResearchExperimentModel(
+            experiment_type="ROBUSTNESS",
+            name=name.strip(),
+            status="COMPLETED",
+            strategy_id=strategy_id,
+            strategy_version=strategy_meta.version,
+            dataset_id=ctx.dataset.id,
+            dataset_version=ctx.dataset.version,
+            dataset_checksum_sha256=ctx.dataset.checksum_sha256,
+            timeframe=ctx.dataset.timeframe,
+            config_json={"analysis_type": "SENSITIVITY", "parameter_name": parameter_name},
+            assumptions_json=assumptions,
+            summary_json=summary,
+            warnings_json=fragility_reasons,
+            progress_completed=len(points),
+            progress_total=len(points),
+            started_at=now_utc,
+            completed_at=now_utc,
+            created_at=now_utc,
+        )
+        session.add(exp)
+        session.flush()
+        rob = RobustnessResultModel(
+            experiment_id=exp.id,
+            analysis_type="SENSITIVITY",
+            sample_size=len(valid_scores),
+            sufficient_sample=len(valid_scores) >= 3,
+            assumptions_json=assumptions,
+            results_json=summary,
+            created_at=now_utc,
+        )
+        session.add(rob)
+        session.flush()
+        return exp, rob
+
+    def run_overfitting_diagnostics(
+        self,
+        session: Session,
+        *,
+        name: str,
+        source_experiment_id: uuid.UUID | None = None,
+        backtest_run_id: uuid.UUID | None = None,
+        num_trials_tested: int = 1,
+        in_sample_return_pct: Decimal | None = None,
+        out_of_sample_return_pct: Decimal | None = None,
+        request_id: str = "overfitting-diagnostics",
+    ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
+        """Compute IS/OOS performance decay, parameter instability, and Deflated Sharpe Ratio."""
+        is_ret = in_sample_return_pct
+        oos_ret = out_of_sample_return_pct
+        param_stability: Decimal | None = None
+        effective_trials = num_trials_tested
+        returns_arr: np.ndarray = np.asarray([], dtype=float)
+        src_strategy: str | None = None
+        src_dataset: uuid.UUID | None = None
+        warnings: list[str] = []
+
+        if source_experiment_id is not None:
+            src_exp = session.get(ResearchExperimentModel, source_experiment_id)
+            if src_exp is None:
+                raise ResourceNotFoundError(
+                    f"Source research experiment '{source_experiment_id}' not found."
+                )
+            src_strategy = src_exp.strategy_id
+            src_dataset = src_exp.dataset_id
+            if src_exp.experiment_type == "WALK_FORWARD":
+                windows = list(
+                    session.execute(
+                        select(WalkForwardWindowModel)
+                        .where(WalkForwardWindowModel.experiment_id == src_exp.id)
+                        .order_by(WalkForwardWindowModel.window_index.asc())
+                    )
+                    .scalars()
+                    .all()
+                )
+                val_rets = [
+                    Decimal(str(w.val_metrics_json["total_return_pct"]))
+                    for w in windows
+                    if w.val_metrics_json.get("total_return_pct") is not None
+                ]
+                oos_rets = [
+                    w.oos_net_return_pct for w in windows if w.oos_net_return_pct is not None
+                ]
+                if val_rets:
+                    is_ret = round_money(sum(val_rets, ZERO) / Decimal(len(val_rets)))
+                if oos_rets:
+                    oos_ret = round_money(sum(oos_rets, ZERO) / Decimal(len(oos_rets)))
+                hashes = {canonical_params_hash(w.selected_params_json) for w in windows}
+                if len(windows) > 1:
+                    param_stability = round_money(
+                        Decimal("1") - (Decimal(len(hashes) - 1) / Decimal(len(windows)))
+                    )
+                else:
+                    param_stability = Decimal("1.00")
+                cand_cnt = src_exp.config_json.get("candidate_count")
+                if isinstance(cand_cnt, int) and cand_cnt > effective_trials:
+                    effective_trials = cand_cnt
+            elif src_exp.experiment_type == "OPTIMIZATION":
+                trials = list(
+                    session.execute(
+                        select(OptimizationTrialModel).where(
+                            OptimizationTrialModel.experiment_id == src_exp.id
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                effective_trials = max(effective_trials, len(trials))
+                sel = next((t for t in trials if t.is_selected), None)
+                if sel and sel.val_metrics_json and sel.val_metrics_json.get("total_return_pct"):
+                    is_ret = Decimal(str(sel.val_metrics_json["total_return_pct"]))
+                final_oos = (src_exp.summary_json or {}).get("final_oos_evaluation")
+                if isinstance(final_oos, dict):
+                    oos_m = final_oos.get("metrics")
+                    if isinstance(oos_m, dict) and oos_m.get("total_return_pct") is not None:
+                        oos_ret = Decimal(str(oos_m["total_return_pct"]))
+
+        loaded_run: BacktestRunModel | None = None
+        if backtest_run_id is not None:
+            loaded_run, _, bar_rets = self._load_backtest_series(session, backtest_run_id)
+            returns_arr = np.asarray(bar_rets, dtype=float)
+            src_strategy = src_strategy or loaded_run.strategy_id
+            src_dataset = src_dataset or loaded_run.dataset_id
+
+        decay_pct: str = "Unavailable"
+        overfitting_risk_flag = False
+        if is_ret is not None and oos_ret is not None and is_ret > ZERO:
+            decay_val = round_money(((is_ret - oos_ret) / abs(is_ret)) * Decimal("100"))
+            decay_pct = format_decimal(decay_val)
+            if decay_val > Decimal("50") or oos_ret < ZERO:
+                overfitting_risk_flag = True
+                warnings.append(
+                    f"Severe IS->OOS return degradation ({decay_pct}% decay); "
+                    "potential overfitting."
+                )
+
+        dsr_report = _compute_deflated_sharpe_ratio(
+            returns_arr,
+            num_trials=effective_trials,
+        )
+        if dsr_report.get("status") == "Unavailable":
+            warnings.append(str(dsr_report.get("reason", "DSR unavailable.")))
+
+        if param_stability is not None and param_stability < Decimal("0.50"):
+            overfitting_risk_flag = True
+            warnings.append(
+                f"Low walk-forward parameter stability ({format_decimal(param_stability)})."
+            )
+
+        sufficient = dsr_report.get("status") == "COMPUTED" or (
+            is_ret is not None and oos_ret is not None
+        )
+        results: dict[str, object] = {
+            "in_sample_return_pct": format_decimal(round_money(is_ret))
+            if is_ret is not None
+            else "Unavailable",
+            "out_of_sample_return_pct": format_decimal(round_money(oos_ret))
+            if oos_ret is not None
+            else "Unavailable",
+            "is_vs_oos_decay_pct": decay_pct,
+            "parameter_stability_ratio": format_decimal(param_stability)
+            if param_stability is not None
+            else "Unavailable",
+            "effective_trials_tested": effective_trials,
+            "deflated_sharpe_analysis": dsr_report,
+            "overfitting_warning_triggered": overfitting_risk_flag,
+        }
+        assumptions = {
+            "min_dsr_observations": MIN_DSR_OBSERVATIONS,
+            "multiple_testing_awareness": f"Evaluated against {effective_trials} trial(s).",
+            "disclaimer": "Statistical overfitting diagnostics cannot prove future OOS edge.",
+        }
+        now_utc = datetime.now(UTC)
+        exp = ResearchExperimentModel(
+            experiment_type="ROBUSTNESS",
+            name=name.strip(),
+            status="COMPLETED",
+            strategy_id=src_strategy,
+            dataset_id=src_dataset,
+            config_json={
+                "analysis_type": "OVERFITTING",
+                "source_experiment_id": str(source_experiment_id) if source_experiment_id else None,
+            },
+            assumptions_json=assumptions,
+            summary_json=results,
+            warnings_json=warnings,
+            progress_completed=1,
+            progress_total=1,
+            started_at=now_utc,
+            completed_at=now_utc,
+            created_at=now_utc,
+        )
+        session.add(exp)
+        session.flush()
+        rob = RobustnessResultModel(
+            experiment_id=exp.id,
+            backtest_run_id=loaded_run.id if loaded_run else None,
+            analysis_type="OVERFITTING",
+            sample_size=len(returns_arr),
+            sufficient_sample=sufficient,
+            assumptions_json=assumptions,
+            results_json=results,
+            created_at=now_utc,
+        )
+        session.add(rob)
+        session.flush()
+        return exp, rob

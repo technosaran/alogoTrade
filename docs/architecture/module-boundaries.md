@@ -17,7 +17,7 @@ All trading subsystems communicate across **explicit `Protocol` interfaces** def
    - Implements `MarketDataProvider` (`local_csv`, optional delayed `stooq_eod`) and `HistoricalDatasetService` (`historical_datasets`, `historical_dataset_bars`) with versioned CSV ingestion, validation reports, and missing-candle detection.
 
 4. **`backend/research/`**
-   - Implements causal, zero-lookahead technical indicators (`SMA`, `EMA`, `RSI`, `MACD`, `Bollinger Bands`, `ATR`, `Rolling Volatility`, `Volume MA`) and `ResearchIndicatorService`.
+   - Implements causal, zero-lookahead technical indicators (`SMA`, `EMA`, `RSI`, `MACD`, `Bollinger Bands`, `ATR`, `Rolling Volatility`, `Volume MA`), chronological walk-forward validation, bounded train+val optimization, statistical robustness/overfitting diagnostics, long-only multi-sleeve portfolio research, execution cost sensitivity sweeps, and multi-criteria balanced ranking.
 
 5. **`backend/strategies/`**
    - Implements `BaseResearchStrategy` & allowlisted `StrategyRegistry` (`sma_crossover`, `ema_crossover`, `rsi_threshold`, `bollinger_mean_reversion`, `macd_crossover`) with typed parameter validation and **zero Python `eval`/`exec`**.

@@ -1,0 +1,978 @@
+"use client";
+
+import * as React from "react";
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Layers,
+  PieChart,
+  RefreshCw,
+  ShieldAlert,
+  Sliders,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  CorrelationHeatmap,
+  SensitivityBarChart,
+  WalkForwardWindowChart,
+} from "@/components/research-charts";
+import {
+  fetchResearchExperiments,
+  recoverResearchExperiments,
+  runBootstrapAnalysis,
+  runExecutionSensitivity,
+  runMonteCarloAnalysis,
+  runMultiCriteriaComparison,
+  runOverfittingDiagnostics,
+  runParameterOptimization,
+  runParameterSensitivity,
+  runPortfolioResearch,
+  runWalkForward,
+  type BacktestRunItem,
+  type HistoricalDatasetItem,
+  type MultiComparisonResult,
+  type OptimizationRunResult,
+  type PortfolioAnalysisResult,
+  type ResearchExperimentItem,
+  type RobustnessResultPayload,
+  type StrategyDefinitionItem,
+  type WalkForwardRunResult,
+} from "@/lib/research-api";
+
+type QuantLabTab = "walkforward" | "optimize" | "robustness" | "portfolio" | "experiments";
+
+export function Phase5QuantLab({
+  datasets,
+  strategies,
+  selectedDatasetId,
+  selectedStrategyId,
+  strategyParams,
+  backtests,
+  selectedRun,
+  compareIds,
+  gapPolicy,
+}: {
+  datasets: HistoricalDatasetItem[];
+  strategies: StrategyDefinitionItem[];
+  selectedDatasetId: string;
+  selectedStrategyId: string;
+  strategyParams: Record<string, string>;
+  backtests: BacktestRunItem[];
+  selectedRun: BacktestRunItem | null;
+  compareIds: string[];
+  gapPolicy: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+}) {
+  const [activeTab, setActiveTab] = React.useState<QuantLabTab>("walkforward");
+  const [experiments, setExperiments] = React.useState<ResearchExperimentItem[]>([]);
+  const [labMessage, setLabMessage] = React.useState<string | null>(null);
+  const [labError, setLabError] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  // Walk-Forward state
+  const [wfMode, setWfMode] = React.useState<"ROLLING" | "EXPANDING">("ROLLING");
+  const [wfTrainBars, setWfTrainBars] = React.useState("30");
+  const [wfValBars, setWfValBars] = React.useState("15");
+  const [wfTestBars, setWfTestBars] = React.useState("15");
+  const [wfStepBars, setWfStepBars] = React.useState("15");
+  const [wfPurgeBars, setWfPurgeBars] = React.useState("2");
+  const [wfEmbargoBars, setWfEmbargoBars] = React.useState("1");
+  const [wfWarmupBars, setWfWarmupBars] = React.useState("5");
+  const [wfResult, setWfResult] = React.useState<WalkForwardRunResult | null>(null);
+
+  // Optimization state
+  const [optMethod, setOptMethod] = React.useState<"GRID" | "RANDOM">("GRID");
+  const [optAxisName, setOptAxisName] = React.useState("");
+  const [optAxisMin, setOptAxisMin] = React.useState("2");
+  const [optAxisMax, setOptAxisMax] = React.useState("6");
+  const [optAxisStep, setOptAxisStep] = React.useState("2");
+  const [optMaxTrials, setOptMaxTrials] = React.useState("25");
+  const [optSeed, setOptSeed] = React.useState("42");
+  const [optResult, setOptResult] = React.useState<OptimizationRunResult | null>(null);
+
+  // Robustness state
+  const [mcSimulations, setMcSimulations] = React.useState("500");
+  const [mcSeed, setMcSeed] = React.useState("42");
+  const [mcResult, setMcResult] = React.useState<RobustnessResultPayload | null>(null);
+  const [bootResult, setBootResult] = React.useState<RobustnessResultPayload | null>(null);
+  const [sensParam, setSensParam] = React.useState("");
+  const [sensValues, setSensValues] = React.useState("2,3,4,5,6");
+  const [sensResult, setSensResult] = React.useState<RobustnessResultPayload | null>(null);
+  const [overfitResult, setOverfitResult] = React.useState<RobustnessResultPayload | null>(null);
+
+  // Portfolio & Execution & Multi-Criteria state
+  const [portMethod, setPortMethod] = React.useState<
+    "EQUAL_WEIGHT" | "INVERSE_VOLATILITY" | "MIN_VARIANCE" | "RISK_PARITY" | "MAX_SHARPE"
+  >("RISK_PARITY");
+  const [portResult, setPortResult] = React.useState<PortfolioAnalysisResult | null>(null);
+  const [execResult, setExecResult] = React.useState<ResearchExperimentItem | null>(null);
+  const [multiCompResult, setMultiCompResult] = React.useState<MultiComparisonResult | null>(null);
+
+  const activeStrategy = strategies.find((s) => s.strategy_id === selectedStrategyId) ?? null;
+  const defaultNumericParam =
+    activeStrategy?.parameters.find((p) => p.param_type !== "choice")?.name ?? "fast_period";
+  const effectiveOptAxis = optAxisName.trim() || defaultNumericParam;
+  const effectiveSensParam = sensParam.trim() || defaultNumericParam;
+
+  const refreshExperiments = React.useCallback(async () => {
+    const res = await fetchResearchExperiments();
+    if (res.ok && res.payload?.data) {
+      setExperiments(res.payload.data);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    let active = true;
+    void (async () => {
+      const res = await fetchResearchExperiments();
+      if (active && res.ok && res.payload?.data) {
+        setExperiments(res.payload.data);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function parsedParams(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    if (!activeStrategy) return out;
+    for (const p of activeStrategy.parameters) {
+      const raw = strategyParams[p.name] ?? String(p.default);
+      out[p.name] = p.param_type === "int" ? Number.parseInt(raw, 10) : raw;
+    }
+    return out;
+  }
+
+  async function handleRunWalkForward() {
+    if (!selectedDatasetId || !selectedStrategyId) {
+      setLabError("Select a historical dataset and strategy first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    setLabMessage(null);
+    const res = await runWalkForward({
+      name: `WF-${selectedStrategyId}-${wfMode}`,
+      dataset_id: selectedDatasetId,
+      strategy_id: selectedStrategyId,
+      window_mode: wfMode,
+      train_bars: Number.parseInt(wfTrainBars, 10) || 30,
+      val_bars: Number.parseInt(wfValBars, 10) || 15,
+      test_bars: Number.parseInt(wfTestBars, 10) || 15,
+      step_bars: Number.parseInt(wfStepBars, 10) || 15,
+      purge_bars: Number.parseInt(wfPurgeBars, 10) || 0,
+      embargo_bars: Number.parseInt(wfEmbargoBars, 10) || 0,
+      warmup_bars: Number.parseInt(wfWarmupBars, 10) || 0,
+      base_params: parsedParams(),
+      gap_policy: gapPolicy,
+    });
+    if (res.ok && res.payload?.data) {
+      setWfResult(res.payload.data);
+      setLabMessage("Walk-forward validation completed with isolated OOS windows.");
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Walk-forward failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunOptimization() {
+    if (!selectedDatasetId || !selectedStrategyId) {
+      setLabError("Select a historical dataset and strategy first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    setLabMessage(null);
+    const res = await runParameterOptimization({
+      name: `OPT-${selectedStrategyId}-${optMethod}`,
+      dataset_id: selectedDatasetId,
+      strategy_id: selectedStrategyId,
+      axes: [
+        {
+          name: effectiveOptAxis,
+          min_value: Number(optAxisMin),
+          max_value: Number(optAxisMax),
+          step: Number(optAxisStep),
+        },
+      ],
+      fixed_params: parsedParams(),
+      search_method: optMethod,
+      max_trials: Number.parseInt(optMaxTrials, 10) || 25,
+      random_seed: Number.parseInt(optSeed, 10) || 42,
+      gap_policy: gapPolicy,
+    });
+    if (res.ok && res.payload?.data) {
+      setOptResult(res.payload.data);
+      setLabMessage("Parameter optimization finished strictly on train+validation splits.");
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Optimization failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunMonteCarlo() {
+    if (!selectedRun) {
+      setLabError("Select a backtest run in Section 5 first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const res = await runMonteCarloAnalysis({
+      name: `MC-${selectedRun.strategy_id}`,
+      backtest_run_id: selectedRun.id,
+      simulations: Number.parseInt(mcSimulations, 10) || 500,
+      random_seed: Number.parseInt(mcSeed, 10) || 42,
+      resample_mode: "BOTH",
+    });
+    if (res.ok && res.payload?.data) {
+      setMcResult(res.payload.data);
+      setLabMessage("Monte Carlo resampling finished.");
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Monte Carlo failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunBootstrap() {
+    if (!selectedRun) {
+      setLabError("Select a backtest run in Section 5 first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const res = await runBootstrapAnalysis({
+      name: `BOOT-${selectedRun.strategy_id}`,
+      backtest_run_id: selectedRun.id,
+      resamples: 1000,
+      confidence_level: "0.95",
+      random_seed: Number.parseInt(mcSeed, 10) || 42,
+    });
+    if (res.ok && res.payload?.data) {
+      setBootResult(res.payload.data);
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Bootstrap failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunSensitivity() {
+    if (!selectedDatasetId || !selectedStrategyId) {
+      setLabError("Select a dataset and strategy first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const vals = sensValues
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((v) => (/^-?\d+$/.test(v) ? Number.parseInt(v, 10) : v));
+    const res = await runParameterSensitivity({
+      name: `SENS-${selectedStrategyId}-${effectiveSensParam}`,
+      dataset_id: selectedDatasetId,
+      strategy_id: selectedStrategyId,
+      base_params: parsedParams(),
+      parameter_name: effectiveSensParam,
+      candidate_values: vals,
+      gap_policy: gapPolicy,
+    });
+    if (res.ok && res.payload?.data) {
+      setSensResult(res.payload.data);
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Sensitivity analysis failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunOverfitting() {
+    if (!selectedRun && !wfResult && !optResult) {
+      setLabError("Select a backtest run or run Walk-Forward / Optimization first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const srcId = wfResult?.experiment.id ?? optResult?.experiment.id;
+    const res = await runOverfittingDiagnostics({
+      name: "Overfitting & DSR Audit",
+      source_experiment_id: srcId,
+      backtest_run_id: selectedRun?.id,
+      num_trials_tested: optResult?.trials.length ?? 1,
+    });
+    if (res.ok && res.payload?.data) {
+      setOverfitResult(res.payload.data);
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Overfitting analysis failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunPortfolio() {
+    const runIds = compareIds.length >= 2 ? compareIds : backtests.slice(0, 2).map((b) => b.id);
+    if (runIds.length < 2) {
+      setLabError("Need at least 2 backtest runs (or select 2+ in Section 5) for portfolio research.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const res = await runPortfolioResearch({
+      name: `PORT-${portMethod}`,
+      backtest_run_ids: runIds,
+      optimization_method: portMethod,
+    });
+    if (res.ok && res.payload?.data) {
+      setPortResult(res.payload.data);
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Portfolio analysis failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunExecSensitivity() {
+    if (!selectedDatasetId || !selectedStrategyId) {
+      setLabError("Select a dataset and strategy first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const res = await runExecutionSensitivity({
+      name: `EXEC-${selectedStrategyId}`,
+      dataset_id: selectedDatasetId,
+      strategy_id: selectedStrategyId,
+      strategy_params: parsedParams(),
+      gap_policy: gapPolicy,
+    });
+    if (res.ok && res.payload?.data) {
+      setExecResult(res.payload.data);
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Execution sensitivity failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunMultiComparison() {
+    const runIds = compareIds.length >= 2 ? compareIds : backtests.slice(0, 2).map((b) => b.id);
+    if (runIds.length < 2) {
+      setLabError("Select 2+ backtest runs in Section 5 for multi-criteria comparison.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const res = await runMultiCriteriaComparison({
+      name: "Balanced Strategy Scorecard",
+      backtest_run_ids: runIds,
+      require_matching_assumptions: true,
+    });
+    if (res.ok && res.payload?.data) {
+      setMultiCompResult(res.payload.data);
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Multi-criteria comparison failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRecoverExperiments() {
+    setBusy(true);
+    const res = await recoverResearchExperiments();
+    if (res.ok) {
+      setLabMessage(`Recovered ${res.payload?.data?.length ?? 0} interrupted experiment(s).`);
+      await refreshExperiments();
+    }
+    setBusy(false);
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <BarChart3 className="h-4 w-4 text-primary" />
+          11. Phase 5 Quantitative Research &amp; Optimization Lab
+        </CardTitle>
+        <CardDescription>
+          Local-first walk-forward validation, bounded optimization (train+validation only),
+          Monte Carlo &amp; DSR overfitting diagnostics, long-only portfolio allocation, and
+          execution cost analysis. All outputs show statistical estimates, never guarantees.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {/* Tabs */}
+        <div className="flex flex-wrap gap-2 border-b border-border pb-3">
+          {(
+            [
+              ["walkforward", "Walk-Forward"],
+              ["optimize", "Optimization"],
+              ["robustness", "Robustness & Overfitting"],
+              ["portfolio", "Portfolio, Costs & Ranking"],
+              ["experiments", `Experiments (${experiments.length})`],
+            ] as Array<[QuantLabTab, string]>
+          ).map(([tabKey, label]) => (
+            <Button
+              key={tabKey}
+              type="button"
+              size="sm"
+              variant={activeTab === tabKey ? "default" : "outline"}
+              onClick={() => setActiveTab(tabKey)}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+
+        {labError ? (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            {labError}
+          </div>
+        ) : null}
+
+        {labMessage ? (
+          <div className="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {labMessage}
+          </div>
+        ) : null}
+
+        {/* WALK-FORWARD TAB */}
+        {activeTab === "walkforward" ? (
+          <div className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-4">
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Window Mode</span>
+                <select
+                  aria-label="Walk-Forward Mode"
+                  value={wfMode}
+                  onChange={(e) => setWfMode(e.target.value as "ROLLING" | "EXPANDING")}
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                >
+                  <option value="ROLLING">ROLLING</option>
+                  <option value="EXPANDING">EXPANDING</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Train / Val / Test Bars</span>
+                <div className="flex gap-1">
+                  <input
+                    aria-label="Train Bars"
+                    value={wfTrainBars}
+                    onChange={(e) => setWfTrainBars(e.target.value)}
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Val Bars"
+                    value={wfValBars}
+                    onChange={(e) => setWfValBars(e.target.value)}
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Test Bars"
+                    value={wfTestBars}
+                    onChange={(e) => setWfTestBars(e.target.value)}
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                </div>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Step / Purge / Embargo / Warmup</span>
+                <div className="flex gap-1">
+                  <input
+                    aria-label="Step Bars"
+                    value={wfStepBars}
+                    onChange={(e) => setWfStepBars(e.target.value)}
+                    className="w-1/4 rounded-md border border-border bg-background px-1.5 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Purge Bars"
+                    value={wfPurgeBars}
+                    onChange={(e) => setWfPurgeBars(e.target.value)}
+                    className="w-1/4 rounded-md border border-border bg-background px-1.5 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Embargo Bars"
+                    value={wfEmbargoBars}
+                    onChange={(e) => setWfEmbargoBars(e.target.value)}
+                    className="w-1/4 rounded-md border border-border bg-background px-1.5 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Warmup Bars"
+                    value={wfWarmupBars}
+                    onChange={(e) => setWfWarmupBars(e.target.value)}
+                    className="w-1/4 rounded-md border border-border bg-background px-1.5 py-1 text-xs"
+                  />
+                </div>
+              </label>
+              <div className="flex items-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy || datasets.length === 0}
+                  onClick={() => void handleRunWalkForward()}
+                >
+                  Run Walk-Forward Validation
+                </Button>
+              </div>
+            </div>
+
+            {wfResult ? (
+              <div className="space-y-3">
+                <div className="rounded-md border border-border bg-muted/20 p-3 text-xs">
+                  <p className="font-medium">
+                    Summary: {String(wfResult.experiment.summary?.windows_count ?? 0)} windows |
+                    Compounded OOS Return:{" "}
+                    <span className="font-mono">
+                      {String(wfResult.experiment.summary?.oos_compounded_return_pct ?? "Unavailable")}%
+                    </span>{" "}
+                    | Parameter Stability:{" "}
+                    <span className="font-mono">
+                      {String(wfResult.experiment.summary?.parameter_stability_ratio ?? "Unavailable")}
+                    </span>{" "}
+                    | OOS used for selection: <span className="font-mono">false</span>
+                  </p>
+                </div>
+                <WalkForwardWindowChart
+                  windows={wfResult.windows.map((w) => ({
+                    window_index: w.window_index,
+                    val_return_pct:
+                      w.val_metrics.total_return_pct != null
+                        ? Number(w.val_metrics.total_return_pct)
+                        : null,
+                    oos_return_pct:
+                      w.oos_net_return_pct != null ? Number(w.oos_net_return_pct) : null,
+                  }))}
+                />
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border text-muted-foreground">
+                      <tr>
+                        <th className="py-1.5 pr-3">Window</th>
+                        <th className="py-1.5 pr-3">Train</th>
+                        <th className="py-1.5 pr-3">Val</th>
+                        <th className="py-1.5 pr-3">OOS Test</th>
+                        <th className="py-1.5 pr-3">OOS Return %</th>
+                        <th className="py-1.5">OOS Trades</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {wfResult.windows.map((w) => (
+                        <tr key={w.window_index} className="border-b border-border/40 font-mono">
+                          <td className="py-1.5 pr-3">#{w.window_index}</td>
+                          <td className="py-1.5 pr-3">
+                            {w.train_start.slice(0, 10)}→{w.train_end.slice(0, 10)}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {w.val_start.slice(0, 10)}→{w.val_end.slice(0, 10)}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            {w.oos_start.slice(0, 10)}→{w.oos_end.slice(0, 10)}
+                          </td>
+                          <td className="py-1.5 pr-3">{w.oos_net_return_pct ?? "Unavailable"}</td>
+                          <td className="py-1.5">{w.oos_trades_count}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                No walk-forward run executed yet in this session. Chronological purge and embargo
+                prevent train/val/test leakage.
+              </p>
+            )}
+          </div>
+        ) : null}
+
+        {/* OPTIMIZATION TAB */}
+        {activeTab === "optimize" ? (
+          <div className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-5">
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Search Method</span>
+                <select
+                  aria-label="Search Method"
+                  value={optMethod}
+                  onChange={(e) => setOptMethod(e.target.value as "GRID" | "RANDOM")}
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                >
+                  <option value="GRID">GRID</option>
+                  <option value="RANDOM">RANDOM</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Parameter Axis</span>
+                <input
+                  aria-label="Optimization Axis Name"
+                  placeholder={defaultNumericParam}
+                  value={optAxisName}
+                  onChange={(e) => setOptAxisName(e.target.value)}
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Min / Max / Step</span>
+                <div className="flex gap-1">
+                  <input
+                    aria-label="Axis Min"
+                    value={optAxisMin}
+                    onChange={(e) => setOptAxisMin(e.target.value)}
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Axis Max"
+                    value={optAxisMax}
+                    onChange={(e) => setOptAxisMax(e.target.value)}
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Axis Step"
+                    value={optAxisStep}
+                    onChange={(e) => setOptAxisStep(e.target.value)}
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                </div>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Max Trials / Seed</span>
+                <div className="flex gap-1">
+                  <input
+                    aria-label="Max Trials"
+                    value={optMaxTrials}
+                    onChange={(e) => setOptMaxTrials(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Random Seed"
+                    value={optSeed}
+                    onChange={(e) => setOptSeed(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                </div>
+              </label>
+              <div className="flex items-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy || datasets.length === 0}
+                  onClick={() => void handleRunOptimization()}
+                >
+                  <Sliders className="mr-1.5 h-3.5 w-3.5" /> Run Optimization
+                </Button>
+              </div>
+            </div>
+
+            {optResult ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border text-muted-foreground">
+                    <tr>
+                      <th className="py-1.5 pr-3">Trial</th>
+                      <th className="py-1.5 pr-3">Params</th>
+                      <th className="py-1.5 pr-3">Train Score</th>
+                      <th className="py-1.5 pr-3">Val Score</th>
+                      <th className="py-1.5">Selected</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {optResult.trials.map((t) => (
+                      <tr key={t.trial_index} className="border-b border-border/40 font-mono">
+                        <td className="py-1.5 pr-3">#{t.trial_index}</td>
+                        <td className="py-1.5 pr-3">{JSON.stringify(t.params)}</td>
+                        <td className="py-1.5 pr-3">{t.train_score ?? "Unavailable"}</td>
+                        <td className="py-1.5 pr-3">{t.val_score ?? "Unavailable"}</td>
+                        <td className="py-1.5">{t.is_selected ? "SELECTED (Val)" : "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Optimization ranks trials strictly on training &amp; validation slices before optional
+                single-pass holdout evaluation.
+              </p>
+            )}
+          </div>
+        ) : null}
+
+        {/* ROBUSTNESS & OVERFITTING TAB */}
+        {activeTab === "robustness" ? (
+          <div className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-4">
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">MC Simulations / Seed</span>
+                <div className="flex gap-1">
+                  <input
+                    aria-label="Monte Carlo Simulations"
+                    value={mcSimulations}
+                    onChange={(e) => setMcSimulations(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Monte Carlo Seed"
+                    value={mcSeed}
+                    onChange={(e) => setMcSeed(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                </div>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Sensitivity Parameter &amp; Grid</span>
+                <div className="flex gap-1">
+                  <input
+                    aria-label="Sensitivity Parameter"
+                    placeholder={defaultNumericParam}
+                    value={sensParam}
+                    onChange={(e) => setSensParam(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Sensitivity Values"
+                    value={sensValues}
+                    onChange={(e) => setSensValues(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                </div>
+              </label>
+              <div className="flex flex-wrap items-end gap-2 sm:col-span-2">
+                <Button type="button" size="sm" disabled={busy} onClick={() => void handleRunMonteCarlo()}>
+                  Monte Carlo
+                </Button>
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunBootstrap()}>
+                  Bootstrap CI
+                </Button>
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunSensitivity()}>
+                  Sensitivity
+                </Button>
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunOverfitting()}>
+                  Overfitting / DSR
+                </Button>
+              </div>
+            </div>
+
+            {mcResult ? (
+              <div className="rounded-md border border-border p-3 text-xs">
+                <p className="font-semibold">
+                  Monte Carlo ({mcResult.sufficient_sample ? "Sufficient Sample" : "Insufficient Sample"})
+                </p>
+                <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-muted-foreground">
+                  {JSON.stringify(mcResult.results, null, 2)}
+                </pre>
+              </div>
+            ) : null}
+
+            {bootResult ? (
+              <div className="rounded-md border border-border p-3 text-xs">
+                <p className="font-semibold">Bootstrap Confidence Intervals</p>
+                <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-muted-foreground">
+                  {JSON.stringify(bootResult.results, null, 2)}
+                </pre>
+              </div>
+            ) : null}
+
+            {sensResult ? (
+              <div className="space-y-2 rounded-md border border-border p-3 text-xs">
+                <p className="flex items-center gap-1.5 font-semibold">
+                  <Activity className="h-3.5 w-3.5" />
+                  Sensitivity Sweep | Fragile: {String(sensResult.results.fragile)}
+                </p>
+                <SensitivityBarChart
+                  parameterName={effectiveSensParam}
+                  points={(
+                    (sensResult.results.points as Array<{
+                      parameter_value: string;
+                      score: string;
+                      is_baseline?: boolean;
+                    }>) ?? []
+                  ).map((p) => ({
+                    label: p.parameter_value,
+                    score: p.score && p.score !== "Unavailable" ? Number(p.score) : null,
+                    is_baseline: p.is_baseline,
+                  }))}
+                />
+              </div>
+            ) : null}
+
+            {overfitResult ? (
+              <div className="rounded-md border border-border p-3 text-xs">
+                <p className="flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                  Overfitting &amp; Deflated Sharpe Diagnostics
+                </p>
+                <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-muted-foreground">
+                  {JSON.stringify(overfitResult.results, null, 2)}
+                </pre>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* PORTFOLIO, COSTS & RANKING TAB */}
+        {activeTab === "portfolio" ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Long-Only Portfolio Method</span>
+                <select
+                  aria-label="Portfolio Method"
+                  value={portMethod}
+                  onChange={(e) =>
+                    setPortMethod(
+                      e.target.value as
+                        | "EQUAL_WEIGHT"
+                        | "INVERSE_VOLATILITY"
+                        | "MIN_VARIANCE"
+                        | "RISK_PARITY"
+                        | "MAX_SHARPE",
+                    )
+                  }
+                  className="rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                >
+                  <option value="EQUAL_WEIGHT">EQUAL_WEIGHT</option>
+                  <option value="INVERSE_VOLATILITY">INVERSE_VOLATILITY</option>
+                  <option value="MIN_VARIANCE">MIN_VARIANCE</option>
+                  <option value="RISK_PARITY">RISK_PARITY</option>
+                  <option value="MAX_SHARPE">MAX_SHARPE</option>
+                </select>
+              </label>
+              <Button type="button" size="sm" disabled={busy} onClick={() => void handleRunPortfolio()}>
+                <PieChart className="mr-1.5 h-3.5 w-3.5" /> Analyze Portfolio (1x Long-Only)
+              </Button>
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunExecSensitivity()}>
+                Execution Cost Grid
+              </Button>
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunMultiComparison()}>
+                <Layers className="mr-1.5 h-3.5 w-3.5" /> Multi-Criteria Ranking
+              </Button>
+            </div>
+
+            {portResult ? (
+              <div className="space-y-3 rounded-md border border-border p-3 text-xs">
+                <p className="font-semibold">
+                  Portfolio Allocation ({portResult.optimization_method}) | Estimation:{" "}
+                  {portResult.estimation_start.slice(0, 10)}→{portResult.estimation_end.slice(0, 10)} |
+                  OOS: {portResult.oos_start.slice(0, 10)}→{portResult.oos_end.slice(0, 10)}
+                </p>
+                <CorrelationHeatmap matrix={portResult.correlation_matrix} />
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <pre className="overflow-x-auto rounded border border-border bg-muted/20 p-2 font-mono text-[11px]">
+                    {JSON.stringify({ weights: portResult.weights, risk_contrib: portResult.risk_contributions }, null, 2)}
+                  </pre>
+                  <pre className="overflow-x-auto rounded border border-border bg-muted/20 p-2 font-mono text-[11px]">
+                    {JSON.stringify(portResult.oos_metrics, null, 2)}
+                  </pre>
+                </div>
+              </div>
+            ) : null}
+
+            {execResult ? (
+              <div className="rounded-md border border-border p-3 text-xs">
+                <p className="font-semibold">
+                  Execution Cost Sensitivity ({String(execResult.summary?.scenarios_count ?? 0)} scenarios)
+                </p>
+                <pre className="mt-1 max-h-56 overflow-auto font-mono text-[11px] text-muted-foreground">
+                  {JSON.stringify(execResult.summary, null, 2)}
+                </pre>
+              </div>
+            ) : null}
+
+            {multiCompResult ? (
+              <div className="rounded-md border border-border p-3 text-xs">
+                <p className="font-semibold">
+                  Multi-Criteria Strategy Ranking (Matched Assumptions:{" "}
+                  {String(multiCompResult.assumptions_matched)})
+                </p>
+                <div className="mt-2 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border text-muted-foreground">
+                      <tr>
+                        <th className="py-1 pr-3">Rank</th>
+                        <th className="py-1 pr-3">Strategy</th>
+                        <th className="py-1 pr-3">Composite Score</th>
+                        <th className="py-1">Run ID</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {multiCompResult.ranking.map((r) => (
+                        <tr key={r.backtest_run_id} className="border-b border-border/40 font-mono">
+                          <td className="py-1 pr-3">#{r.rank}</td>
+                          <td className="py-1 pr-3">{r.strategy_id}</td>
+                          <td className="py-1 pr-3">{r.composite_score}</td>
+                          <td className="py-1">{r.backtest_run_id.slice(0, 8)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* PERSISTED EXPERIMENTS ARCHIVE TAB */}
+        {activeTab === "experiments" ? (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-muted-foreground">
+                Reproducible Phase 5 quantitative research runs stored in PostgreSQL.
+              </p>
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRecoverExperiments()}>
+                <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Recover Interrupted Runs
+              </Button>
+            </div>
+            {experiments.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                No Phase 5 research experiments persisted yet.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border text-muted-foreground">
+                    <tr>
+                      <th className="py-1.5 pr-3">Type</th>
+                      <th className="py-1.5 pr-3">Name</th>
+                      <th className="py-1.5 pr-3">Strategy</th>
+                      <th className="py-1.5 pr-3">Status</th>
+                      <th className="py-1.5">Progress</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {experiments.map((exp) => (
+                      <tr key={exp.id} className="border-b border-border/40 font-mono">
+                        <td className="py-1.5 pr-3">{exp.experiment_type}</td>
+                        <td className="py-1.5 pr-3">{exp.name}</td>
+                        <td className="py-1.5 pr-3">{exp.strategy_id ?? "Multi"}</td>
+                        <td className="py-1.5 pr-3">{exp.status}</td>
+                        <td className="py-1.5">
+                          {exp.progress_completed}/{exp.progress_total}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}

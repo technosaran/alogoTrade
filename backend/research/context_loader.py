@@ -1,0 +1,242 @@
+"""Shared simulation context loading, metric serialization, and research job guards."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+import hashlib
+import json
+import threading
+from typing import Any
+import uuid
+from zoneinfo import ZoneInfo
+
+from sqlalchemy.orm import Session
+
+from backend.backtesting.engine import CorporateActionSpec
+from backend.core.domain import FeeSchedule, InstrumentSpec, MarketBar
+from backend.core.exceptions import ConflictError, DomainValidationError
+from backend.core.money import ZERO, format_decimal, round_money
+from backend.execution.fees import FeeScheduleService
+from backend.market_data.calendars import MarketCalendarService, compute_calendar_session_minutes
+from backend.market_data.datasets import HistoricalDatasetService
+from backend.storage.models.instruments import InstrumentModel
+from backend.storage.models.research import HistoricalDatasetModel
+
+OBJECTIVE_METRICS: tuple[str, ...] = (
+    "NET_RETURN_PCT",
+    "CAGR_PCT",
+    "SHARPE_RATIO",
+    "SORTINO_RATIO",
+    "CALMAR_RATIO",
+    "PROFIT_FACTOR",
+    "EXPECTANCY",
+    "BALANCED_SCORE",
+)
+
+_ACTIVE_JOBS_LOCK = threading.Lock()
+_ACTIVE_RESEARCH_JOBS = 0
+
+
+class ResearchConcurrencyGuard:
+    """Process-wide bounded concurrency guard for CPU-heavy Phase 5 research runs."""
+
+    def __init__(self, max_concurrent_jobs: int) -> None:
+        self._max_concurrent_jobs = max_concurrent_jobs
+        self._acquired = False
+
+    def __enter__(self) -> "ResearchConcurrencyGuard":
+        global _ACTIVE_RESEARCH_JOBS
+        with _ACTIVE_JOBS_LOCK:
+            if _ACTIVE_RESEARCH_JOBS >= self._max_concurrent_jobs:
+                raise ConflictError(
+                    f"Maximum concurrent research jobs ({self._max_concurrent_jobs}) active. "
+                    "Wait for an active run to complete or cancel an existing run."
+                )
+            _ACTIVE_RESEARCH_JOBS += 1
+            self._acquired = True
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        global _ACTIVE_RESEARCH_JOBS
+        if self._acquired:
+            with _ACTIVE_JOBS_LOCK:
+                _ACTIVE_RESEARCH_JOBS = max(0, _ACTIVE_RESEARCH_JOBS - 1)
+            self._acquired = False
+
+
+@dataclass(frozen=True)
+class ResolvedSimulationContext:
+    """Validated dataset, instrument, market bars, calendar, fees, and corporate actions."""
+
+    dataset: HistoricalDatasetModel
+    instrument: InstrumentModel
+    spec: InstrumentSpec
+    bars: list[MarketBar]
+    fee_schedule: FeeSchedule
+    session_minutes: int
+    corporate_actions: list[CorporateActionSpec]
+    gap_policy: str
+
+
+def normalize_gap_policy(gap_policy: str) -> str:
+    """Validate and normalize explicit dataset gap handling policy."""
+    clean = gap_policy.strip().upper()
+    if clean not in {"REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"}:
+        raise DomainValidationError(
+            "gap_policy must be 'REJECT_INCOMPLETE' or 'ALLOW_GAPS_EXPLICIT'."
+        )
+    return clean
+
+
+def validate_corporate_actions_unique(
+    corporate_actions: Sequence[CorporateActionSpec],
+) -> list[CorporateActionSpec]:
+    """Validate corporate actions have unique (action_type, ex_date) entries."""
+    ca_list = list(corporate_actions)
+    seen: set[tuple[str, str]] = set()
+    for ca in ca_list:
+        key = (ca.action_type.strip().upper(), ca.ex_date.isoformat())
+        if key in seen:
+            raise DomainValidationError(
+                f"Duplicate corporate action '{ca.action_type}' on ex_date "
+                f"{ca.ex_date.isoformat()} rejected to prevent double adjustment."
+            )
+        seen.add(key)
+    return ca_list
+
+
+def load_simulation_context(
+    session: Session,
+    *,
+    dataset_id: uuid.UUID,
+    start_timestamp: datetime | None = None,
+    end_timestamp: datetime | None = None,
+    gap_policy: str = "REJECT_INCOMPLETE",
+    fee_schedule_code: str | None = None,
+    corporate_actions: Sequence[CorporateActionSpec] = (),
+) -> ResolvedSimulationContext:
+    """Load and fail-closed validate historical bars, fees, and calendar session metadata."""
+    clean_gap_policy = normalize_gap_policy(gap_policy)
+    ca_list = validate_corporate_actions_unique(corporate_actions)
+
+    datasets = HistoricalDatasetService()
+    fees = FeeScheduleService()
+    calendars = MarketCalendarService()
+
+    dataset, instrument, bars = datasets.load_market_bars(
+        session,
+        dataset_id,
+        start=start_timestamp,
+        end=end_timestamp,
+    )
+    if dataset.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
+        dataset.rejected_count > 0
+    ):
+        raise DomainValidationError(
+            f"Dataset '{dataset.id}' has status '{dataset.status}' with "
+            f"{dataset.rejected_count} rejected rows and cannot be used for research."
+        )
+    if clean_gap_policy == "REJECT_INCOMPLETE" and (
+        dataset.missing_bars_count > 0 or dataset.status == "INCOMPLETE"
+    ):
+        raise DomainValidationError(
+            f"Dataset '{dataset.id}' contains {dataset.missing_bars_count} missing bars "
+            f"(status='{dataset.status}') and gap_policy='REJECT_INCOMPLETE' forbids silent use."
+        )
+    if len(bars) < 2:
+        raise DomainValidationError(
+            "Dataset selection contains fewer than 2 chronological bars; cannot run simulation."
+        )
+    if len(ca_list) > 0 and dataset.is_adjusted:
+        raise DomainValidationError(
+            "Corporate actions cannot be applied to a dataset marked is_adjusted=True."
+        )
+
+    spec = datasets._instruments.to_spec(instrument)
+    as_of_date = bars[0].timestamp.astimezone(ZoneInfo(spec.timezone)).date()
+    fee_schedule = fees.resolve_for_instrument(
+        session,
+        schedule_code=fee_schedule_code,
+        region=spec.instrument_id.region,
+        segment=spec.segment,
+        currency=spec.instrument_id.currency,
+        as_of_date=as_of_date,
+        exchange=spec.instrument_id.exchange,
+    )
+    cal = calendars.get_calendar(session, spec.calendar_code)
+    session_minutes = compute_calendar_session_minutes(cal)
+    return ResolvedSimulationContext(
+        dataset=dataset,
+        instrument=instrument,
+        spec=spec,
+        bars=bars,
+        fee_schedule=fee_schedule,
+        session_minutes=session_minutes,
+        corporate_actions=ca_list,
+        gap_policy=clean_gap_policy,
+    )
+
+
+def serialize_json_value(value: Any) -> Any:
+    """Convert Decimal/UUID/datetime recursively into deterministic JSON-serializable primitives."""
+    if isinstance(value, Decimal):
+        return format_decimal(value)
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): serialize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [serialize_json_value(item) for item in value]
+    return value
+
+
+def serialize_metrics(metrics: dict[str, Any]) -> dict[str, object]:
+    """Serialize computed backtest metric map with explicit string-encoded Decimals."""
+    serialized = serialize_json_value(metrics)
+    return serialized if isinstance(serialized, dict) else {}
+
+
+def canonical_params_hash(params: dict[str, Any]) -> str:
+    """Compute a stable SHA-256 hash for a strategy parameter configuration."""
+    normalized = serialize_json_value(params)
+    payload = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def extract_objective_score(metrics: dict[str, Any], objective: str) -> Decimal | None:
+    """Extract scalar selection score from metrics dict without inventing missing ratios."""
+    clean_obj = objective.strip().upper()
+    if clean_obj not in OBJECTIVE_METRICS:
+        raise DomainValidationError(
+            f"Unsupported selection objective '{objective}'. "
+            f"Supported: {', '.join(OBJECTIVE_METRICS)}."
+        )
+    metric_key_map = {
+        "NET_RETURN_PCT": "total_return_pct",
+        "CAGR_PCT": "cagr_pct",
+        "SHARPE_RATIO": "sharpe_ratio",
+        "SORTINO_RATIO": "sortino_ratio",
+        "CALMAR_RATIO": "calmar_ratio",
+        "PROFIT_FACTOR": "profit_factor",
+        "EXPECTANCY": "expectancy",
+    }
+    if clean_obj in metric_key_map:
+        raw = metrics.get(metric_key_map[clean_obj])
+        if raw is None:
+            return None
+        return Decimal(str(raw))
+
+    # BALANCED_SCORE: reward Sharpe + return while penalizing maximum drawdown.
+    total_ret = metrics.get("total_return_pct")
+    max_dd = metrics.get("max_drawdown_pct")
+    sharpe = metrics.get("sharpe_ratio")
+    if total_ret is None or max_dd is None:
+        return None
+    ret_dec = Decimal(str(total_ret))
+    dd_dec = abs(Decimal(str(max_dd)))
+    sharpe_dec = Decimal(str(sharpe)) if sharpe is not None else ZERO
+    score = (sharpe_dec * Decimal("10")) + (ret_dec * Decimal("0.5")) - (dd_dec * Decimal("0.75"))
+    return round_money(score)

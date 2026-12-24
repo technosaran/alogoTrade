@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     PAPER_MAX_BAR_AGE_HOURS: int = Field(default=72, ge=1, le=8760)
     PAPER_MAX_INTRADAY_BAR_AGE_MINUTES: int = Field(default=60, ge=1, le=1440)
     PAPER_ALLOW_EOD_FILLS: bool = False
+    MAX_CONCURRENT_RESEARCH_JOBS: int = Field(default=2, ge=1, le=8)
+    MAX_OPTIMIZATION_TRIALS_CAP: int = Field(default=200, ge=1, le=1000)
 
     @field_validator("API_V1_PREFIX")
     @classmethod

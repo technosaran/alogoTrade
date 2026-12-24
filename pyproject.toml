@@ -71,3 +71,7 @@ warn_unused_ignores = true
 disallow_any_generics = true
 plugins = ["pydantic.mypy"]
 files = ["backend", "tests", "scripts"]
+
+[[tool.mypy.overrides]]
+module = ["scipy", "scipy.*"]
+ignore_missing_imports = true
