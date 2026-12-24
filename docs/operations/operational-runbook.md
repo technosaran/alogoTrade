@@ -49,15 +49,21 @@ This runbook documents the verified, zero-cost, local-first operating procedures
    .\.venv\Scripts\python.exe -m alembic upgrade head
    .\.venv\Scripts\python.exe -m alembic current
    ```
-4. **Recommended Hardening — Least-Privilege Application Role:** Run the API server under a non-owner, non-superuser role (rather than the schema owner) so PostgreSQL role ACLs reinforce the `BEFORE UPDATE/DELETE/TRUNCATE` triggers:
+4. **Recommended Hardening — Least-Privilege Application Role:** Run the API server under a non-owner, non-superuser role (rather than the migration owner `quant_user`) so PostgreSQL role ACLs reinforce the `BEFORE UPDATE/DELETE/TRUNCATE` triggers:
    ```sql
-   CREATE ROLE quant_app_role WITH LOGIN PASSWORD '<strong_app_password>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
+   CREATE ROLE quant_app_role WITH LOGIN PASSWORD '<strong_app_password>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
    GRANT USAGE ON SCHEMA public TO quant_app_role;
    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO quant_app_role;
    REVOKE UPDATE, DELETE, TRUNCATE ON journal_entries, ledger_postings, paper_session_events, execution_reconciliation_runs, audit_events, order_state_transitions, corporate_actions FROM quant_app_role;
    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO quant_app_role;
+
+   -- Required for future Alembic migrations executed by <migration_owner> (e.g., quant_user):
+   ALTER DEFAULT PRIVILEGES FOR ROLE quant_user IN SCHEMA public
+     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO quant_app_role;
+   ALTER DEFAULT PRIVILEGES FOR ROLE quant_user IN SCHEMA public
+     GRANT USAGE, SELECT ON SEQUENCES TO quant_app_role;
    ```
-   Then set `DATABASE_URL` in `.env` to use `quant_app_role` for runtime while retaining the admin/owner URL strictly for Alembic migrations.
+   Set `DATABASE_URL` in `.env` to `quant_app_role` for runtime (`uvicorn`), while running `alembic upgrade head` under the migration owner (`quant_user`). Whenever a future migration adds a new append-only audit/ledger table, explicitly run `REVOKE UPDATE, DELETE, TRUNCATE ON <new_table> FROM quant_app_role;`.
 
 ---
 
@@ -214,3 +220,23 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 3. **Unverified Holiday Schedules & Corporate Actions:** Bundled 2026 calendars ship as `SAMPLE_DEFAULT`, and manual calendar imports remain `USER_ATTESTED`. Corporate actions are manual (`UNVERIFIED_MANUAL`).
 4. **Database Role Assumption:** PostgreSQL cluster superusers or table owners can still alter triggers (`ALTER TABLE ... DISABLE TRIGGER`); run runtime API services under non-owner `quant_app_role`.
 5. **Single-Process Local Operation:** No external job scheduler or broker gateway daemon is active; bar processing (`/process-bar` / `/process-pending`) is triggered explicitly via API/UI or local scripts.
+
+---
+
+## 14. Verification Tiers & User Actions Still Required
+
+Keep the four verification tiers strictly distinct:
+
+1. **Automated GitHub Actions CI (`ubuntu-latest`):**
+   - Verifies Ruff formatting/lint, Mypy, backend unit/E2E tests, frontend ESLint/TSC/Vitest/Next.js build, PostgreSQL 16.8 integration + Alembic lifecycle + Bash backup/restore integration against an ephemeral CI container, and Docker Compose build/health/readiness.
+   - CI passing proves code and ephemeral container behavior; it does **not** prove your local workstation database, `.env`, or external backup media are configured.
+2. **Automated Repository Test Suites:**
+   - [test_backup_restore_scripts.py](../../tests/unit/test_backup_restore_scripts.py) tests `scripts/backup_postgres.ps1`, `scripts/restore_postgres.ps1`, `scripts/backup_postgres.sh`, and `scripts/restore_postgres.sh` edge cases (invalid names, empty dumps, missing/mismatched checksums, overwrite guard, confirmation mismatch/match) using isolated temporary directories and deterministic stub CLI binaries so both PowerShell and Bash branches run without touching real databases.
+   - [test_postgres_connectivity.py](../../tests/integration/test_postgres_connectivity.py) runs against live PostgreSQL (`TEST_DATABASE_URL` / `DATABASE_URL`), verifying migrations (`0001`–`0009`), concurrency locking, least-privilege role & `ALTER DEFAULT PRIVILEGES`, DB-level `UPDATE`/`DELETE`/`TRUNCATE` rejection, and live Bash backup/restore + reconciliation on restored data (when native `pg_dump`/`psql`/`bash` exist).
+3. **Local Operational Drills (Isolated Temporary Docker PostgreSQL Containers Only):**
+   - Verified locally against temporary `postgres:16.8-alpine` test databases (leaving any user data volume untouched): UTC initialization, `quant_app_role` + default privileges, 20 HTTP paper trading scenarios, abrupt OS `TerminateProcess` crash + fresh `uvicorn` restart + idempotent bar replay + `BALANCED` reconciliation, PowerShell & Git Bash `pg_dump`/`pg_restore` into scratch databases with SHA-256 verification, explicit overwrite confirmation on scratch DB, and direct reconciliation on the restored database.
+   - **Host Environment Note:** Native Windows `psql`/`pg_dump`/`pg_restore` binaries are not installed on this workstation; local PostgreSQL drills ran via Docker Desktop (`-ContainerName` / `CONTAINER_NAME`).
+4. **User Actions Still Required Before Active Local Use:**
+   - Create `.env` from `.env.example` with local-only credentials and `TRADING_MODE=paper` (`LIVE_TRADING_ENABLED=false`).
+   - Start your active local PostgreSQL database, run `init.sql` (`UTC`), run `alembic upgrade head`, and provision `quant_app_role` + `ALTER DEFAULT PRIVILEGES`.
+   - Schedule `scripts/backup_postgres.ps1` (or `.sh`) and manually encrypt + copy verified dumps & `.sha256` files to an external USB SSD (offsite backups are not automated).

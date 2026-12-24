@@ -84,7 +84,11 @@ try {
         if (-not $ConfirmOverwrite) {
             Write-Error "Target database '$TargetDatabase' already exists. Refusing to overwrite active database without -ConfirmOverwrite. Pass a non-active -TargetDatabase name for safe restore testing."
         }
-        $typed = Read-Host "WARNING: Overwriting active database '$TargetDatabase'. Type '$TargetDatabase' to confirm"
+        $typed = if ([Console]::IsInputRedirected) {
+            [Console]::In.ReadLine()
+        } else {
+            Read-Host "WARNING: Overwriting active database '$TargetDatabase'. Type '$TargetDatabase' to confirm"
+        }
         if ($typed -ne $TargetDatabase) {
             Write-Error "Confirmation mismatch. Restore aborted without modifying '$TargetDatabase'."
         }

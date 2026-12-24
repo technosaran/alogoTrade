@@ -58,6 +58,7 @@ $ChecksumPath = "${DumpPath}.sha256"
 
 try {
     $env:PGPASSWORD = $DbPassword
+    $BackupSucceeded = $false
     if (-not [string]::IsNullOrWhiteSpace($ContainerName)) {
         $dockerCmd = Get-Command docker -ErrorAction Stop
         $ContainerTmp = "/tmp/$DumpFileName"
@@ -87,6 +88,7 @@ try {
 
     $FileInfo = Get-Item $DumpPath
     if ($FileInfo.Length -le 0) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $DumpPath
         throw "Backup file '$DumpPath' is empty."
     }
 
@@ -98,6 +100,7 @@ try {
     )
 
     Write-Output "PASS: Backup created and verified at $DumpPath (SHA256: $Hash)"
+    $BackupSucceeded = $true
 
     $AllDumps = Get-ChildItem -Path $BackupDir -Filter "${DbName}_*.dump" | Sort-Object LastWriteTimeUtc -Descending
     $Cutoff = (Get-Date).ToUniversalTime().AddDays(-$RetentionDays)
@@ -111,5 +114,8 @@ try {
         }
     }
 } finally {
+    if (-not $BackupSucceeded) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $DumpPath, $ChecksumPath
+    }
     Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 }

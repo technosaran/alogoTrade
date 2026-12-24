@@ -72,9 +72,9 @@ export PGPASSWORD="${DB_PASSWORD}"
 trap 'unset PGPASSWORD' EXIT
 
 if [[ -n "${CONTAINER_NAME}" ]]; then
-  DB_EXISTS="$(docker exec -e PGPASSWORD="${DB_PASSWORD}" "${CONTAINER_NAME}" psql -U "${DB_USER}" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '${TARGET_DB}';")"
+  DB_EXISTS="$(docker exec -e PGPASSWORD="${DB_PASSWORD}" "${CONTAINER_NAME}" psql -U "${DB_USER}" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '${TARGET_DB}';" | tr -d '\r[:space:]')"
 else
-  DB_EXISTS="$(psql -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '${TARGET_DB}';")"
+  DB_EXISTS="$(psql -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '${TARGET_DB}';" | tr -d '\r[:space:]')"
 fi
 
 if [[ "${DB_EXISTS}" == "1" ]]; then
@@ -83,6 +83,7 @@ if [[ "${DB_EXISTS}" == "1" ]]; then
     exit 1
   fi
   read -r -p "WARNING: Overwriting active database '${TARGET_DB}'. Type '${TARGET_DB}' to confirm: " TYPED
+  TYPED="${TYPED%$'\r'}"
   if [[ "${TYPED}" != "${TARGET_DB}" ]]; then
     echo "ABORTED: Confirmation mismatch." >&2
     exit 1

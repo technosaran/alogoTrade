@@ -4,6 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from urllib.parse import urlparse
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -509,5 +514,164 @@ def test_live_postgresql_connectivity() -> None:
         command.upgrade(alembic_cfg, "head")
         with manager.get_session_factory()() as p1_check:
             assert PortfolioAccountingService().verify_trial_balance(p1_check, acct_id).is_balanced
+
+        # Verify least-privilege app role, default privileges for future migrations, & immutability
+        with manager.get_engine().connect() as role_conn:
+            owner_name = str(role_conn.execute(text("SELECT current_user;")).scalar_one())
+            role_conn.execute(
+                text(
+                    "DO $$ BEGIN "
+                    "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quant_p41_app') THEN "
+                    "CREATE ROLE quant_p41_app WITH LOGIN PASSWORD 'p41_app_pw' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; "
+                    "END IF; "
+                    "END $$;"
+                )
+            )
+            role_flags = role_conn.execute(
+                text(
+                    "SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls "
+                    "FROM pg_roles WHERE rolname = 'quant_p41_app';"
+                )
+            ).one()
+            assert tuple(role_flags) == (False, False, False, False)
+
+            role_conn.execute(text("GRANT USAGE ON SCHEMA public TO quant_p41_app;"))
+            role_conn.execute(
+                text(
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public "
+                    "TO quant_p41_app;"
+                )
+            )
+            role_conn.execute(
+                text(
+                    "REVOKE UPDATE, DELETE, TRUNCATE ON "
+                    "journal_entries, ledger_postings, paper_session_events, "
+                    "execution_reconciliation_runs, audit_events, order_state_transitions, "
+                    "corporate_actions FROM quant_p41_app;"
+                )
+            )
+            role_conn.execute(
+                text("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO quant_p41_app;")
+            )
+            role_conn.execute(
+                text(
+                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_name} IN SCHEMA public "
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO quant_p41_app;"
+                )
+            )
+            role_conn.execute(
+                text(
+                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_name} IN SCHEMA public "
+                    "GRANT USAGE, SELECT ON SEQUENCES TO quant_p41_app;"
+                )
+            )
+            role_conn.execute(text("CREATE TABLE IF NOT EXISTS _p41_future_tbl (id integer);"))
+            role_conn.commit()
+
+        parsed_url = urlparse(db_url)
+        app_url = (
+            f"postgresql+psycopg://quant_p41_app:p41_app_pw@"
+            f"{parsed_url.hostname or '127.0.0.1'}:{parsed_url.port or 5432}{parsed_url.path}"
+        )
+        app_mgr = DatabaseManager(
+            Settings(_env_file=None, DATABASE_URL=app_url, TRADING_MODE="paper")
+        )
+        try:
+            with app_mgr.get_engine().connect() as app_conn:
+                # Default privileges must grant access on newly created future migration table
+                assert (
+                    app_conn.execute(text("SELECT count(*) FROM _p41_future_tbl;")).scalar_one()
+                    == 0
+                )
+                for mut_sql in (
+                    "UPDATE audit_events SET actor = 'tamper'",
+                    "DELETE FROM audit_events",
+                    "TRUNCATE TABLE audit_events",
+                    "UPDATE paper_session_events SET summary = 'tamper'",
+                    "DELETE FROM execution_reconciliation_runs",
+                    "TRUNCATE TABLE order_state_transitions",
+                    "DELETE FROM journal_entries",
+                    "UPDATE ledger_postings SET amount = 0",
+                ):
+                    with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                        app_conn.execute(text(mut_sql))
+                        app_conn.commit()
+                    app_conn.rollback()
+        finally:
+            app_mgr.dispose()
+            with manager.get_engine().begin() as drop_conn:
+                drop_conn.execute(text("DROP TABLE IF EXISTS _p41_future_tbl;"))
+
+        # When native pg_dump/pg_restore/psql/createdb & bash exist (e.g., Ubuntu CI),
+        # run live backup_postgres.sh & restore_postgres.sh against a separate scratch DB
+        bash_exe = shutil.which("bash")
+        if (
+            os.name != "nt"
+            and bash_exe is not None
+            and all(shutil.which(cmd) for cmd in ("pg_dump", "pg_restore", "psql", "createdb"))
+            and parsed_url.username
+            and parsed_url.password
+        ):
+            repo_root = Path(__file__).resolve().parents[2]
+            src_db = parsed_url.path.lstrip("/")
+            scratch_db = f"{src_db}_p41_restore_ci"
+            restore_url = (
+                f"postgresql+psycopg://{parsed_url.username}:{parsed_url.password}@"
+                f"{parsed_url.hostname or '127.0.0.1'}:{parsed_url.port or 5432}/{scratch_db}"
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                env_sh = os.environ.copy()
+                env_sh["BACKUP_DIR"] = tmpdir
+                env_sh["POSTGRES_HOST"] = parsed_url.hostname or "127.0.0.1"
+                env_sh["POSTGRES_PORT"] = str(parsed_url.port or 5432)
+                env_sh["POSTGRES_DB"] = src_db
+                env_sh["POSTGRES_USER"] = parsed_url.username
+                env_sh["POSTGRES_PASSWORD"] = parsed_url.password
+
+                subprocess.run(  # noqa: S603
+                    [bash_exe, str(repo_root / "scripts" / "backup_postgres.sh")],
+                    env=env_sh,
+                    check=True,
+                )
+                dumps = list(Path(tmpdir).glob(f"{src_db}_*.dump"))
+                assert len(dumps) == 1 and dumps[0].stat().st_size > 0
+                subprocess.run(  # noqa: S603
+                    [
+                        bash_exe,
+                        str(repo_root / "scripts" / "restore_postgres.sh"),
+                        "--backup-file",
+                        str(dumps[0]),
+                        "--target-db",
+                        scratch_db,
+                    ],
+                    env=env_sh,
+                    check=True,
+                )
+                restored_mgr = DatabaseManager(
+                    Settings(_env_file=None, DATABASE_URL=restore_url, TRADING_MODE="paper")
+                )
+                try:
+                    with restored_mgr.get_session_factory()() as r_sess:
+                        tz = str(r_sess.execute(text("SHOW TIMEZONE;")).scalar_one()).strip()
+                        assert tz == "UTC"
+                        rep_restored = ExecutionReconciliationService(
+                            settings=p3_settings
+                        ).reconcile_account(r_sess, account_id=acct_id, as_of_utc=p3_bar_ts2)
+                        assert rep_restored.status == "BALANCED"
+                        assert rep_restored.discrepancy_count == 0
+                        assert (
+                            PortfolioAccountingService()
+                            .verify_trial_balance(r_sess, acct_id)
+                            .is_balanced
+                        )
+                finally:
+                    restored_mgr.dispose()
+                    with (
+                        manager.get_engine()
+                        .connect()
+                        .execution_options(isolation_level="AUTOCOMMIT") as admin_conn
+                    ):
+                        admin_conn.execute(text(f"DROP DATABASE IF EXISTS {scratch_db};"))
     finally:
         manager.dispose()

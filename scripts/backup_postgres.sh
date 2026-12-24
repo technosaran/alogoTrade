@@ -25,6 +25,10 @@ if [[ -z "${DB_PASSWORD}" ]]; then
   echo "FAIL: POSTGRES_PASSWORD must be set in environment or .env." >&2
   exit 1
 fi
+if [[ ! "${DB_NAME}" =~ ^[A-Za-z0-9_]+$ ]]; then
+  echo "FAIL: Invalid POSTGRES_DB name '${DB_NAME}'. Use only letters, digits, and underscores." >&2
+  exit 1
+fi
 
 mkdir -p "${BACKUP_DIR}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -32,8 +36,9 @@ DUMP_FILENAME="${DB_NAME}_${TIMESTAMP}.dump"
 DUMP_PATH="${BACKUP_DIR}/${DUMP_FILENAME}"
 CHECKSUM_PATH="${DUMP_PATH}.sha256"
 
+SUCCESS="false"
 export PGPASSWORD="${DB_PASSWORD}"
-trap 'unset PGPASSWORD' EXIT
+trap 'unset PGPASSWORD; if [[ "${SUCCESS}" != "true" ]]; then rm -f "${DUMP_PATH}" "${CHECKSUM_PATH}"; fi' EXIT
 
 if [[ -n "${CONTAINER_NAME}" ]]; then
   docker exec -e PGPASSWORD="${DB_PASSWORD}" "${CONTAINER_NAME}" \
@@ -46,11 +51,13 @@ else
 fi
 
 if [[ ! -s "${DUMP_PATH}" ]]; then
+  rm -f "${DUMP_PATH}"
   echo "FAIL: Backup file is empty: ${DUMP_PATH}" >&2
   exit 1
 fi
 
 (cd "${BACKUP_DIR}" && sha256sum "${DUMP_FILENAME}" > "${DUMP_FILENAME}.sha256")
+SUCCESS="true"
 echo "PASS: Backup created and verified at ${DUMP_PATH}"
 
 mapfile -t DUMPS < <(ls -1t "${BACKUP_DIR}/${DB_NAME}_"*.dump 2>/dev/null || true)
