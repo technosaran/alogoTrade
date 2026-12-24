@@ -242,6 +242,8 @@ class PortfolioAnalysisRequest(BaseModel):
     min_weight: StrictDecimal = Decimal("0")
     max_weight: StrictDecimal = Decimal("0.60")
     risk_free_rate: StrictDecimal = Decimal("0")
+    target_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    fx_dataset_by_currency: dict[str, uuid.UUID] | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 

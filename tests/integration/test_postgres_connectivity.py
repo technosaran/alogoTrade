@@ -506,47 +506,186 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     p3_conn.commit()
                 p3_conn.rollback()
 
-        # Verify Phase 5 durable multi-session job lifecycle on real PostgreSQL
+        # Verify Phase 5 database-level concurrency control & job lifecycle on real PostgreSQL
         p5_factory = manager.get_session_factory()
-        with p5_factory() as p5_sess:
-            p5_audit = AuditService()
-            pg_exp_id, existed = create_or_get_pending_experiment(
+        p5_audit = AuditService()
+
+        # Clean up any prior rows so concurrency tests start from an empty active-job table
+        with p5_factory() as clean_sess:
+            clean_sess.execute(text("DELETE FROM research_experiments;"))
+            clean_sess.commit()
+
+        # A. Empty active table + 6 simultaneous PostgreSQL transactions with limit=2 -> strictly 2
+        from concurrent.futures import ThreadPoolExecutor as _PgPool
+        import threading as _pg_th
+
+        from backend.core.exceptions import ConflictError as _PgConflict
+
+        pg_barrier_empty = _pg_th.Barrier(6)
+
+        def _pg_submit(idx: int, idemp: str | None = None) -> str:
+            pg_barrier_empty.wait(timeout=10.0)
+            try:
+                eid, _ = create_or_get_pending_experiment(
+                    factory=p5_factory,
+                    fallback_session=None,
+                    experiment_type="OPTIMIZATION",
+                    name=f"PG-Burst-{idx}",
+                    strategy_id="sma_crossover",
+                    strategy_version="1.0.0",
+                    dataset_id=None,
+                    dataset_version=None,
+                    dataset_checksum_sha256=None,
+                    timeframe="1d",
+                    random_seed=idx,
+                    config_json={},
+                    assumptions_json={},
+                    warnings_json=[],
+                    progress_total=5,
+                    max_concurrent_jobs=2,
+                    idempotency_key=idemp,
+                    request_id=f"pg-burst-{idx}",
+                    audit_service=p5_audit,
+                )
+                return f"OK:{eid}"
+            except _PgConflict:
+                return "CONFLICT"
+
+        with _PgPool(max_workers=6) as pg_pool:
+            burst_empty = list(pg_pool.map(_pg_submit, range(6)))
+        assert sum(1 for r in burst_empty if r.startswith("OK:")) == 2
+        assert sum(1 for r in burst_empty if r == "CONFLICT") == 4
+
+        # B. Limit already reached -> failed admission rolls back & releases advisory lock cleanly
+        with pytest.raises(_PgConflict):
+            create_or_get_pending_experiment(
                 factory=p5_factory,
-                fallback_session=p5_sess,
+                fallback_session=None,
                 experiment_type="OPTIMIZATION",
-                name="PG-Integration-Lock-Job",
+                name="PG-OverLimit",
                 strategy_id="sma_crossover",
                 strategy_version="1.0.0",
                 dataset_id=None,
                 dataset_version=None,
                 dataset_checksum_sha256=None,
                 timeframe="1d",
-                random_seed=42,
+                random_seed=99,
                 config_json={},
                 assumptions_json={},
                 warnings_json=[],
                 progress_total=5,
                 max_concurrent_jobs=2,
-                idempotency_key="pg-p51-idemp",
-                request_id="pg-p51",
+                idempotency_key=None,
+                request_id="pg-over",
                 audit_service=p5_audit,
             )
-            assert existed is False
-            cancelled_pg = request_experiment_cancellation(
+
+        # C. Recover 1 abandoned job (leaving 1 active with limit=2) -> simultaneous burst admits 1
+        with p5_factory() as p5_mod:
+            first_id = uuid.UUID(
+                next(r.split(":", 1)[1] for r in burst_empty if r.startswith("OK:"))
+            )
+            cancel_pg = request_experiment_cancellation(
                 factory=p5_factory,
-                fallback_session=p5_sess,
-                experiment_id=pg_exp_id,
-                request_id="pg-p51-cancel",
+                fallback_session=p5_mod,
+                experiment_id=first_id,
+                request_id="pg-p52-cancel",
                 audit_service=p5_audit,
             )
-            assert cancelled_pg.status == "CANCEL_REQUESTED"
+            assert cancel_pg.status == "CANCEL_REQUESTED"
+            # Cancel stays active until recovered/completed; mark FAILED directly to leave 1 active
+            row0 = p5_mod.get(
+                __import__(
+                    "backend.storage.models.phase5_research", fromlist=["ResearchExperimentModel"]
+                ).ResearchExperimentModel,
+                first_id,
+            )
+            assert row0 is not None
+            row0.status = "CANCELLED"
+            p5_mod.commit()
+
+        pg_barrier_one = _pg_th.Barrier(4)
+
+        def _pg_submit_one(idx: int) -> str:
+            pg_barrier_one.wait(timeout=10.0)
+            try:
+                eid, _ = create_or_get_pending_experiment(
+                    factory=p5_factory,
+                    fallback_session=None,
+                    experiment_type="OPTIMIZATION",
+                    name=f"PG-Slot2-{idx}",
+                    strategy_id="sma_crossover",
+                    strategy_version="1.0.0",
+                    dataset_id=None,
+                    dataset_version=None,
+                    dataset_checksum_sha256=None,
+                    timeframe="1d",
+                    random_seed=idx,
+                    config_json={},
+                    assumptions_json={},
+                    warnings_json=[],
+                    progress_total=5,
+                    max_concurrent_jobs=2,
+                    idempotency_key=None,
+                    request_id=f"pg-slot2-{idx}",
+                    audit_service=p5_audit,
+                )
+                return f"OK:{eid}"
+            except _PgConflict:
+                return "CONFLICT"
+
+        with _PgPool(max_workers=4) as pg_pool:
+            burst_one = list(pg_pool.map(_pg_submit_one, range(4)))
+        assert sum(1 for r in burst_one if r.startswith("OK:")) == 1
+        assert sum(1 for r in burst_one if r == "CONFLICT") == 3
+
+        # D. Recover remaining abandoned jobs -> frees all capacity for concurrent idempotency test
+        with p5_factory() as p5_rec_sess:
             rec_pg = recover_abandoned_experiments(
                 factory=p5_factory,
-                fallback_session=p5_sess,
-                request_id="pg-p51-rec",
+                fallback_session=p5_rec_sess,
+                request_id="pg-p52-rec",
                 audit_service=p5_audit,
             )
-            assert any(r.id == pg_exp_id and r.status == "CANCELLED" for r in rec_pg)
+            assert len(rec_pg) == 2
+
+        pg_barrier_idemp = _pg_th.Barrier(5)
+
+        def _pg_idemp(idx: int) -> str:
+            pg_barrier_idemp.wait(timeout=10.0)
+            eid, _ = create_or_get_pending_experiment(
+                factory=p5_factory,
+                fallback_session=None,
+                experiment_type="WALK_FORWARD",
+                name="PG-Idemp-Burst",
+                strategy_id="sma_crossover",
+                strategy_version="1.0.0",
+                dataset_id=None,
+                dataset_version=None,
+                dataset_checksum_sha256=None,
+                timeframe="1d",
+                random_seed=idx,
+                config_json={},
+                assumptions_json={},
+                warnings_json=[],
+                progress_total=3,
+                max_concurrent_jobs=2,
+                idempotency_key="pg-concurrent-idemp-key",
+                request_id=f"pg-idemp-{idx}",
+                audit_service=p5_audit,
+            )
+            return str(eid)
+
+        with _PgPool(max_workers=5) as pg_pool:
+            pg_idemp_ids = list(pg_pool.map(_pg_idemp, range(5)))
+        assert len(set(pg_idemp_ids)) == 1
+        with p5_factory() as clean_sess2:
+            recover_abandoned_experiments(
+                factory=p5_factory,
+                fallback_session=clean_sess2,
+                request_id="pg-p52-rec2",
+                audit_service=p5_audit,
+            )
 
         # Verify 0010 -> 0009 -> 0008 -> 0007 -> 0006 -> ... downgrade & re-upgrade
         command.downgrade(alembic_cfg, "0009_phase3_remediation")

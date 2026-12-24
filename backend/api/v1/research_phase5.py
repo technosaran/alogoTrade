@@ -672,6 +672,8 @@ def run_portfolio_analysis(
         min_weight=body.min_weight,
         max_weight=body.max_weight,
         risk_free_rate=body.risk_free_rate,
+        target_currency=body.target_currency,
+        fx_dataset_by_currency=body.fx_dataset_by_currency,
         idempotency_key=body.idempotency_key,
         request_id=request_id,
     )

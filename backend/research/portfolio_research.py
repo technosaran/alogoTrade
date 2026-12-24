@@ -15,14 +15,17 @@ from sqlalchemy.orm import Session
 from backend.backtesting.engine import BacktestingEngine
 from backend.backtesting.metrics import compute_periods_per_year
 from backend.core.config import Settings, get_settings
+from backend.core.domain import AssetClass
 from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, format_decimal, round_money
+from backend.market_data.datasets import HistoricalDatasetService
 from backend.monitoring.audit import AuditService
 from backend.research.context_loader import (
     ResearchConcurrencyGuard,
     load_simulation_context,
     serialize_json_value,
 )
+from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.phase5_research import (
     PortfolioResearchRunModel,
     ResearchExperimentModel,
@@ -51,9 +54,265 @@ class PortfolioSleeveSpec:
     gap_policy: str = "REJECT_INCOMPLETE"
 
 
+@dataclass(frozen=True)
+class _SleeveMetadata:
+    """Validated metadata and return map for a single portfolio sleeve."""
+
+    label: str
+    timeframe: str
+    currency: str
+    calendar_code: str
+    timezone: str
+    session_minutes_per_day: int
+    returns_by_timestamp: dict[datetime, float]
+
+
+def _extract_validated_return_series(
+    label: str,
+    equity_points: Sequence[object],
+) -> dict[datetime, float]:
+    """Validate strictly ascending non-duplicate timestamps and finite returns."""
+    if len(equity_points) < 2:
+        raise DomainValidationError(f"Sleeve '{label}' has fewer than 2 equity observations.")
+
+    returns_map: dict[datetime, float] = {}
+    prev_ts: datetime | None = None
+    prev_eq: float | None = None
+
+    for pt in equity_points:
+        raw_ts = pt.bar_timestamp  # type: ignore[attr-defined]
+        ts_utc = (raw_ts if raw_ts.tzinfo else raw_ts.replace(tzinfo=UTC)).astimezone(UTC)
+        cur_eq = float(pt.equity)  # type: ignore[attr-defined]
+        if not math.isfinite(cur_eq) or cur_eq <= 0.0:
+            raise DomainValidationError(
+                f"Sleeve '{label}' contains invalid non-positive or non-finite equity at "
+                f"{ts_utc.isoformat()}."
+            )
+        if prev_ts is not None and prev_eq is not None:
+            if ts_utc == prev_ts:
+                raise DomainValidationError(
+                    f"Sleeve '{label}' contains duplicate timestamp {ts_utc.isoformat()}."
+                )
+            if ts_utc < prev_ts:
+                raise DomainValidationError(
+                    f"Sleeve '{label}' has non-chronological timestamps at {ts_utc.isoformat()}."
+                )
+            ret = (cur_eq - prev_eq) / prev_eq
+            if not math.isfinite(ret):
+                raise DomainValidationError(
+                    f"Sleeve '{label}' produced non-finite return at {ts_utc.isoformat()}."
+                )
+            returns_map[ts_utc] = ret
+        prev_ts = ts_utc
+        prev_eq = cur_eq
+
+    return returns_map
+
+
+def _validate_portfolio_compatibility(
+    sleeves_meta: Sequence[_SleeveMetadata],
+    *,
+    allow_mixed_currencies: bool = False,
+) -> tuple[str, str, str, str, int]:
+    """Enforce compatible currency (unless FX conversion configured), timeframe & calendar."""
+    currencies = sorted({m.currency for m in sleeves_meta})
+    if len(currencies) != 1 and not allow_mixed_currencies:
+        raise DomainValidationError(
+            "Unsupported mixed-currency portfolio configuration: sleeves span currencies "
+            f"{currencies} without a configured FX conversion dataset (FX conversion unsupported)."
+        )
+
+    timeframes = sorted({m.timeframe for m in sleeves_meta})
+    if len(timeframes) != 1:
+        raise DomainValidationError(
+            f"Incompatible portfolio sleeve timeframes: {timeframes}. "
+            "All sleeves must share the same observation frequency."
+        )
+
+    calendars = sorted({m.calendar_code for m in sleeves_meta})
+    timezones = sorted({m.timezone for m in sleeves_meta})
+    if len(calendars) != 1 or len(timezones) != 1:
+        raise DomainValidationError(
+            f"Incompatible portfolio exchange calendars/timezones: calendars={calendars}, "
+            f"timezones={timezones}. Calendar alignment cannot be mixed silently."
+        )
+
+    session_mins = sorted({m.session_minutes_per_day for m in sleeves_meta})
+    if len(session_mins) != 1:
+        raise DomainValidationError(
+            f"Incompatible portfolio session_minutes_per_day assumptions: {session_mins}."
+        )
+
+    return currencies[0], timeframes[0], calendars[0], timezones[0], session_mins[0]
+
+
+def _load_and_apply_fx_conversions(
+    session: Session,
+    sleeves_meta: Sequence[_SleeveMetadata],
+    *,
+    target_currency: str | None,
+    fx_dataset_by_currency: dict[str, uuid.UUID] | None,
+    common_timeframe: str,
+) -> tuple[list[_SleeveMetadata], str, str, list[dict[str, object]], list[str]]:
+    """Convert non-base sleeves strictly via persisted AssetClass.FX datasets; never invent FX."""
+    currencies = sorted({m.currency for m in sleeves_meta})
+    fx_map = {k.strip().upper(): v for k, v in (fx_dataset_by_currency or {}).items()}
+    if target_currency is not None:
+        base_ccy = target_currency.strip().upper()
+        if len(base_ccy) != 3:
+            raise DomainValidationError("target_currency must be a 3-letter ISO currency code.")
+    else:
+        base_ccy = currencies[0]
+
+    needs_fx = any(m.currency != base_ccy for m in sleeves_meta)
+    if not needs_fx:
+        return (
+            list(sleeves_meta),
+            base_ccy,
+            "COMMON_CURRENCY_REQUIRED_NO_SYNTHETIC_FX",
+            [],
+            [],
+        )
+
+    if not fx_map:
+        raise DomainValidationError(
+            "Unsupported mixed-currency portfolio configuration: sleeves span currencies "
+            f"{currencies} targeting '{base_ccy}' without configured FX conversion datasets."
+        )
+
+    ds_svc = HistoricalDatasetService()
+    fx_returns_cache: dict[str, tuple[dict[datetime, float], dict[str, object]]] = {}
+    warnings: list[str] = []
+    fx_provenance: list[dict[str, object]] = []
+    converted: list[_SleeveMetadata] = []
+
+    for m in sleeves_meta:
+        if m.currency == base_ccy:
+            converted.append(m)
+            continue
+
+        fx_ds_id = fx_map.get(m.currency)
+        if fx_ds_id is None:
+            raise DomainValidationError(
+                f"Unsupported mixed-currency portfolio configuration: missing FX conversion "
+                f"dataset for '{m.currency}->{base_ccy}'."
+            )
+
+        if m.currency not in fx_returns_cache:
+            fx_ds, fx_inst, fx_bars = ds_svc.load_market_bars(session, fx_ds_id)
+            if fx_ds.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
+                fx_ds.rejected_count > 0
+            ):
+                raise DomainValidationError(
+                    f"FX conversion dataset '{fx_ds.id}' has status '{fx_ds.status}' "
+                    "and cannot be used."
+                )
+            if fx_inst.asset_class.strip().upper() != AssetClass.FX.value:
+                raise DomainValidationError(
+                    f"FX conversion dataset '{fx_ds.id}' references non-FX instrument "
+                    f"'{fx_inst.symbol}' ({fx_inst.asset_class})."
+                )
+            if fx_inst.currency.strip().upper() != base_ccy:
+                raise DomainValidationError(
+                    f"FX dataset '{fx_ds.id}' quotes '{fx_inst.currency}' instead of target "
+                    f"currency '{base_ccy}'."
+                )
+            if fx_ds.timeframe.strip() != common_timeframe:
+                raise DomainValidationError(
+                    f"FX dataset '{fx_ds.id}' timeframe '{fx_ds.timeframe}' does not match "
+                    f"portfolio timeframe '{common_timeframe}'."
+                )
+            if len(fx_bars) < 2:
+                raise DomainValidationError(
+                    f"FX dataset '{fx_ds.id}' contains fewer than 2 chronological bars."
+                )
+
+            fx_ret_map: dict[datetime, float] = {}
+            prev_ts: datetime | None = None
+            prev_close: float | None = None
+            for bar in fx_bars:
+                ts_utc = (
+                    bar.timestamp if bar.timestamp.tzinfo else bar.timestamp.replace(tzinfo=UTC)
+                ).astimezone(UTC)
+                cur_close = float(bar.close)
+                if not math.isfinite(cur_close) or cur_close <= 0.0:
+                    raise DomainValidationError(
+                        f"FX dataset '{fx_ds.id}' has invalid close price at {ts_utc.isoformat()}."
+                    )
+                if prev_ts is not None and prev_close is not None:
+                    if ts_utc <= prev_ts:
+                        raise DomainValidationError(
+                            f"FX dataset '{fx_ds.id}' has non-ascending/duplicate timestamps."
+                        )
+                    fx_ret = (cur_close - prev_close) / prev_close
+                    if not math.isfinite(fx_ret):
+                        raise DomainValidationError(
+                            f"FX dataset '{fx_ds.id}' produced non-finite FX return."
+                        )
+                    fx_ret_map[ts_utc] = fx_ret
+                prev_ts = ts_utc
+                prev_close = cur_close
+
+            prov = {
+                "from_currency": m.currency,
+                "to_currency": base_ccy,
+                "fx_dataset_id": str(fx_ds.id),
+                "fx_dataset_version": fx_ds.version,
+                "fx_checksum_sha256": fx_ds.checksum_sha256,
+                "fx_symbol": fx_inst.symbol,
+                "fx_source": fx_ds.source,
+            }
+            fx_returns_cache[m.currency] = (fx_ret_map, prov)
+            fx_provenance.append(prov)
+            if fx_ds.missing_bars_count > 0:
+                warnings.append(
+                    f"FX dataset '{fx_inst.symbol}' has {fx_ds.missing_bars_count} missing bars; "
+                    "non-overlapping timestamps are excluded without synthetic interpolation."
+                )
+
+        fx_ret_map, _ = fx_returns_cache[m.currency]
+        aligned_conv: dict[datetime, float] = {}
+        for ts, r_asset in m.returns_by_timestamp.items():
+            if ts not in fx_ret_map:
+                continue
+            r_fx = fx_ret_map[ts]
+            conv_ret = ((1.0 + r_asset) * (1.0 + r_fx)) - 1.0
+            if not math.isfinite(conv_ret):
+                raise DomainValidationError(
+                    f"FX-converted return for '{m.label}' is non-finite at {ts.isoformat()}."
+                )
+            aligned_conv[ts] = conv_ret
+
+        dropped_fx = len(m.returns_by_timestamp) - len(aligned_conv)
+        if dropped_fx > 0:
+            warnings.append(
+                f"Sleeve '{m.label}' excluded {dropped_fx} return(s) lacking matching "
+                f"persisted FX observations ({m.currency}->{base_ccy}); no FX rates fabricated."
+            )
+        converted.append(
+            _SleeveMetadata(
+                label=m.label,
+                timeframe=m.timeframe,
+                currency=base_ccy,
+                calendar_code=m.calendar_code,
+                timezone=m.timezone,
+                session_minutes_per_day=m.session_minutes_per_day,
+                returns_by_timestamp=aligned_conv,
+            )
+        )
+
+    return (
+        converted,
+        base_ccy,
+        f"PERSISTED_FX_DATASETS_TO_{base_ccy}",
+        fx_provenance,
+        warnings,
+    )
+
+
 def _portfolio_window_metrics(
     port_returns: np.ndarray,
-    periods_per_year: float,
+    periods_per_year: float | None,
 ) -> dict[str, object]:
     """Compute realized return, volatility, Sharpe, and max drawdown on an equity return slice."""
     if len(port_returns) < 2:
@@ -64,29 +323,45 @@ def _portfolio_window_metrics(
             "annualized_volatility_pct": "Unavailable",
             "sharpe_ratio": "Unavailable",
             "max_drawdown_pct": "Unavailable",
+            "annualization_status": "UNAVAILABLE",
         }
     equity = np.cumprod(1.0 + port_returns)
     total_ret = (equity[-1] - 1.0) * 100.0
     mean_r = float(np.mean(port_returns))
-    ann_ret = (
-        ((equity[-1] ** (periods_per_year / len(port_returns))) - 1.0) * 100.0
-        if equity[-1] > 0
-        else -100.0
-    )
     std_r = float(np.std(port_returns, ddof=1))
-    ann_vol = std_r * math.sqrt(periods_per_year) * 100.0
-    sharpe = (mean_r / std_r) * math.sqrt(periods_per_year) if std_r > 1e-12 else None
     peaks = np.maximum.accumulate(np.concatenate([[1.0], equity]))
     dd = np.max((peaks - np.concatenate([[1.0], equity])) / np.where(peaks > 0, peaks, 1.0)) * 100.0
+
+    if periods_per_year is None:
+        ann_ret_str = "Unavailable"
+        ann_vol_str = "Unavailable"
+        sharpe_str = "Unavailable"
+        ann_status = "UNAVAILABLE"
+    else:
+        ann_ret = (
+            ((equity[-1] ** (periods_per_year / len(port_returns))) - 1.0) * 100.0
+            if equity[-1] > 0
+            else -100.0
+        )
+        ann_vol = std_r * math.sqrt(periods_per_year) * 100.0
+        sharpe = (mean_r / std_r) * math.sqrt(periods_per_year) if std_r > 1e-12 else None
+        ann_ret_str = format_decimal(round_money(Decimal(str(ann_ret))))
+        ann_vol_str = format_decimal(round_money(Decimal(str(ann_vol))))
+        sharpe_str = (
+            format_decimal(round_money(Decimal(str(sharpe))))
+            if sharpe is not None
+            else "Unavailable"
+        )
+        ann_status = "AVAILABLE"
+
     return {
         "bars_count": len(port_returns),
         "total_return_pct": format_decimal(round_money(Decimal(str(total_ret)))),
-        "annualized_return_pct": format_decimal(round_money(Decimal(str(ann_ret)))),
-        "annualized_volatility_pct": format_decimal(round_money(Decimal(str(ann_vol)))),
-        "sharpe_ratio": format_decimal(round_money(Decimal(str(sharpe))))
-        if sharpe is not None
-        else "Unavailable",
+        "annualized_return_pct": ann_ret_str,
+        "annualized_volatility_pct": ann_vol_str,
+        "sharpe_ratio": sharpe_str,
         "max_drawdown_pct": format_decimal(round_money(Decimal(str(dd)))),
+        "annualization_status": ann_status,
     }
 
 
@@ -225,6 +500,8 @@ class PortfolioResearchService:
         min_weight: Decimal = ZERO,
         max_weight: Decimal = Decimal("0.60"),
         risk_free_rate: Decimal = ZERO,
+        target_currency: str | None = None,
+        fx_dataset_by_currency: dict[str, uuid.UUID] | None = None,
         idempotency_key: str | None = None,
         request_id: str = "portfolio-research",
     ) -> tuple[ResearchExperimentModel, PortfolioResearchRunModel]:
@@ -262,9 +539,7 @@ class PortfolioResearchService:
                 ).scalar_one()
                 return existing, pr
 
-        sleeve_series: dict[str, dict[datetime, float]] = {}
-        labels: list[str] = []
-        periods_per_year = 252.0
+        sleeves_meta: list[_SleeveMetadata] = []
         warnings: list[str] = []
 
         if backtest_run_ids:
@@ -274,6 +549,11 @@ class PortfolioResearchService:
                 run = session.get(BacktestRunModel, run_id)
                 if run is None:
                     raise ResourceNotFoundError(f"Backtest run '{run_id}' not found.")
+                inst = session.get(InstrumentModel, run.instrument_id)
+                if inst is None:
+                    raise ResourceNotFoundError(
+                        f"Instrument '{run.instrument_id}' for backtest run '{run.id}' not found."
+                    )
                 label = f"{run.strategy_id}#{idx + 1}({str(run.id)[:8]})"
                 eq_rows = list(
                     session.execute(
@@ -284,27 +564,24 @@ class PortfolioResearchService:
                     .scalars()
                     .all()
                 )
-                ret_map: dict[datetime, float] = {}
-                for j in range(1, len(eq_rows)):
-                    prev_eq = float(eq_rows[j - 1].equity)
-                    cur_eq = float(eq_rows[j].equity)
-                    if prev_eq > 0.0:
-                        ts_utc = eq_rows[j].bar_timestamp
-                        ts_key = ts_utc if ts_utc.tzinfo else ts_utc.replace(tzinfo=UTC)
-                        ret_map[ts_key.astimezone(UTC)] = (cur_eq - prev_eq) / prev_eq
-                sleeve_series[label] = ret_map
-                labels.append(label)
-                if idx == 0:
-                    ppy_pair = compute_periods_per_year(
-                        run.timeframe, session_minutes_per_day=run.session_minutes_per_day
+                ret_map = _extract_validated_return_series(label, eq_rows)
+                sleeves_meta.append(
+                    _SleeveMetadata(
+                        label=label,
+                        timeframe=run.timeframe.strip(),
+                        currency=inst.currency.strip().upper(),
+                        calendar_code=inst.calendar_code.strip().upper(),
+                        timezone=inst.timezone.strip(),
+                        session_minutes_per_day=run.session_minutes_per_day,
+                        returns_by_timestamp=ret_map,
                     )
-                    periods_per_year = float(ppy_pair[0]) if ppy_pair is not None else 252.0
+                )
         else:
             if len(sleeves) < 2 or len(sleeves) > 10:
                 raise DomainValidationError("Provide between 2 and 10 portfolio sleeves.")
             seen_labels: set[str] = set()
             with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
-                for idx, sl in enumerate(sleeves):
+                for sl in sleeves:
                     label = sl.label.strip()
                     if not label or label in seen_labels:
                         raise DomainValidationError(
@@ -318,7 +595,7 @@ class PortfolioResearchService:
                     )
                     sim = self._engine.simulate_in_memory(
                         spec=ctx.spec,
-                        timeframe=ctx.dataset.timeframe,
+                        timeframe=ctx.timeframe,
                         bars=ctx.bars,
                         fee_schedule=ctx.fee_schedule,
                         session_minutes=ctx.session_minutes,
@@ -328,23 +605,65 @@ class PortfolioResearchService:
                         slippage_bps=sl.slippage_bps,
                         gap_policy=ctx.gap_policy,
                         corporate_actions=ctx.corporate_actions,
-                        dataset_checksum_sha256=ctx.dataset.checksum_sha256,
-                        dataset_status=ctx.dataset.status,
+                        dataset_checksum_sha256=ctx.dataset_checksum_sha256,
+                        dataset_status=ctx.dataset_status,
                     )
-                    ret_map = {}
-                    for j in range(1, len(sim.equity_points)):
-                        prev_eq = float(sim.equity_points[j - 1].equity)
-                        cur_eq = float(sim.equity_points[j].equity)
-                        if prev_eq > 0.0:
-                            ts_key = sim.equity_points[j].bar_timestamp.astimezone(UTC)
-                            ret_map[ts_key] = (cur_eq - prev_eq) / prev_eq
-                    sleeve_series[label] = ret_map
-                    labels.append(label)
-                    if idx == 0:
-                        ppy_pair = compute_periods_per_year(
-                            ctx.dataset.timeframe, session_minutes_per_day=ctx.session_minutes
+                    ret_map = _extract_validated_return_series(label, sim.equity_points)
+                    sleeves_meta.append(
+                        _SleeveMetadata(
+                            label=label,
+                            timeframe=ctx.timeframe.strip(),
+                            currency=ctx.instrument.currency.strip().upper(),
+                            calendar_code=ctx.instrument.calendar_code.strip().upper(),
+                            timezone=ctx.instrument.timezone.strip(),
+                            session_minutes_per_day=ctx.session_minutes,
+                            returns_by_timestamp=ret_map,
                         )
-                        periods_per_year = float(ppy_pair[0]) if ppy_pair is not None else 252.0
+                    )
+
+        (
+            _,
+            common_timeframe,
+            common_calendar_code,
+            common_timezone,
+            common_session_minutes,
+        ) = _validate_portfolio_compatibility(
+            sleeves_meta,
+            allow_mixed_currencies=bool(fx_dataset_by_currency),
+        )
+
+        (
+            sleeves_meta,
+            common_currency,
+            fx_conversion_policy,
+            fx_provenance,
+            fx_warnings,
+        ) = _load_and_apply_fx_conversions(
+            session,
+            sleeves_meta,
+            target_currency=target_currency,
+            fx_dataset_by_currency=fx_dataset_by_currency,
+            common_timeframe=common_timeframe,
+        )
+        warnings.extend(fx_warnings)
+
+        ppy_pair = compute_periods_per_year(
+            common_timeframe, session_minutes_per_day=common_session_minutes
+        )
+        periods_per_year: float | None = float(ppy_pair[0]) if ppy_pair is not None else None
+        annualization_basis = ppy_pair[1] if ppy_pair is not None else "UNAVAILABLE"
+        if periods_per_year is None:
+            warnings.append(
+                f"Annualized portfolio metrics marked Unavailable: annualization frequency "
+                f"unverified for timeframe '{common_timeframe}' / session={common_session_minutes}."
+            )
+            if clean_method == "MAX_SHARPE" and risk_free_rate != ZERO:
+                raise DomainValidationError(
+                    "MAX_SHARPE with non-zero risk_free_rate requires verified annualization."
+                )
+
+        labels = [m.label for m in sleeves_meta]
+        sleeve_series = {m.label: m.returns_by_timestamp for m in sleeves_meta}
 
         n_assets = len(labels)
         min_w_f = float(min_weight)
@@ -358,12 +677,27 @@ class PortfolioResearchService:
                 f"Infeasible constraints: max_weight ({max_weight}) * {n_assets} sleeves < 1.0."
             )
 
-        # Inner-join aligned timestamps chronologically
+        # Inner-join aligned timestamps chronologically; never zero-fill missing observations
+        union_ts = sorted({ts for m in sleeves_meta for ts in m.returns_by_timestamp})
         common_ts: set[datetime] | None = None
         for label in labels:
             keys = set(sleeve_series[label].keys())
             common_ts = keys if common_ts is None else (common_ts & keys)
         aligned_ts = sorted(common_ts or ())
+        excluded_union_count = len(union_ts) - len(aligned_ts)
+        excluded_by_sleeve = {
+            m.label: {
+                "total_observations": len(m.returns_by_timestamp),
+                "excluded_non_common_observations": len(m.returns_by_timestamp) - len(aligned_ts),
+                "missing_from_union_observations": len(union_ts) - len(m.returns_by_timestamp),
+            }
+            for m in sleeves_meta
+        }
+        if excluded_union_count > 0:
+            warnings.append(
+                f"{excluded_union_count} timestamp(s) across the union of sleeves did not align "
+                "and were excluded via strict inner join without zero-filling missing returns."
+            )
         if len(aligned_ts) < 20:
             raise DomainValidationError(
                 f"Insufficient overlapping return observations ({len(aligned_ts)} < 20 required) "
@@ -374,6 +708,10 @@ class PortfolioResearchService:
             [[sleeve_series[label][ts] for label in labels] for ts in aligned_ts],
             dtype=float,
         )
+        if not np.all(np.isfinite(matrix)):
+            raise DomainValidationError(
+                "Aligned portfolio return matrix contains non-finite values."
+            )
         split_idx = max(10, int(len(aligned_ts) * float(estimation_ratio)))
         if len(aligned_ts) - split_idx < 5:
             raise DomainValidationError(
@@ -387,13 +725,14 @@ class PortfolioResearchService:
         cov_bar = np.cov(est_mat, rowvar=False, ddof=1)
         if cov_bar.ndim == 0:
             cov_bar = np.asarray([[float(cov_bar)]])
+        cov_scale = periods_per_year if periods_per_year is not None else 1.0
         # Regularize slightly for numerical stability if singular
-        cov_ann = (cov_bar * periods_per_year) + (np.eye(n_assets) * 1e-10)
+        cov_ann = (cov_bar * cov_scale) + (np.eye(n_assets) * 1e-10)
         stds_ann = np.sqrt(np.clip(np.diag(cov_ann), 1e-12, None))
         corr = np.corrcoef(est_mat, rowvar=False)
         corr = np.nan_to_num(corr, nan=0.0)
         np.fill_diagonal(corr, 1.0)
-        mean_ann = np.mean(est_mat, axis=0) * periods_per_year
+        mean_ann = np.mean(est_mat, axis=0) * cov_scale
         rf_f = float(risk_free_rate)
 
         bounds = [(min_w_f, max_w_f) for _ in range(n_assets)]
@@ -529,7 +868,27 @@ class PortfolioResearchService:
             "min_weight": format_decimal(min_weight),
             "max_weight": format_decimal(max_weight),
             "estimation_ratio": format_decimal(estimation_ratio),
+            "currency": common_currency,
+            "fx_conversion_policy": fx_conversion_policy,
+            "fx_datasets_used": fx_provenance,
+            "timeframe": common_timeframe,
+            "calendar_code": common_calendar_code,
+            "timezone": common_timezone,
+            "session_minutes_per_day": common_session_minutes,
+            "periods_per_year": periods_per_year if periods_per_year is not None else "Unavailable",
+            "annualization_basis": annualization_basis,
+            "covariance_scale": "ANNUALIZED"
+            if periods_per_year is not None
+            else "PER_BAR_UNANNUALIZED",
             "aligned_observations": len(aligned_ts),
+            "union_observations": len(union_ts),
+            "excluded_observations_count": excluded_union_count,
+            "common_observation_range": {
+                "start": aligned_ts[0].isoformat(),
+                "end": aligned_ts[-1].isoformat(),
+            },
+            "excluded_observations_by_sleeve": excluded_by_sleeve,
+            "missing_observation_policy": "INNER_JOIN_EXCLUDE_NEVER_ZERO_FILL",
         }
 
         now_utc = datetime.now(UTC)

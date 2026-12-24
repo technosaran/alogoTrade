@@ -1,14 +1,14 @@
 """Durable local-first Phase 5 research job lifecycle across independent DB sessions."""
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 import threading
 from typing import Any
 import uuid
 
-from sqlalchemy import Engine, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Engine, func, select, text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.core.exceptions import ConflictError, ResourceNotFoundError
@@ -19,6 +19,9 @@ from backend.storage.models.phase5_research import ResearchExperimentModel
 _ACTIVE_WORKERS_LOCK = threading.Lock()
 _ACTIVE_WORKER_EXP_IDS: set[uuid.UUID] = set()
 _ACTIVE_WORKER_THREADS: dict[uuid.UUID, threading.Thread] = {}
+_SQLITE_ADMISSION_LOCK = threading.Lock()
+# Dedicated 64-bit PostgreSQL transaction advisory lock key for Phase 5 research job admission.
+_RESEARCH_ADMISSION_LOCK_KEY = 5052026
 
 
 def resolve_session_factory(
@@ -87,6 +90,35 @@ def has_active_workers() -> bool:
         return bool(_ACTIVE_WORKER_THREADS)
 
 
+def _target_dialect_name(
+    factory: sessionmaker[Session] | None,
+    fallback_session: Session | None,
+) -> str:
+    """Return SQLAlchemy dialect name for admission locking strategy selection."""
+    if fallback_session is not None:
+        bind = fallback_session.get_bind()
+        return bind.dialect.name
+    if factory is not None:
+        temp_sess = factory()
+        try:
+            return temp_sess.get_bind().dialect.name
+        finally:
+            temp_sess.close()
+    return "unknown"
+
+
+def _acquire_db_admission_lock(sess: Session) -> None:
+    """Acquire database-level lock BEFORE checking active jobs and hold until commit/rollback."""
+    dialect = sess.get_bind().dialect.name
+    if dialect == "postgresql":
+        sess.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_key)"),
+            {"lock_key": _RESEARCH_ADMISSION_LOCK_KEY},
+        )
+    elif dialect == "sqlite" and not sess.in_transaction():
+        sess.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def create_or_get_pending_experiment(
     *,
     factory: sessionmaker[Session] | None,
@@ -109,9 +141,20 @@ def create_or_get_pending_experiment(
     request_id: str,
     audit_service: AuditService,
 ) -> tuple[uuid.UUID, bool]:
-    """Durably commit an Accepted (PENDING) experiment record before heavy execution begins."""
+    """Durably commit an Accepted (PENDING) experiment atomically under a DB admission lock."""
     now_utc = datetime.now(UTC)
-    with open_job_session(factory, fallback_session) as sess:
+    dialect = _target_dialect_name(factory, fallback_session)
+    with ExitStack() as stack:
+        if dialect == "sqlite":
+            stack.enter_context(_SQLITE_ADMISSION_LOCK)
+        sess = stack.enter_context(open_job_session(factory, fallback_session))
+        # Acquire DB lock BEFORE checking idempotency or counting active jobs; held until commit.
+        try:
+            _acquire_db_admission_lock(sess)
+        except OperationalError:
+            sess.rollback()
+            _acquire_db_admission_lock(sess)
+
         if idempotency_key:
             existing = sess.execute(
                 select(ResearchExperimentModel).where(
@@ -121,18 +164,15 @@ def create_or_get_pending_experiment(
             if existing is not None:
                 return existing.id, True
 
-        active_ids = list(
+        active_count = int(
             sess.execute(
-                select(ResearchExperimentModel.id)
+                select(func.count())
+                .select_from(ResearchExperimentModel)
                 .where(
                     ResearchExperimentModel.status.in_(("PENDING", "RUNNING", "CANCEL_REQUESTED"))
                 )
-                .with_for_update()
-            )
-            .scalars()
-            .all()
+            ).scalar_one()
         )
-        active_count = len(active_ids)
         if active_count >= max_concurrent_jobs:
             raise ConflictError(
                 f"Maximum concurrent research jobs ({max_concurrent_jobs}) active in storage. "
