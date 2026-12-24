@@ -14,6 +14,25 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
+function Import-DotEnvIfPresent {
+    param([string]$EnvFilePath)
+    if (-not (Test-Path $EnvFilePath)) { return }
+    Get-Content $EnvFilePath | ForEach-Object {
+        $line = $_.Trim()
+        if (-not $line -or $line.StartsWith("#")) { return }
+        $idx = $line.IndexOf("=")
+        if ($idx -gt 0) {
+            $key = $line.Substring(0, $idx).Trim()
+            $val = $line.Substring($idx + 1).Trim()
+            if (-not [Environment]::GetEnvironmentVariable($key, "Process")) {
+                [Environment]::SetEnvironmentVariable($key, $val, "Process")
+            }
+        }
+    }
+}
+
+Import-DotEnvIfPresent -EnvFilePath (Join-Path $RepoRoot ".env")
+
 if (-not (Test-Path $BackupFile)) {
     Write-Error "Backup file not found: $BackupFile"
 }
@@ -24,7 +43,7 @@ if (-not (Test-Path $ChecksumFile)) {
     Write-Error "Checksum file missing ($ChecksumFile). Refusing unverified restore."
 }
 
-$ExpectedLine = (Get-Content $ChecksumFile -First 1).Trim()
+$ExpectedLine = (Get-Content $ChecksumFile -First 1).TrimStart([char]0xFEFF).Trim()
 $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
 $ActualHash = (Get-FileHash -Path $ResolvedBackup -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($ExpectedHash -ne $ActualHash) {
@@ -34,6 +53,9 @@ Write-Output "PASS: SHA256 checksum verified ($ActualHash)."
 
 if ([string]::IsNullOrWhiteSpace($TargetDatabase)) {
     $TargetDatabase = if ($env:POSTGRES_DB) { $env:POSTGRES_DB } else { "quant_trading" }
+}
+if ($TargetDatabase -notmatch "^[A-Za-z0-9_]+$") {
+    Write-Error "Invalid TargetDatabase name '$TargetDatabase'. Use only letters, digits, and underscores."
 }
 
 $DbHost = if ($env:POSTGRES_HOST) { $env:POSTGRES_HOST } else { "127.0.0.1" }
@@ -74,6 +96,8 @@ try {
             & $dockerCmd.Source exec -e "PGPASSWORD=$DbPassword" $ContainerName createdb -U $DbUser $TargetDatabase
             if ($LASTEXITCODE -ne 0) { throw "createdb failed for '$TargetDatabase'." }
         }
+        & $dockerCmd.Source exec -e "PGPASSWORD=$DbPassword" $ContainerName psql -U $DbUser -d $TargetDatabase -v ON_ERROR_STOP=1 -c "ALTER DATABASE $TargetDatabase SET timezone TO 'UTC';" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Setting UTC timezone failed for '$TargetDatabase'." }
         $ContainerTmp = "/tmp/pqts_restore.dump"
         try {
             & $dockerCmd.Source cp $ResolvedBackup "${ContainerName}:$ContainerTmp"
@@ -85,12 +109,15 @@ try {
             & $dockerCmd.Source exec $ContainerName rm -f $ContainerTmp 2>$null | Out-Null
         }
     } else {
+        $psqlCmd = Get-Command psql -ErrorAction Stop
         $createdb = Get-Command createdb -ErrorAction Stop
         $pgRestore = Get-Command pg_restore -ErrorAction Stop
         if (-not $DbExists) {
             & $createdb.Source -h $DbHost -p $DbPort -U $DbUser $TargetDatabase
             if ($LASTEXITCODE -ne 0) { throw "createdb failed for '$TargetDatabase'." }
         }
+        & $psqlCmd.Source -h $DbHost -p $DbPort -U $DbUser -d $TargetDatabase -v ON_ERROR_STOP=1 -c "ALTER DATABASE $TargetDatabase SET timezone TO 'UTC';" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Setting UTC timezone failed for '$TargetDatabase'." }
         & $pgRestore.Source -h $DbHost -p $DbPort -U $DbUser -d $TargetDatabase --clean --if-exists --no-owner --no-privileges $ResolvedBackup
         if ($LASTEXITCODE -ne 0) { throw "pg_restore failed." }
     }

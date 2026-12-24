@@ -1250,3 +1250,75 @@ def test_database_level_audit_immutability_in_sqlite(db_session: Session) -> Non
         with pytest.raises(IntegrityError, match=tbl):
             db_session.execute(text(stmt))
         db_session.rollback()
+
+
+def test_intraday_position_valuation_and_out_of_order_corporate_action_guard(
+    db_session: Session,
+) -> None:
+    """Snapshot valuation must mark open positions to latest intraday bar & block backdated CAs."""
+    account_id, inst_id = _setup_paper_fixture(db_session)
+    settings = _paper_settings(PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=120)
+    oms = OrderManagementService(settings=settings)
+    portfolio = PortfolioAccountingService(MarketDataIngestionService(InstrumentService()))
+
+    # 1. Ingest strictly 15m intraday bars (no 1d bars present)
+    t1 = datetime(2026, 6, 12, 4, 0, tzinfo=UTC)  # 09:30 IST
+    t2 = datetime(2026, 6, 12, 4, 15, tzinfo=UTC)  # 09:45 IST
+    _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[("2026-06-12T09:30:00+05:30", "100", "101", "99", "100", "50000")],
+    )
+    oms.submit_order(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        idempotency_key=f"intra-val-{uuid.uuid4()}",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("10"),
+        reference_timeframe="15m",
+        simulate_fill=True,
+        as_of_utc=t1,
+    )
+    _ingest_bars(
+        db_session,
+        instrument_id=inst_id,
+        timeframe="15m",
+        rows=[("2026-06-12T09:45:00+05:30", "101", "106", "100", "105", "50000")],
+    )
+
+    snap = portfolio.get_account_snapshot(db_session, account_id)
+    assert snap.positions[0].latest_close == Decimal("105.00")
+    assert snap.positions[0].market_value == Decimal("1050.00")
+    assert snap.unrealized_pnl is not None and snap.equity_value is not None
+
+    # 2. Attempting to backdate a corporate action prior to settled fill t1 must fail closed
+    with pytest.raises(ConflictError) as exc_info:
+        portfolio.apply_corporate_action(
+            db_session,
+            account_id=account_id,
+            instrument_id=inst_id,
+            action_type="SPLIT",
+            ex_date=date(2026, 6, 11),
+            effective_at=t1 - timedelta(hours=1),
+            ratio=Decimal("2"),
+            idempotency_key=f"ca-backdate-{uuid.uuid4()}",
+            source="manual_backdated",
+        )
+    assert exc_info.value.code == "OUT_OF_ORDER_CORPORATE_ACTION"
+
+    # Non-backdated corporate action after t1 (using t2) succeeds cleanly
+    ca_ok = portfolio.apply_corporate_action(
+        db_session,
+        account_id=account_id,
+        instrument_id=inst_id,
+        action_type="SPLIT",
+        ex_date=date(2026, 6, 12),
+        effective_at=t2,
+        ratio=Decimal("2"),
+        idempotency_key=f"ca-forward-{uuid.uuid4()}",
+        source="manual_valid",
+    )
+    assert ca_ok.post_action_quantity == Decimal("20")

@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -f "${REPO_ROOT}/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "${REPO_ROOT}/.env"
+  set +a
+fi
+
 BACKUP_FILE=""
 TARGET_DB="${POSTGRES_DB:-quant_trading}"
 CONFIRM_OVERWRITE="false"
@@ -54,6 +63,11 @@ if [[ -z "${DB_PASSWORD}" ]]; then
   exit 1
 fi
 
+if [[ ! "${TARGET_DB}" =~ ^[A-Za-z0-9_]+$ ]]; then
+  echo "FAIL: Invalid target database name '${TARGET_DB}'." >&2
+  exit 1
+fi
+
 export PGPASSWORD="${DB_PASSWORD}"
 trap 'unset PGPASSWORD' EXIT
 
@@ -79,12 +93,16 @@ if [[ -n "${CONTAINER_NAME}" ]]; then
   if [[ "${DB_EXISTS}" != "1" ]]; then
     docker exec -e PGPASSWORD="${DB_PASSWORD}" "${CONTAINER_NAME}" createdb -U "${DB_USER}" "${TARGET_DB}"
   fi
+  docker exec -e PGPASSWORD="${DB_PASSWORD}" "${CONTAINER_NAME}" \
+    psql -U "${DB_USER}" -d "${TARGET_DB}" -v ON_ERROR_STOP=1 -c "ALTER DATABASE ${TARGET_DB} SET timezone TO 'UTC';" >/dev/null
   docker exec -i -e PGPASSWORD="${DB_PASSWORD}" "${CONTAINER_NAME}" \
     pg_restore -U "${DB_USER}" -d "${TARGET_DB}" --clean --if-exists --no-owner --no-privileges < "${BACKUP_FILE}"
 else
   if [[ "${DB_EXISTS}" != "1" ]]; then
     createdb -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" "${TARGET_DB}"
   fi
+  psql -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d "${TARGET_DB}" -v ON_ERROR_STOP=1 \
+    -c "ALTER DATABASE ${TARGET_DB} SET timezone TO 'UTC';" >/dev/null
   pg_restore -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d "${TARGET_DB}" \
     --clean --if-exists --no-owner --no-privileges "${BACKUP_FILE}"
 fi

@@ -1,0 +1,216 @@
+# Phase 4 Operational Runbook — Local Paper Trading
+
+This runbook documents the verified, zero-cost, local-first operating procedures for `alogoTrade`.
+
+> **Safety Invariant:** Live broker connectivity and real-money execution remain permanently disabled (`LIVE_TRADING_ENABLED=false`). Paper execution operates exclusively on persisted local PostgreSQL data.
+
+---
+
+## 1. Supported Local Architecture & Prerequisites
+
+- **OS:** Windows 10/11 (PowerShell 5.1+ / Windows Terminal) or Linux/WSL2
+- **Python:** 3.12+ (`3.13` in CI & Docker; install `.venv` with `pip install -e ".[dev]"`)
+- **Node.js & npm:** Node.js `24+`, npm `11+`
+- **PostgreSQL 16.8+** via either:
+  - **Docker Desktop (verified local option):** runs `postgres:16.8-alpine` bound strictly to `127.0.0.1:5432` via `docker-compose.yml`, OR
+  - **Native PostgreSQL 16+:** `winget install PostgreSQL.PostgreSQL.17` (requires `psql`, `pg_dump`, `pg_restore`, `createdb` on `PATH` if backing up natively without `-ContainerName`).
+
+---
+
+## 2. Environment Configuration (`.env`)
+
+1. Copy the template:
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+2. Edit `.env` with strong local-only credentials (**never commit `.env`**):
+   - Set `POSTGRES_PASSWORD=<strong_local_password>`
+   - Set matching `DATABASE_URL=postgresql+psycopg://quant_user:<strong_local_password>@127.0.0.1:5432/quant_trading`
+   - To enable paper OMS/sessions locally, set `TRADING_MODE=paper` and keep `LIVE_TRADING_ENABLED=false` (setting `LIVE_TRADING_ENABLED=true` is rejected at startup by `Settings.validate_live_trading_disabled`).
+   - Keep `BACKEND_HOST=127.0.0.1` and `CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]`.
+
+---
+
+## 3. Database Initialization, Least-Privilege Role & Migrations
+
+1. Ensure PostgreSQL is running (Docker Compose Postgres or native):
+   ```powershell
+   docker compose --env-file .env up -d postgres
+   ```
+2. Initialize UTC timezone (`init.sql` runs automatically on fresh Docker volume initialization; run manually on existing/native DBs):
+   ```powershell
+   Get-Content infrastructure\database\init.sql -Raw | docker exec -i pqts-postgres psql -U quant_user -d quant_trading -v ON_ERROR_STOP=1
+   docker exec pqts-postgres psql -U quant_user -d quant_trading -tAc "SHOW TIMEZONE;"
+   # Must return: UTC
+   ```
+3. Verify DB connectivity and apply all Alembic migrations (`0001` through `0009_phase3_remediation`):
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\check_db.py
+   .\.venv\Scripts\python.exe -m alembic upgrade head
+   .\.venv\Scripts\python.exe -m alembic current
+   ```
+4. **Recommended Hardening — Least-Privilege Application Role:** Run the API server under a non-owner, non-superuser role (rather than the schema owner) so PostgreSQL role ACLs reinforce the `BEFORE UPDATE/DELETE/TRUNCATE` triggers:
+   ```sql
+   CREATE ROLE quant_app_role WITH LOGIN PASSWORD '<strong_app_password>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
+   GRANT USAGE ON SCHEMA public TO quant_app_role;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO quant_app_role;
+   REVOKE UPDATE, DELETE, TRUNCATE ON journal_entries, ledger_postings, paper_session_events, execution_reconciliation_runs, audit_events, order_state_transitions, corporate_actions FROM quant_app_role;
+   GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO quant_app_role;
+   ```
+   Then set `DATABASE_URL` in `.env` to use `quant_app_role` for runtime while retaining the admin/owner URL strictly for Alembic migrations.
+
+---
+
+## 4. Starting and Stopping the Application
+
+### Option A — Local Python + Next.js Processes
+Start backend and frontend in separate terminals (or use `.\scripts\dev.ps1` for dev):
+```powershell
+# Terminal 1 (Backend API on 127.0.0.1:8000)
+.\.venv\Scripts\python.exe -m uvicorn backend.api.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 (Frontend Web UI on 127.0.0.1:3000)
+cd apps\web
+npm run build
+npm run start -- -H 127.0.0.1 -p 3000
+```
+Verify:
+- `http://127.0.0.1:8000/api/v1/health` -> HTTP `200`, `live_trading_enabled: false`
+- `http://127.0.0.1:8000/api/v1/ready` -> HTTP `200`, `database.status: "healthy"`
+- UI routes: `http://127.0.0.1:3000/`, `http://127.0.0.1:3000/paper`, `http://127.0.0.1:3000/research`
+
+Stop gracefully with `Ctrl+C`.
+
+### Option B — Full Docker Compose Stack
+```powershell
+docker compose --env-file .env up -d --build --wait
+# Stop cleanly (preserves pgdata volume):
+docker compose --env-file .env down
+```
+> Note: `docker-compose.yml` defaults `TRADING_MODE=disabled` and `LIVE_TRADING_ENABLED=false`; update `TRADING_MODE=paper` via `.env` / environment override when running paper sessions inside containers, and never delete the `pqts_postgres_data` volume unless intending to destroy local data.
+
+---
+
+## 5. Importing Historical CSV Data
+
+- **Paper Execution Bars (`ohlcv_bars`):** Use `/paper` UI ("Ingest Market Bar (CSV)") or `POST /api/v1/market-data/ingest` (`provider="csv"`). Every bar persists `source`, UTC `bar_timestamp`, `timeframe`, `is_delayed`, `delay_minutes`, `is_adjusted`, and `license_note`, deduplicated by `(instrument_id, timeframe, bar_timestamp)`.
+- **Research Backtest Datasets (`historical_datasets`):** Use `/research` UI or `POST /api/v1/research/datasets/import`. Invalid OHLC (`low > high`), negative volume, or duplicate timestamps are rejected cleanly; missing trading intervals are flagged `INCOMPLETE_GAPS` (never fabricated).
+- **Important EOD vs Intraday Guard:** `PAPER_ALLOW_EOD_FILLS=false` by default prevents delayed `1d` close prices from acting as intraday fills. Intraday fills require bars within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES` (default `60`).
+
+---
+
+## 6. Creating & Funding a Paper Account
+
+1. Open `http://127.0.0.1:3000/paper` or call `POST /api/v1/portfolio/accounts`:
+   - Specify `name`, `base_currency` (`INR` / `USD`), explicit `initial_cash` (e.g. `"100000.00"`), and `reporting_timezone` (e.g. `"Asia/Kolkata"` or `"America/New_York"`).
+2. Double-entry opening posting creates `DEBIT ASSET:CASH` and `CREDIT LIABILITY:OWNER_EQUITY`.
+3. Verify balanced accounting anytime via `GET /api/v1/portfolio/accounts/{account_id}/trial-balance`.
+
+---
+
+## 7. Running Paper Trading Sessions & Monitoring Orders/Positions
+
+1. Register target instrument (`POST /api/v1/instruments` or UI).
+2. Review Risk Policy (`PUT /api/v1/risk/policy`):
+   - `enforce_market_hours=true` **fails closed** on bundled `SAMPLE_DEFAULT` and `USER_ATTESTED` calendars because no independent official exchange holiday verification provider is enabled. Only set `enforce_market_hours=false` when knowingly replaying manual offline CSV simulations.
+3. Create & start a session (`POST /api/v1/paper-trading/sessions` -> `/start` with default `gap_policy="REJECT_INCOMPLETE"`).
+4. Submit orders with unique `Idempotency-Key` headers (`POST /api/v1/orders` with `simulate_fill=false` and `paper_session_id`).
+5. Process incoming bars chronologically (`/process-bar` or `/process-pending`).
+6. Inspect `/paper`:
+   - **Balances:** Cash, Reserved Cash, Available Cash, Market Value, Realized & Unrealized P&L (automatically marked to the freshest stored bar, or explicitly `"Unavailable"` if no `ohlcv_bars` exist).
+   - **Order Lifecycle Inspector:** View immutable `OrderStateTransitionModel` records, `OrderFillModel` fee/slippage receipts, and `RiskEvaluationModel` decisions.
+   - **Corporate Actions (`POST /api/v1/portfolio/accounts/{account_id}/corporate-actions`):** Record manual `SPLIT` / `DIVIDEND` adjustments chronologically (`effective_at` must not predate already-settled fills).
+
+---
+
+## 8. Handling Missing Market Data & Recovering Blocked Sessions
+
+- **Why a bar returns `GAP_BLOCKED`:** Under default `gap_policy="REJECT_INCOMPLETE"`, `PaperTradingEngine` detects skipped expected bars (distinct from normal weekends, holidays, and early closes within declared calendar coverage) or bars outside calendar coverage dates. It expires overdue `DAY` orders, preserves pending orders safely without fabricating fills, suppresses strategy signals, and leaves `last_processed_bar_ts` unchanged.
+- **Recovery Steps:**
+  1. Inspect the `BAR_GAP_BLOCKED` event in `/paper` ("Session Event & Bar Execution Log") to identify missing timestamps or uncovered calendar dates.
+  2. **Preferred:** Ingest the missing CSV bars into `ohlcv_bars` (or import extended calendar overrides via `POST /api/v1/calendars/{code}/import` for out-of-coverage dates), then run `/process-pending`.
+  3. **Explicit Fallback Only:** If upstream data is permanently unavailable and you accept simulated gap risk, create/continue trading in a new session configured explicitly with `gap_policy="ALLOW_GAPS_EXPLICIT"` (gap metadata and `execution_decision="ALLOWED_EXPLICIT_GAP"` are permanently recorded).
+
+---
+
+## 9. Restarting After an Unexpected Crash
+
+All session states, orders, fills, reservations, double-entry ledger postings, and `paper_session_events` are persisted atomically in PostgreSQL before HTTP responses commit.
+
+If `uvicorn` or the machine terminates unexpectedly mid-session:
+1. Restart PostgreSQL and `uvicorn`, and confirm `GET /api/v1/ready` returns `200`.
+2. Open `/paper` -> click **Run Restart Recovery** (`POST /api/v1/paper-trading/reconciliation/{account_id}/recover`):
+   - Transitions any interrupted pre-`ACKNOWLEDGED` orders cleanly, releases stale terminal reserves, expires overdue `DAY` orders (`now_utc >= expires_at_utc`), and inspects partial fills/events.
+3. Replaying already-processed bar IDs (`BAR:{bar_id}:{ts}`) returns `idempotent_replay: true` (`0` duplicate fills or postings).
+4. Click **Run Reconciliation** (`POST /api/v1/paper-trading/reconciliation/{account_id}`) and verify `status: "BALANCED"` and `discrepancy_count: 0`.
+
+---
+
+## 10. Running Reconciliation & Tolerances
+
+- Reconciliation checks trial balance (`total_debits == total_credits`), `ASSET:CASH + ASSET:RESERVED_CASH == cash_balance`, active reserve sums, fill/order quantities, chronological `SPLIT`/`DIVIDEND` corporate actions, and `ASSET:INVENTORY:*` book cost.
+- **Rounding Tolerance:** Position book-cost (`qty * avg_entry_price`) vs `ASSET:INVENTORY:*` ledger balance allows `max(0.01, 0.01 * (fills + corporate_actions))` due to cumulative `ROUND_HALF_UP` cent/paise rounding across fractional corporate-action splits and partial exits. Any critical/high discrepancy blocks operational readiness and must be investigated rather than suppressed.
+
+---
+
+## 11. Backups, Non-Destructive Restore & Workstation Loss Recovery
+
+### Create & Verify Local Backup
+```powershell
+# Docker PostgreSQL:
+.\scripts\backup_postgres.ps1 -ContainerName pqts-postgres
+
+# Native PostgreSQL (requires pg_dump & pg_restore on PATH):
+.\scripts\backup_postgres.ps1
+```
+Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifies structure via `pg_restore --list`, and prunes dumps older than `14` days only while keeping at least `5` recent dumps (`-MinKeep 5`).
+
+### Safe Restore Into a Separate Test Database
+```powershell
+.\scripts\restore_postgres.ps1 -BackupFile .\backups\quant_trading_<TIMESTAMP>.dump -TargetDatabase quant_trading_restore_verify -ContainerName pqts-postgres
+```
+- Refuses to overwrite an existing database unless `-ConfirmOverwrite` AND interactive exact DB-name typing are supplied.
+- Automatically enforces `ALTER DATABASE <TargetDatabase> SET timezone TO 'UTC';`.
+
+### External Encrypted SSD Backup Procedure (Zero-Cost)
+> **Important:** Offsite/external backups are **not automatically configured or active** by default; you must perform and verify these manual steps:
+
+1. Generate a verified local dump (`.\scripts\backup_postgres.ps1 -ContainerName pqts-postgres`).
+2. Encrypt **both** the `.dump` and `.sha256` before copying off the workstation using free open-source [`age`](https://github.com/FiloSottile/age) or `gpg`:
+   ```powershell
+   gpg --symmetric --cipher-algo AES256 .\backups\quant_trading_<TIMESTAMP>.dump
+   ```
+3. Copy the `.dump.gpg` (or `.age`) and `.sha256` file to a dedicated external USB SSD drive stored offline in a separate physical location (and optionally copy `.env` secrets to an encrypted password manager — never in plain text or Git).
+4. Quarterly, verify the SSD file by decrypting into a temporary folder and restoring into `quant_trading_restore_verify`.
+
+### Recovering If Your Computer Is Lost or Damaged
+1. Install Python, Node.js, Git, and PostgreSQL 16+ (or Docker Desktop) on the replacement computer.
+2. Clone `https://github.com/technosaran/alogoTrade.git`.
+3. Recreate `.env` using credentials from your encrypted password manager and start PostgreSQL.
+4. Decrypt your latest SSD backup: `gpg --decrypt -o quant_trading.dump quant_trading_<TIMESTAMP>.dump.gpg`.
+5. Verify SHA-256 checksum matches `.sha256`, then run `.\scripts\restore_postgres.ps1 -BackupFile .\quant_trading.dump -TargetDatabase quant_trading -ContainerName pqts-postgres`.
+6. Apply any schema updates (`.\.venv\Scripts\python.exe -m alembic upgrade head`), recreate `quant_app_role`, start backend + web UI, and run `/reconciliation/{account_id}` to confirm `BALANCED`.
+
+---
+
+## 12. Common Failure Troubleshooting
+
+| Error / Symptom | Likely Cause | Resolution |
+|---|---|---|
+| `POSTGRES_PASSWORD must be set` | `.env` missing or not copied from `.env.example` | Copy `.env.example` to `.env` and set credentials |
+| `LIVE_TRADING_ENABLED must remain false` | `LIVE_TRADING_ENABLED=true` in `.env`/env | Permanently set `LIVE_TRADING_ENABLED=false`; live execution is forbidden |
+| `RISK_REJECTED` citing calendar verification | `enforce_market_hours=true` with `SAMPLE_DEFAULT`/`USER_ATTESTED` | Keep `enforce_market_hours=false` only for offline simulation when no verified feed exists |
+| `BAR_GAP_BLOCKED` (`REJECT_INCOMPLETE`) | Missing bar interval or date outside calendar coverage | Ingest missing CSV bars / import 2027+ calendar overrides, then run `/process-pending` |
+| `STALE_DATA` / EOD error on bar fill | `1d` bar with `PAPER_ALLOW_EOD_FILLS=false` or intraday bar older than `60` min | Use fresh intraday bars within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES`, or tune settings explicitly for offline replay |
+| `OUT_OF_ORDER_CORPORATE_ACTION` | `effective_at` predates already-settled fills | Supply chronological `effective_at` after the latest fill on that instrument |
+| `permission denied` / trigger error on `UPDATE`/`DELETE` | Attempted mutation of immutable ledger/audit table | Expected; ledger, session event, audit, reconciliation, and corporate action tables are append-only |
+
+---
+
+## 13. Known Operational Limitations
+
+1. **No Automated Broker or Real-Time Data Feed:** Free adapters are local CSV (`local_csv`) and optional delayed daily Stooq EOD (`stooq_eod`). Delayed daily data is never valid for intraday live execution.
+2. **OHLC-Only Bar Simulation Limits:** Candles lack tick sequence; partial fills estimate liquidity using `bar.volume * max_participation_rate`, and ambiguous `STOP_LIMIT` bars stay resting (`AMBIGUOUS_PATH`) rather than assuming favorable intrabar pullbacks.
+3. **Unverified Holiday Schedules & Corporate Actions:** Bundled 2026 calendars ship as `SAMPLE_DEFAULT`, and manual calendar imports remain `USER_ATTESTED`. Corporate actions are manual (`UNVERIFIED_MANUAL`).
+4. **Database Role Assumption:** PostgreSQL cluster superusers or table owners can still alter triggers (`ALTER TABLE ... DISABLE TRIGGER`); run runtime API services under non-owner `quant_app_role`.
+5. **Single-Process Local Operation:** No external job scheduler or broker gateway daemon is active; bar processing (`/process-bar` / `/process-pending`) is triggered explicitly via API/UI or local scripts.

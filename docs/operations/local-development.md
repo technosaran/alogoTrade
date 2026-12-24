@@ -34,10 +34,11 @@ Verify database connectivity and Alembic offline migration config:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\check_db.py
+.\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m alembic upgrade head --sql
 ```
 
-For local PostgreSQL backups and non-destructive restores, see [Backup and Recovery](backup-and-recovery.md).
+For full day-to-day setup, least-privilege PostgreSQL roles, CSV import, crash recovery, and disaster recovery procedures, see the [Operational Runbook](operational-runbook.md). For local PostgreSQL backups and non-destructive restores, see [Backup and Recovery](backup-and-recovery.md).
 
 ## 3. Frontend Setup
 
@@ -52,8 +53,8 @@ Open `http://127.0.0.1:3000`.
 ## 4. Docker Compose (When Docker Engine Is Available)
 
 ```powershell
-docker compose up -d --build
-docker compose ps
+docker compose --env-file .env up -d --build --wait
+docker compose --env-file .env ps
 ```
 
 ## 5. Quality Checks

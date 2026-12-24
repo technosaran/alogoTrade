@@ -41,6 +41,10 @@ $DbName = if ($env:POSTGRES_DB) { $env:POSTGRES_DB } else { "quant_trading" }
 $DbUser = if ($env:POSTGRES_USER) { $env:POSTGRES_USER } else { "quant_user" }
 $DbPassword = $env:POSTGRES_PASSWORD
 
+if ($DbName -notmatch "^[A-Za-z0-9_]+$") {
+    Write-Error "Invalid POSTGRES_DB name '$DbName'. Use only letters, digits, and underscores."
+}
+
 if ([string]::IsNullOrWhiteSpace($DbPassword)) {
     Write-Error "POSTGRES_PASSWORD must be set in environment or .env before running backup."
 }
@@ -87,7 +91,11 @@ try {
     }
 
     $Hash = (Get-FileHash -Path $DumpPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$Hash  $DumpFileName" | Set-Content -Path $ChecksumPath -Encoding UTF8
+    [System.IO.File]::WriteAllText(
+        $ChecksumPath,
+        "$Hash  $DumpFileName`n",
+        (New-Object System.Text.UTF8Encoding $false)
+    )
 
     Write-Output "PASS: Backup created and verified at $DumpPath (SHA256: $Hash)"
 

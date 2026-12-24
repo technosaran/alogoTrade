@@ -657,7 +657,7 @@ class PortfolioAccountingService:
                 )
                 continue
 
-            latest_bar = self._ingestion.get_latest_bar(session, inst.id)
+            latest_bar = self._ingestion.get_latest_execution_bar(session, inst.id)
             if latest_bar is None:
                 total_unrealized = None
                 total_market_value = None
@@ -943,6 +943,23 @@ class PortfolioAccountingService:
             if effective_at is not None and effective_at.tzinfo is None
             else (effective_at.astimezone(UTC) if effective_at is not None else datetime.now(UTC))
         )
+        from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+
+        later_fill = session.execute(
+            select(OrderFillModel.id)
+            .join(OrderModel, OrderFillModel.order_id == OrderModel.id)
+            .where(
+                OrderModel.account_id == account.id,
+                OrderModel.instrument_id == instrument.id,
+                OrderFillModel.filled_at > eff_utc,
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        if later_fill is not None:
+            raise ConflictError(
+                "Corporate action effective_at cannot predate already-settled order fills.",
+                code="OUT_OF_ORDER_CORPORATE_ACTION",
+            )
         position = self._get_or_create_position(session, account.id, instrument.id)
         pre_qty = position.quantity
         post_qty = pre_qty

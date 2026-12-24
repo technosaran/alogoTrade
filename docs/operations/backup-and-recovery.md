@@ -26,16 +26,16 @@ CONTAINER_NAME=pqts-postgres ./scripts/backup_postgres.sh
 Each run:
 1. Dumps `POSTGRES_DB` in PostgreSQL custom compressed format (`backups/<db>_<UTC_TIMESTAMP>.dump`).
 2. Verifies archive integrity with `pg_restore --list`.
-3. Writes `<dump>.sha256` with the SHA-256 hash.
+3. Writes BOM-free `<dump>.sha256` with the SHA-256 hash.
 4. Prunes backups older than `RetentionDays` (`14`) only after preserving at least `MinKeep` (`5`) recent dumps.
 
 > **Scheduling:** On Windows, register a Task Scheduler job calling `powershell.exe -File scripts\backup_postgres.ps1` daily; on Linux/WSL, add a daily `cron` entry running `scripts/backup_postgres.sh`.
 
 ## 3. Safe Restore Verification (Recommended Before Active Overwrite)
-Always test restoration into a **separate scratch database** first so the active database stays untouched:
+Restore scripts automatically load `.env` when present, validate checksums, and enforce `ALTER DATABASE <TargetDatabase> SET timezone TO 'UTC';` on the target database. Always test restoration into a **separate scratch database** first so the active database stays untouched:
 
 ```powershell
-.\scripts\restore_postgres.ps1 -BackupFile .\backups\quant_trading_20261221T160000Z.dump -TargetDatabase quant_trading_restore_verify
+.\scripts\restore_postgres.ps1 -BackupFile .\backups\quant_trading_20261221T160000Z.dump -TargetDatabase quant_trading_restore_verify -ContainerName pqts-postgres
 ```
 
 ```bash
