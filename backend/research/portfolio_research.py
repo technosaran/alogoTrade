@@ -338,13 +338,20 @@ def _load_and_apply_fx_conversions(
     )
 
 
+def _safe_dec_str(val: float) -> str:
+    """Convert finite scalar within Decimal storage bounds or return Unavailable."""
+    if not math.isfinite(val) or abs(val) > 1e11:
+        return "Unavailable"
+    return format_decimal(round_money(Decimal(str(val))))
+
+
 def _portfolio_window_metrics(
     port_returns: np.ndarray,
     periods_per_year: float | None,
     risk_free_rate: float = 0.0,
 ) -> dict[str, object]:
     """Compute realized return, volatility, Sharpe, and max drawdown on an equity return slice."""
-    if len(port_returns) < 2:
+    if len(port_returns) < 2 or not np.all(np.isfinite(port_returns)):
         return {
             "bars_count": len(port_returns),
             "total_return_pct": "Unavailable",
@@ -354,12 +361,25 @@ def _portfolio_window_metrics(
             "max_drawdown_pct": "Unavailable",
             "annualization_status": "UNAVAILABLE",
         }
-    equity = np.cumprod(1.0 + port_returns)
+    with np.errstate(over="ignore", invalid="ignore"):
+        equity = np.cumprod(1.0 + port_returns)
+    if not np.all(np.isfinite(equity)):
+        return {
+            "bars_count": len(port_returns),
+            "total_return_pct": "Unavailable",
+            "annualized_return_pct": "Unavailable",
+            "annualized_volatility_pct": "Unavailable",
+            "sharpe_ratio": "Unavailable",
+            "max_drawdown_pct": "Unavailable",
+            "annualization_status": "UNAVAILABLE",
+        }
     total_ret = (equity[-1] - 1.0) * 100.0
     mean_r = float(np.mean(port_returns))
     std_r = float(np.std(port_returns, ddof=1))
-    peaks = np.maximum.accumulate(np.concatenate([[1.0], equity]))
-    dd = np.max((peaks - np.concatenate([[1.0], equity])) / np.where(peaks > 0, peaks, 1.0)) * 100.0
+    full_eq = np.concatenate([[1.0], equity])
+    peaks = np.maximum.accumulate(full_eq)
+    raw_dd = np.where(peaks > 0, (peaks - full_eq) / peaks, 1.0)
+    dd = min(100.0, max(0.0, float(np.max(raw_dd)) * 100.0))
 
     if periods_per_year is None:
         ann_ret_str = "Unavailable"
@@ -372,11 +392,7 @@ def _portfolio_window_metrics(
                 ann_ret = (
                     math.pow(float(equity[-1]), periods_per_year / len(port_returns)) - 1.0
                 ) * 100.0
-                ann_ret_str = (
-                    format_decimal(round_money(Decimal(str(ann_ret))))
-                    if math.isfinite(ann_ret) and abs(ann_ret) <= 1e11
-                    else "Unavailable"
-                )
+                ann_ret_str = _safe_dec_str(ann_ret)
             except (OverflowError, ValueError):
                 ann_ret_str = "Unavailable"
         else:
@@ -386,21 +402,17 @@ def _portfolio_window_metrics(
         sharpe = (
             ((mean_r - rf_period) / std_r) * math.sqrt(periods_per_year) if std_r > 1e-12 else None
         )
-        ann_vol_str = format_decimal(round_money(Decimal(str(ann_vol))))
-        sharpe_str = (
-            format_decimal(round_money(Decimal(str(sharpe))))
-            if sharpe is not None and math.isfinite(sharpe)
-            else "Unavailable"
-        )
+        ann_vol_str = _safe_dec_str(ann_vol)
+        sharpe_str = _safe_dec_str(sharpe) if sharpe is not None else "Unavailable"
         ann_status = "AVAILABLE"
 
     return {
         "bars_count": len(port_returns),
-        "total_return_pct": format_decimal(round_money(Decimal(str(total_ret)))),
+        "total_return_pct": _safe_dec_str(float(total_ret)),
         "annualized_return_pct": ann_ret_str,
         "annualized_volatility_pct": ann_vol_str,
         "sharpe_ratio": sharpe_str,
-        "max_drawdown_pct": format_decimal(round_money(Decimal(str(dd)))),
+        "max_drawdown_pct": _safe_dec_str(dd),
         "annualization_status": ann_status,
     }
 
@@ -782,13 +794,17 @@ class PortfolioResearchService:
                 )
         else:
             cov_bar_psd = cov_bar_sym
+        frobenius_repair_delta = float(np.linalg.norm(cov_bar_psd - cov_bar_sym, ord="fro"))
 
         cov_scale = periods_per_year if periods_per_year is not None else 1.0
         cov_ann_unreg = cov_bar_psd * cov_scale
         min_eig_ann_unreg = float(np.min(np.linalg.eigvalsh(cov_ann_unreg)))
         regularization_applied = min_eig_ann_unreg < 1e-10
+        ridge_added = 1e-10 if regularization_applied else 0.0
         cov_ann = (
-            cov_ann_unreg + (np.eye(n_assets) * 1e-10) if regularization_applied else cov_ann_unreg
+            cov_ann_unreg + (np.eye(n_assets) * ridge_added)
+            if regularization_applied
+            else cov_ann_unreg
         )
         eigvals_ann = np.linalg.eigvalsh(cov_ann)
         max_eig_ann = float(np.max(eigvals_ann))
@@ -877,19 +893,38 @@ class PortfolioResearchService:
                     np.asarray(res.x, dtype=float), min_w_f, max_w_f
                 )
         else:  # MAX_SHARPE
+            sharpe_scale = max(
+                1.0,
+                float(np.max(np.abs(mean_ann - rf_f)))
+                / math.sqrt(max(1e-12, float(np.mean(diag_ann)))),
+            )
 
             def _neg_sharpe(w: np.ndarray) -> float:
                 p_ret = float(w @ mean_ann)
                 p_vol = math.sqrt(max(1e-12, float(w @ cov_ann @ w)))
-                return -((p_ret - rf_f) / p_vol)
+                return -((p_ret - rf_f) / p_vol) / sharpe_scale
 
+            def _neg_sharpe_jac(w: np.ndarray) -> np.ndarray:
+                p_var = float(w @ cov_ann @ w)
+                p_vol = math.sqrt(max(1e-12, p_var))
+                excess = float(w @ mean_ann) - rf_f
+                cov_w = (cov_ann @ w) if p_var > 1e-12 else np.zeros(n_assets, dtype=float)
+                grad = -((mean_ann * p_vol) - (excess * (cov_w / p_vol))) / (p_vol * p_vol)
+                return np.asarray(grad / sharpe_scale, dtype=float)
+
+            max_sharpe_constraint = {
+                "type": "eq",
+                "fun": lambda w: float(np.sum(w) - 1.0),
+                "jac": lambda _w: np.ones(n_assets, dtype=float),
+            }
             res = optimize.minimize(
                 _neg_sharpe,
                 init_w,
+                jac=_neg_sharpe_jac,
                 method="SLSQP",
                 bounds=bounds,
-                constraints=[sum_constraint],
-                options=slsqp_opts,
+                constraints=[max_sharpe_constraint],
+                options={"ftol": 1e-9, "maxiter": 500},
             )
             if not res.success or not np.all(np.isfinite(res.x)):
                 warnings.append(
@@ -913,22 +948,15 @@ class PortfolioResearchService:
         rc_abs = opt_w * ((cov_ann @ opt_w) / port_vol)
         rc_pct = (rc_abs / np.sum(rc_abs)) * 100.0 if np.sum(rc_abs) > 0 else (opt_w * 100.0)
         risk_contrib_dict = {
-            label: format_decimal(round_money(Decimal(str(float(val)))))
-            for label, val in zip(labels, rc_pct, strict=True)
+            label: _safe_dec_str(float(val)) for label, val in zip(labels, rc_pct, strict=True)
         }
 
         corr_dict = {
-            labels[i]: {
-                labels[j]: format_decimal(round_money(Decimal(str(float(corr[i, j])))))
-                for j in range(n_assets)
-            }
+            labels[i]: {labels[j]: _safe_dec_str(float(corr[i, j])) for j in range(n_assets)}
             for i in range(n_assets)
         }
         cov_dict = {
-            labels[i]: {
-                labels[j]: format_decimal(round_money(Decimal(str(float(cov_ann[i, j])))))
-                for j in range(n_assets)
-            }
+            labels[i]: {labels[j]: _safe_dec_str(float(cov_ann[i, j])) for j in range(n_assets)}
             for i in range(n_assets)
         }
 
@@ -939,9 +967,9 @@ class PortfolioResearchService:
 
         in_sample_metrics = {
             **_portfolio_window_metrics(est_port_rets, periods_per_year, rf_f),
-            "diversification_ratio": format_decimal(round_money(Decimal(str(div_ratio)))),
-            "concentration_hhi": format_decimal(round_money(Decimal(str(hhi)))),
-            "effective_num_sleeves": format_decimal(round_money(Decimal(str(eff_n)))),
+            "diversification_ratio": _safe_dec_str(div_ratio),
+            "concentration_hhi": _safe_dec_str(hhi),
+            "effective_num_sleeves": _safe_dec_str(eff_n),
         }
         oos_metrics = {
             "optimized_portfolio": _portfolio_window_metrics(oos_port_rets, periods_per_year, rf_f),
@@ -974,6 +1002,8 @@ class PortfolioResearchService:
                 "is_psd_raw": is_psd_raw,
                 "min_eigenvalue_raw": round(min_eig_raw, 12),
                 "min_eigenvalue_regularized": round(min_eig_ann, 12),
+                "frobenius_repair_delta": round(frobenius_repair_delta, 12),
+                "ridge_epsilon_added": ridge_added,
                 "condition_number": round(cond_num, 6) if cond_num is not None else "Unavailable",
                 "regularization_applied": regularization_applied,
                 "near_zero_variance_sleeves": near_zero_var_sleeves,

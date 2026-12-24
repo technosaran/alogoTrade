@@ -133,8 +133,29 @@ def compute_backtest_metrics(
     extra_notes: Sequence[str] = (),
 ) -> dict[str, object]:
     """Compute comprehensive performance, reconciliation, and risk metrics safely."""
-    if risk_free_rate < ZERO or risk_free_rate > Decimal("1"):
+    if not initial_capital.is_finite() or initial_capital <= ZERO:
+        raise DomainValidationError("initial_capital must be finite and strictly positive.")
+    if not risk_free_rate.is_finite() or risk_free_rate < ZERO or risk_free_rate > Decimal("1"):
         raise DomainValidationError("risk_free_rate must be between 0 and 1 (annualized).")
+
+    for pt in equity_points:
+        if not (
+            pt.equity.is_finite()
+            and pt.cash_balance.is_finite()
+            and pt.market_value.is_finite()
+            and pt.drawdown_amount.is_finite()
+            and pt.drawdown_pct.is_finite()
+        ):
+            raise DomainValidationError("equity_points contains non-finite Decimal values.")
+    for tr in trades:
+        if not (
+            tr.gross_pnl.is_finite()
+            and tr.net_pnl.is_finite()
+            and tr.return_pct.is_finite()
+            and tr.fees_and_taxes.is_finite()
+            and tr.slippage_cost.is_finite()
+        ):
+            raise DomainValidationError("trades contains non-finite Decimal values.")
 
     notes: list[str] = list(extra_notes)
     clean_tf = timeframe.strip()
@@ -278,10 +299,17 @@ def compute_backtest_metrics(
         else:
             notes.append("CAGR unavailable (requires >= 1 day span and positive ending equity).")
 
-    # Return series over bar closes
+    # Return series over bar closes + timestamp ordering & regularity checks
     bar_returns: list[float] = []
     truncated_zero_eq = False
+    interval_secs: list[float] = []
     for prev_pt, cur_pt in zip(equity_points, equity_points[1:], strict=False):
+        dt_sec = (cur_pt.bar_timestamp - prev_pt.bar_timestamp).total_seconds()
+        if dt_sec <= 0.0:
+            raise DomainValidationError(
+                "equity_points timestamps must be strictly increasing chronologically."
+            )
+        interval_secs.append(dt_sec)
         if prev_pt.equity > ZERO:
             bar_returns.append(float((cur_pt.equity - prev_pt.equity) / prev_pt.equity))
         else:
@@ -290,6 +318,15 @@ def compute_backtest_metrics(
         notes.append(
             "One or more intermediate bars had equity <= 0; those bar returns were excluded."
         )
+    if len(interval_secs) >= 2:
+        min_dt = min(interval_secs)
+        max_dt = max(interval_secs)
+        if min_dt > 0.0 and (max_dt / min_dt) > 5.0:
+            notes.append(
+                f"Irregular observation intervals detected (min={min_dt:.0f}s, "
+                f"max={max_dt:.0f}s); period-count annualization assumes uniform spacing "
+                "whereas cagr_pct uses elapsed calendar days."
+            )
 
     ann_return_str: str | None = None
     ann_vol_str: str | None = None
@@ -391,7 +428,8 @@ def compute_backtest_metrics(
 
     recovery_factor_str: str | None = None
     if max_dd_amt > ZERO:
-        recovery_factor_str = format_decimal(round_money(tot_net_pnl / max_dd_amt))
+        equity_net_pnl = round_money(final_equity - initial_capital)
+        recovery_factor_str = format_decimal(round_money(equity_net_pnl / max_dd_amt))
     else:
         notes.append("Recovery factor undefined (zero maximum drawdown).")
 

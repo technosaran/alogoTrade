@@ -580,6 +580,10 @@ class RobustnessAnalysisService:
             pnls = [float(x) for x in (trade_pnls or ())]
             rets = [float(x) for x in (bar_returns or ())]
             cap_dec = initial_capital or Decimal("100000.00")
+        if not all(math.isfinite(x) for x in pnls):
+            raise DomainValidationError("Trade PnLs contain non-finite values.")
+        if not all(math.isfinite(x) for x in rets):
+            raise DomainValidationError("Return series contains non-finite values.")
 
         if cap_dec <= ZERO:
             raise DomainValidationError("initial_capital must be strictly positive.")
@@ -615,13 +619,23 @@ class RobustnessAnalysisService:
                         f"Significant trade PnL lag-1 autocorrelation ({acf1_t:.3f}); "
                         "IID block_size=1 may underestimate sequential drawdown clustering."
                     )
-                sampled = _resample_series_matrix(
-                    arr, num_draws=simulations, block_size=block_size, rng=rng
-                )
-                paths = cap_f + np.cumsum(sampled, axis=1)
-                ret_dist, dd_dist, ruin_p = _compute_path_drawdowns_and_ruin(
-                    paths, cap_f, ruin_floor
-                )
+                chunk_sz = 500
+                ret_chunks: list[np.ndarray] = []
+                dd_chunks: list[np.ndarray] = []
+                ruin_cnt = 0
+                for start_i in range(0, simulations, chunk_sz):
+                    cur_draws = min(chunk_sz, simulations - start_i)
+                    sampled = _resample_series_matrix(
+                        arr, num_draws=cur_draws, block_size=block_size, rng=rng
+                    )
+                    paths = cap_f + np.cumsum(sampled, axis=1)
+                    r_ch, d_ch, rp_ch = _compute_path_drawdowns_and_ruin(paths, cap_f, ruin_floor)
+                    ret_chunks.append(r_ch)
+                    dd_chunks.append(d_ch)
+                    ruin_cnt += int(round(rp_ch * cur_draws))
+                ret_dist = np.concatenate(ret_chunks)
+                dd_dist = np.concatenate(dd_chunks)
+                ruin_p = float(ruin_cnt) / float(simulations)
                 trade_res = {
                     "status": "COMPUTED",
                     "sample_size": len(pnls),
@@ -664,14 +678,30 @@ class RobustnessAnalysisService:
                         f"Significant return lag-1 autocorrelation ({acf1_r:.3f}); "
                         "IID block_size=1 assumes independence — consider block_size > 1."
                     )
-                sampled_r_raw = _resample_series_matrix(
-                    arr_r, num_draws=simulations, block_size=block_size, rng=rng
-                )
-                sampled_r = np.clip(1.0 + sampled_r_raw, 1e-6, None)
-                paths_r = cap_f * np.cumprod(sampled_r, axis=1)
-                ret_dist_r, dd_dist_r, ruin_p_r = _compute_path_drawdowns_and_ruin(
-                    paths_r, cap_f, ruin_floor
-                )
+                chunk_sz = 500
+                ret_chunks_r: list[np.ndarray] = []
+                dd_chunks_r: list[np.ndarray] = []
+                ruin_cnt_r = 0
+                for start_i in range(0, simulations, chunk_sz):
+                    cur_draws = min(chunk_sz, simulations - start_i)
+                    sampled_r_raw = _resample_series_matrix(
+                        arr_r, num_draws=cur_draws, block_size=block_size, rng=rng
+                    )
+                    sampled_r = np.clip(1.0 + sampled_r_raw, 1e-6, None)
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        paths_r = cap_f * np.cumprod(sampled_r, axis=1)
+                    if not np.all(np.isfinite(paths_r)):
+                        raise DomainValidationError(
+                            "Return compounding overflowed finite float64 bounds under extreme "
+                            "outliers."
+                        )
+                    r_ch, d_ch, rp_ch = _compute_path_drawdowns_and_ruin(paths_r, cap_f, ruin_floor)
+                    ret_chunks_r.append(r_ch)
+                    dd_chunks_r.append(d_ch)
+                    ruin_cnt_r += int(round(rp_ch * cur_draws))
+                ret_dist_r = np.concatenate(ret_chunks_r)
+                dd_dist_r = np.concatenate(dd_chunks_r)
+                ruin_p_r = float(ruin_cnt_r) / float(simulations)
                 ret_res = {
                     "status": "COMPUTED",
                     "sample_size": len(rets),
@@ -793,6 +823,10 @@ class RobustnessAnalysisService:
         else:
             pnls = [float(x) for x in (trade_pnls or ())]
             rets = [float(x) for x in (bar_returns or ())]
+        if not all(math.isfinite(x) for x in pnls):
+            raise DomainValidationError("Trade PnLs contain non-finite values.")
+        if not all(math.isfinite(x) for x in rets):
+            raise DomainValidationError("Return series contains non-finite values.")
 
         alpha = float(Decimal("1") - confidence_level)
         lo_q = (alpha / 2.0) * 100.0
@@ -815,11 +849,18 @@ class RobustnessAnalysisService:
                     f"Trade PnLs exhibit lag-1 autocorrelation ({acf1_t:.3f}); "
                     "IID block_size=1 assumes exchangeability — consider block_size > 1."
                 )
-            samp_t = _resample_series_matrix(
-                arr_t, num_draws=resamples, block_size=block_size, rng=rng
-            )
-            mean_pnls = np.mean(samp_t, axis=1)
-            win_rates = np.mean(samp_t > 0.0, axis=1) * 100.0
+            chunk_sz = 500
+            mean_chunks_t: list[np.ndarray] = []
+            win_chunks_t: list[np.ndarray] = []
+            for start_i in range(0, resamples, chunk_sz):
+                cur_draws = min(chunk_sz, resamples - start_i)
+                samp_t = _resample_series_matrix(
+                    arr_t, num_draws=cur_draws, block_size=block_size, rng=rng
+                )
+                mean_chunks_t.append(np.mean(samp_t, axis=1))
+                win_chunks_t.append(np.mean(samp_t > 0.0, axis=1) * 100.0)
+            mean_pnls = np.concatenate(mean_chunks_t)
+            win_rates = np.concatenate(win_chunks_t)
             intervals["mean_trade_pnl"] = {
                 "status": "COMPUTED",
                 "sample_size": len(pnls),
@@ -869,11 +910,18 @@ class RobustnessAnalysisService:
                     f"Return series exhibits lag-1 autocorrelation ({acf1_r:.3f}); "
                     "IID block_size=1 underestimates persistence — consider block_size > 1."
                 )
-            samp_r = _resample_series_matrix(
-                arr_r, num_draws=resamples, block_size=block_size, rng=rng
-            )
-            means_r = np.mean(samp_r, axis=1)
-            stds_r = np.std(samp_r, axis=1, ddof=1)
+            chunk_sz = 500
+            mean_chunks_r: list[np.ndarray] = []
+            std_chunks_r: list[np.ndarray] = []
+            for start_i in range(0, resamples, chunk_sz):
+                cur_draws = min(chunk_sz, resamples - start_i)
+                samp_r = _resample_series_matrix(
+                    arr_r, num_draws=cur_draws, block_size=block_size, rng=rng
+                )
+                mean_chunks_r.append(np.mean(samp_r, axis=1))
+                std_chunks_r.append(np.std(samp_r, axis=1, ddof=1))
+            means_r = np.concatenate(mean_chunks_r)
+            stds_r = np.concatenate(std_chunks_r)
             valid_mask = stds_r > 1e-12
             intervals["mean_bar_return_pct"] = {
                 "status": "COMPUTED",
@@ -1311,10 +1359,11 @@ class RobustnessAnalysisService:
                             "Optimization experiment needs >= 2 completed trials and >= 21 "
                             "in-sample bars for CSCV PBO."
                         )
-                    elif len(completed_trials) > 25:
+                    elif len(completed_trials) > self._settings.MAX_OPTIMIZATION_TRIALS_CAP:
                         pbo_skip_reason = (
                             f"Optimization experiment has {len(completed_trials)} completed trials "
-                            "(> 25 automatic CSCV replay limit); supply trial_return_matrix."
+                            f"(> {self._settings.MAX_OPTIMIZATION_TRIALS_CAP} automatic CSCV "
+                            "replay limit); supply trial_return_matrix."
                         )
                     else:
                         try:
