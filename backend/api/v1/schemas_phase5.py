@@ -68,6 +68,8 @@ class WalkForwardRequest(BaseModel):
     start_timestamp: datetime | None = None
     end_timestamp: datetime | None = None
     random_seed: int | None = None
+    enforce_non_overlapping_oos: bool = False
+    execution_mode: Literal["SYNC", "ASYNC"] = "SYNC"
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 
@@ -138,6 +140,7 @@ class OptimizationRequest(BaseModel):
     corporate_actions: list[CorporateActionRequest] = Field(default_factory=list)
     start_timestamp: datetime | None = None
     end_timestamp: datetime | None = None
+    execution_mode: Literal["SYNC", "ASYNC"] = "SYNC"
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 
@@ -169,6 +172,7 @@ class MonteCarloRequest(BaseModel):
     random_seed: int = 42
     ruin_drawdown_threshold_pct: StrictDecimal = Decimal("40")
     resample_mode: Literal["TRADES", "RETURNS", "BOTH"] = "BOTH"
+    block_size: int = Field(default=1, ge=1, le=60)
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 
@@ -300,6 +304,7 @@ class MultiComparisonResponse(BaseModel):
     experiment: ResearchExperimentResponse
     comparison_id: uuid.UUID
     assumptions_matched: bool
+    assumption_report: dict[str, object] = Field(default_factory=dict)
     weights: dict[str, str]
     scorecard: list[dict[str, object]]
     ranking: list[dict[str, object]]

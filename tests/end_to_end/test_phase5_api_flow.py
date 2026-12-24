@@ -239,11 +239,46 @@ def test_phase5_full_http_quant_research_pipeline() -> None:
                 )
                 assert comp_resp.status_code == 200
                 assert len(comp_resp.json()["data"]["ranking"]) == 2
+                assert comp_resp.json()["data"]["assumption_report"]["assumptions_matched"] is True
 
-                # 6. List, detail, and recover endpoints
+                # 6. List, detail, and terminal cancel protection (409 on COMPLETED)
                 list_resp = client.get("/api/v1/research/experiments")
                 assert list_resp.status_code == 200
                 assert len(list_resp.json()["data"]) >= 8
+
+                cancel_done = client.post(f"/api/v1/research/experiments/{wf_exp_id}/cancel")
+                assert cancel_done.status_code == 409
+
+                # ASYNC Walk-Forward returns 202 Accepted cleanly and completes cleanly
+                async_wf = client.post(
+                    "/api/v1/research/walk-forward",
+                    json={
+                        "name": "E2E-ASYNC-WF",
+                        "dataset_id": ds_id,
+                        "strategy_id": "sma_crossover",
+                        "window_mode": "ROLLING",
+                        "train_bars": 20,
+                        "val_bars": 10,
+                        "test_bars": 10,
+                        "step_bars": 10,
+                        "base_params": {"fast_period": 2, "slow_period": 5},
+                        "execution_mode": "ASYNC",
+                    },
+                )
+                assert async_wf.status_code == 202
+                async_exp_id = async_wf.json()["data"]["experiment"]["id"]
+
+                import time as _t
+
+                final_state = "PENDING"
+                for _ in range(80):
+                    poll_resp = client.get(f"/api/v1/research/experiments/{async_exp_id}")
+                    assert poll_resp.status_code == 200
+                    final_state = str(poll_resp.json()["data"]["experiment"]["status"])
+                    if final_state in {"COMPLETED", "FAILED", "CANCELLED"}:
+                        break
+                    _t.sleep(0.05)
+                assert final_state == "COMPLETED", poll_resp.json()["data"]["experiment"]
 
                 det_resp = client.get(f"/api/v1/research/experiments/{wf_exp_id}")
                 assert det_resp.status_code == 200

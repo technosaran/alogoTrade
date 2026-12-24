@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.backtesting.engine import BacktestingEngine, BacktestRiskConfig, CorporateActionSpec
+from backend.backtesting.metrics import compute_periods_per_year
 from backend.core.config import Settings, get_settings
 from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, format_decimal, round_money
@@ -61,6 +62,30 @@ def _compute_path_drawdowns_and_ruin(
     return terminal_ret_pct, max_dd_pct, ruin_prob
 
 
+def _resample_series_matrix(
+    arr: np.ndarray,
+    *,
+    num_draws: int,
+    block_size: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Resample IID (block_size=1) or circular moving blocks (block_size>1) deterministically."""
+    n = len(arr)
+    if block_size <= 1:
+        idx_mat = rng.integers(0, n, size=(num_draws, n))
+        return arr[idx_mat]
+    if block_size > n:
+        raise DomainValidationError(
+            f"block_size ({block_size}) cannot exceed available sample length ({n})."
+        )
+    num_blocks = math.ceil(n / block_size)
+    starts = rng.integers(0, n, size=(num_draws, num_blocks))
+    offsets = np.arange(block_size)
+    block_indices = (starts[:, :, None] + offsets[None, None, :]) % n
+    flattened = block_indices.reshape(num_draws, num_blocks * block_size)[:, :n]
+    return arr[flattened]
+
+
 def _percentiles_dict(values: np.ndarray) -> dict[str, str]:
     """Compute standard distribution quantiles as formatted Decimal strings."""
     return {
@@ -78,6 +103,7 @@ def _compute_deflated_sharpe_ratio(
     *,
     num_trials: int,
     periods_per_year: float = 252.0,
+    trial_sharpe_ratios_ann: Sequence[float] | None = None,
 ) -> dict[str, object]:
     """Compute analytical Deflated Sharpe Ratio (Bailey & Lopez de Prado) conservatively."""
     n_obs = len(returns)
@@ -110,8 +136,16 @@ def _compute_deflated_sharpe_ratio(
     excess_kurt = float(stats.kurtosis(returns, fisher=True, bias=False)) if n_obs > 4 else 0.0
     kurt = excess_kurt + 3.0
 
-    # Variance of trial Sharpe ratios under null (or conservative approximation)
-    sr_var_null = max(1e-6, 1.0 / max(1, n_obs - 1))
+    sr_var_theoretical = max(1e-6, 1.0 / max(1, n_obs - 1))
+    if trial_sharpe_ratios_ann and len(trial_sharpe_ratios_ann) >= 2:
+        non_ann_trials = [sr / math.sqrt(periods_per_year) for sr in trial_sharpe_ratios_ann]
+        empirical_var = float(np.var(np.asarray(non_ann_trials, dtype=float), ddof=1))
+        sr_var_null = max(sr_var_theoretical, empirical_var)
+        sr_var_source = "empirical_trial_sharpes_conservative_floor"
+    else:
+        sr_var_null = sr_var_theoretical
+        sr_var_source = "theoretical_iid_null_approximation"
+
     euler_gamma = 0.5772156649015329
     z1 = float(stats.norm.ppf(1.0 - (1.0 / num_trials)))
     z2 = float(stats.norm.ppf(1.0 - (1.0 / (num_trials * math.e))))
@@ -131,6 +165,8 @@ def _compute_deflated_sharpe_ratio(
         "expected_max_null_sharpe": format_decimal(round_money(Decimal(str(expected_max_sr)))),
         "sample_skewness": format_decimal(round_money(Decimal(str(skew)))),
         "sample_kurtosis": format_decimal(round_money(Decimal(str(kurt)))),
+        "periods_per_year": periods_per_year,
+        "sr_variance_source": sr_var_source,
         "num_trials_considered": num_trials,
         "return_observations": n_obs,
         "disclaimer": (
@@ -205,12 +241,15 @@ class RobustnessAnalysisService:
         random_seed: int = 42,
         ruin_drawdown_threshold_pct: Decimal = Decimal("40"),
         resample_mode: str = "BOTH",
+        block_size: int = 1,
         idempotency_key: str | None = None,
         request_id: str = "monte-carlo",
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
         """Run reproducible Monte Carlo resampling on trades and/or bar returns."""
         if simulations < 50 or simulations > 10_000:
             raise DomainValidationError("simulations must be in [50, 10000].")
+        if block_size < 1 or block_size > 60:
+            raise DomainValidationError("block_size must be in [1, 60].")
         if ruin_drawdown_threshold_pct <= ZERO or ruin_drawdown_threshold_pct >= Decimal("100"):
             raise DomainValidationError("ruin_drawdown_threshold_pct must be in (0, 100).")
         clean_mode = resample_mode.strip().upper()
@@ -265,8 +304,9 @@ class RobustnessAnalysisService:
                 }
             else:
                 arr = np.asarray(pnls, dtype=float)
-                idx_mat = rng.integers(0, len(arr), size=(simulations, len(arr)))
-                sampled = arr[idx_mat]
+                sampled = _resample_series_matrix(
+                    arr, num_draws=simulations, block_size=block_size, rng=rng
+                )
                 paths = cap_f + np.cumsum(sampled, axis=1)
                 ret_dist, dd_dist, ruin_p = _compute_path_drawdowns_and_ruin(
                     paths, cap_f, ruin_floor
@@ -298,8 +338,10 @@ class RobustnessAnalysisService:
                 }
             else:
                 arr_r = np.asarray(rets, dtype=float)
-                idx_mat_r = rng.integers(0, len(arr_r), size=(simulations, len(arr_r)))
-                sampled_r = np.clip(1.0 + arr_r[idx_mat_r], 1e-6, None)
+                sampled_r_raw = _resample_series_matrix(
+                    arr_r, num_draws=simulations, block_size=block_size, rng=rng
+                )
+                sampled_r = np.clip(1.0 + sampled_r_raw, 1e-6, None)
                 paths_r = cap_f * np.cumprod(sampled_r, axis=1)
                 ret_dist_r, dd_dist_r, ruin_p_r = _compute_path_drawdowns_and_ruin(
                     paths_r, cap_f, ruin_floor
@@ -325,15 +367,21 @@ class RobustnessAnalysisService:
                 and (len(pnls) >= MIN_MONTE_CARLO_TRADES or len(rets) >= MIN_BOOTSTRAP_RETURNS)
             )
         )
+        resamp_desc = (
+            "IID with replacement (no serial autocorrelation preservation)"
+            if block_size == 1
+            else f"Circular moving-block with replacement (block_size={block_size})"
+        )
         assumptions = {
             "simulations": simulations,
             "random_seed": random_seed,
+            "block_size": block_size,
             "ruin_drawdown_threshold_pct": format_decimal(ruin_drawdown_threshold_pct),
             "initial_capital": format_decimal(cap_dec),
-            "resampling_method": "IID with replacement (no serial autocorrelation preservation)",
+            "resampling_method": resamp_desc,
             "disclaimer": (
-                "Monte Carlo distributions reflect historical sample resampling under IID "
-                "assumptions and do NOT guarantee future returns or drawdown limits."
+                "Monte Carlo distributions reflect historical sample resampling and do NOT "
+                "guarantee future returns or drawdown limits."
             ),
         }
         now_utc = datetime.now(UTC)
@@ -478,9 +526,17 @@ class RobustnessAnalysisService:
                 ),
             }
             if np.all(valid_mask):
-                ann_sharpes = (means_r / stds_r) * math.sqrt(252.0)
+                periods_per_year = 252.0
+                if loaded_run is not None:
+                    ppy_pair = compute_periods_per_year(
+                        loaded_run.timeframe,
+                        session_minutes_per_day=loaded_run.session_minutes_per_day,
+                    )
+                    if ppy_pair is not None:
+                        periods_per_year = float(ppy_pair[0])
+                ann_sharpes = (means_r / stds_r) * math.sqrt(periods_per_year)
                 pt_std = float(np.std(arr_r, ddof=1))
-                pt_sr = (float(np.mean(arr_r)) / pt_std) * math.sqrt(252.0)
+                pt_sr = (float(np.mean(arr_r)) / pt_std) * math.sqrt(periods_per_year)
                 intervals["annualized_sharpe"] = {
                     "status": "COMPUTED",
                     "sample_size": len(rets),
@@ -768,6 +824,9 @@ class RobustnessAnalysisService:
         src_dataset: uuid.UUID | None = None
         warnings: list[str] = []
 
+        trials_sharpes: list[float] = []
+        periods_per_year = 252.0
+        annualization_basis = "daily_equivalent_default"
         if source_experiment_id is not None:
             src_exp = session.get(ResearchExperimentModel, source_experiment_id)
             if src_exp is None:
@@ -819,6 +878,9 @@ class RobustnessAnalysisService:
                     .all()
                 )
                 effective_trials = max(effective_trials, len(trials))
+                for t in trials:
+                    if t.val_metrics_json and t.val_metrics_json.get("sharpe_ratio") is not None:
+                        trials_sharpes.append(float(str(t.val_metrics_json["sharpe_ratio"])))
                 sel = next((t for t in trials if t.is_selected), None)
                 if sel and sel.val_metrics_json and sel.val_metrics_json.get("total_return_pct"):
                     is_ret = Decimal(str(sel.val_metrics_json["total_return_pct"]))
@@ -834,6 +896,15 @@ class RobustnessAnalysisService:
             returns_arr = np.asarray(bar_rets, dtype=float)
             src_strategy = src_strategy or loaded_run.strategy_id
             src_dataset = src_dataset or loaded_run.dataset_id
+            ppy_pair = compute_periods_per_year(
+                loaded_run.timeframe,
+                session_minutes_per_day=loaded_run.session_minutes_per_day,
+            )
+            if ppy_pair is not None:
+                periods_per_year = float(ppy_pair[0])
+                annualization_basis = (
+                    f"run_{loaded_run.timeframe}_session_{loaded_run.session_minutes_per_day}m"
+                )
 
         decay_pct: str = "Unavailable"
         overfitting_risk_flag = False
@@ -850,6 +921,8 @@ class RobustnessAnalysisService:
         dsr_report = _compute_deflated_sharpe_ratio(
             returns_arr,
             num_trials=effective_trials,
+            periods_per_year=periods_per_year,
+            trial_sharpe_ratios_ann=trials_sharpes or None,
         )
         if dsr_report.get("status") == "Unavailable":
             warnings.append(str(dsr_report.get("reason", "DSR unavailable.")))
@@ -880,6 +953,8 @@ class RobustnessAnalysisService:
         }
         assumptions = {
             "min_dsr_observations": MIN_DSR_OBSERVATIONS,
+            "periods_per_year": periods_per_year,
+            "annualization_basis": annualization_basis,
             "multiple_testing_awareness": f"Evaluated against {effective_trials} trial(s).",
             "disclaimer": "Statistical overfitting diagnostics cannot prove future OOS edge.",
         }

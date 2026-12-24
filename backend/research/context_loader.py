@@ -71,6 +71,12 @@ class ResolvedSimulationContext:
 
     dataset: HistoricalDatasetModel
     instrument: InstrumentModel
+    dataset_id: uuid.UUID
+    dataset_version: int
+    dataset_checksum_sha256: str
+    dataset_status: str
+    timeframe: str
+    missing_bars_count: int
     spec: InstrumentSpec
     bars: list[MarketBar]
     fee_schedule: FeeSchedule
@@ -169,6 +175,12 @@ def load_simulation_context(
     return ResolvedSimulationContext(
         dataset=dataset,
         instrument=instrument,
+        dataset_id=dataset.id,
+        dataset_version=dataset.version,
+        dataset_checksum_sha256=dataset.checksum_sha256,
+        dataset_status=dataset.status,
+        timeframe=dataset.timeframe,
+        missing_bars_count=dataset.missing_bars_count,
         spec=spec,
         bars=bars,
         fee_schedule=fee_schedule,

@@ -43,6 +43,7 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
 
+    const createdExperiments: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.includes("/report")) {
@@ -50,6 +51,9 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
           dataset: sampleDataset,
           validation_report: { gap_count: 0, sample_rejected_rows: [] },
         });
+      }
+      if (url.includes("/research/experiments")) {
+        return jsonOk(createdExperiments);
       }
       if (url.includes("/research/datasets") && !url.includes("/report")) {
         return jsonOk([sampleDataset]);
@@ -72,36 +76,38 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
         ]);
       }
       if (url.includes("/research/walk-forward")) {
-        return jsonOk({
-          experiment: {
-            id: "44444444-4444-4444-4444-444444444444",
-            experiment_type: "WALK_FORWARD",
-            name: "WF-sma_crossover-ROLLING",
-            status: "COMPLETED",
-            strategy_id: "sma_crossover",
-            strategy_version: "1.0.0",
-            dataset_id: sampleDataset.id,
-            dataset_version: 1,
-            dataset_checksum_sha256: "abc123",
-            timeframe: "1d",
-            random_seed: null,
-            config: {},
-            assumptions: {},
-            summary: {
-              windows_count: 2,
-              oos_compounded_return_pct: "4.25",
-              parameter_stability_ratio: "1.00",
-              selection_used_oos: false,
-            },
-            warnings: [],
-            error_message: null,
-            cancel_requested: false,
-            progress_completed: 2,
-            progress_total: 2,
-            started_at: "2026-12-24T00:00:00Z",
-            completed_at: "2026-12-24T00:00:01Z",
-            created_at: "2026-12-24T00:00:00Z",
+        const wfExp = {
+          id: "44444444-4444-4444-4444-444444444444",
+          experiment_type: "WALK_FORWARD",
+          name: "WF-sma_crossover-ROLLING",
+          status: "COMPLETED",
+          strategy_id: "sma_crossover",
+          strategy_version: "1.0.0",
+          dataset_id: sampleDataset.id,
+          dataset_version: 1,
+          dataset_checksum_sha256: "abc123",
+          timeframe: "1d",
+          random_seed: null,
+          config: {},
+          assumptions: {},
+          summary: {
+            windows_count: 2,
+            oos_compounded_return_pct: "4.25",
+            parameter_stability_ratio: "1.00",
+            selection_used_oos: false,
           },
+          warnings: [],
+          error_message: null,
+          cancel_requested: false,
+          progress_completed: 2,
+          progress_total: 2,
+          started_at: "2026-12-24T00:00:00Z",
+          completed_at: "2026-12-24T00:00:01Z",
+          created_at: "2026-12-24T00:00:00Z",
+        };
+        createdExperiments.push(wfExp);
+        return jsonOk({
+          experiment: wfExp,
           windows: [
             {
               window_index: 0,
@@ -153,9 +159,12 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
       expect(screen.getByText(/4\.25%/)).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Experiments \(0\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Experiments \(1\)/i }));
     await waitFor(() => {
       expect(screen.getByText(/Recover Interrupted Runs/i)).toBeInTheDocument();
+      expect(screen.getByText("Completed")).toBeInTheDocument();
     });
+
+    expect(screen.getByLabelText("Job Execution Mode")).toBeInTheDocument();
   });
 });

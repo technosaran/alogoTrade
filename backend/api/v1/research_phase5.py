@@ -3,10 +3,10 @@
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 from sqlalchemy import select
 
-from backend.api.deps import AppSettings, DbSession, RequestId
+from backend.api.deps import AppSettings, DbSession, DbSessionFactory, RequestId
 from backend.api.v1.schemas import BacktestRiskConfigRequest, CorporateActionRequest
 from backend.api.v1.schemas_phase5 import (
     BootstrapRequest,
@@ -105,7 +105,9 @@ def _serialize_experiment(exp: ResearchExperimentModel) -> ResearchExperimentRes
 @router.post("/walk-forward", response_model=ApiResponse[WalkForwardRunResponse])
 def run_walk_forward(
     body: WalkForwardRequest,
+    response: Response,
     db: DbSession,
+    session_factory: DbSessionFactory,
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[WalkForwardRunResponse]:
@@ -143,10 +145,14 @@ def run_walk_forward(
         start_timestamp=body.start_timestamp,
         end_timestamp=body.end_timestamp,
         random_seed=body.random_seed,
+        enforce_non_overlapping_oos=body.enforce_non_overlapping_oos,
+        execution_mode=body.execution_mode,
+        session_factory=session_factory,
         idempotency_key=body.idempotency_key,
         request_id=request_id,
     )
-    db.commit()
+    if exp.status == "PENDING" or body.execution_mode == "ASYNC":
+        response.status_code = 202
     resp = WalkForwardRunResponse(
         experiment=_serialize_experiment(exp),
         windows=[
@@ -187,7 +193,9 @@ def run_walk_forward(
 @router.post("/optimize", response_model=ApiResponse[OptimizationRunResponse])
 def run_optimization(
     body: OptimizationRequest,
+    response: Response,
     db: DbSession,
+    session_factory: DbSessionFactory,
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[OptimizationRunResponse]:
@@ -236,10 +244,13 @@ def run_optimization(
         corporate_actions=_to_corporate_actions(body.corporate_actions),
         start_timestamp=body.start_timestamp,
         end_timestamp=body.end_timestamp,
+        execution_mode=body.execution_mode,
+        session_factory=session_factory,
         idempotency_key=body.idempotency_key,
         request_id=request_id,
     )
-    db.commit()
+    if exp.status == "PENDING" or body.execution_mode == "ASYNC":
+        response.status_code = 202
     resp = OptimizationRunResponse(
         experiment=_serialize_experiment(exp),
         trials=[
@@ -428,13 +439,18 @@ def get_research_experiment_detail(
 def cancel_research_experiment(
     experiment_id: uuid.UUID,
     db: DbSession,
+    session_factory: DbSessionFactory,
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[ResearchExperimentResponse]:
     """Request cooperative cancellation of an active research experiment."""
     svc = StrategyOptimizationService(settings=settings)
-    exp = svc.request_cancellation(db, experiment_id, request_id=request_id)
-    db.commit()
+    exp = svc.request_cancellation(
+        db,
+        experiment_id,
+        session_factory=session_factory,
+        request_id=request_id,
+    )
     return build_success_response(
         data=_serialize_experiment(exp),
         request_id=request_id,
@@ -448,13 +464,17 @@ def cancel_research_experiment(
 )
 def recover_interrupted_research_experiments(
     db: DbSession,
+    session_factory: DbSessionFactory,
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[list[ResearchExperimentResponse]]:
-    """Recover interrupted RUNNING / CANCEL_REQUESTED research experiments cleanly."""
+    """Recover interrupted PENDING / RUNNING / CANCEL_REQUESTED research experiments cleanly."""
     svc = StrategyOptimizationService(settings=settings)
-    recovered = svc.recover_interrupted_experiments(db, request_id=request_id)
-    db.commit()
+    recovered = svc.recover_interrupted_experiments(
+        db,
+        session_factory=session_factory,
+        request_id=request_id,
+    )
     return build_success_response(
         data=[_serialize_experiment(e) for e in recovered],
         request_id=request_id,
@@ -482,6 +502,7 @@ def run_monte_carlo(
         random_seed=body.random_seed,
         ruin_drawdown_threshold_pct=body.ruin_drawdown_threshold_pct,
         resample_mode=body.resample_mode,
+        block_size=body.block_size,
         idempotency_key=body.idempotency_key,
         request_id=request_id,
     )
@@ -735,11 +756,14 @@ def run_multi_criteria_comparison(
         request_id=request_id,
     )
     db.commit()
+    raw_report = (exp.assumptions_json or {}).get("assumption_comparison_report")
+    report_dict = dict(raw_report) if isinstance(raw_report, dict) else {}
     return build_success_response(
         data=MultiComparisonResponse(
             experiment=_serialize_experiment(exp),
             comparison_id=comp.id,
             assumptions_matched=comp.assumptions_matched,
+            assumption_report=report_dict,
             weights=dict(comp.weights_json),
             scorecard=list(comp.scorecard_json),
             ranking=list(comp.ranking_json),

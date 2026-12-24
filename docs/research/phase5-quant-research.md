@@ -4,9 +4,14 @@
 
 All Phase 5 modules share deterministic in-memory execution (`BacktestingEngine.simulate_in_memory`) and persistent PostgreSQL tracking (`research_experiments`, `walk_forward_windows`, `optimization_trials`, `robustness_results`, `portfolio_research_runs`, `strategy_comparison_runs`) introduced in migration `0010_phase5_quant_research`.
 
+### Durable Job Lifecycle, Cancellation & Recovery
+- **Multi-Session Durability:** Long-running walk-forward and optimization jobs commit `PENDING` (Accepted) before execution starts (`backend/research/job_runner.py`), transition via independent committed SQLAlchemy sessions (`PENDING -> RUNNING -> CANCEL_REQUESTED -> CANCELLED / COMPLETED / FAILED`), and checkpoint every trial/window immediately.
+- **Sync & Async Modes:** Both `SYNC` and `ASYNC` (HTTP `202 Accepted` with bounded local thread worker) execute via isolated sessions, checking committed cancellation state between every trial and walk-forward window. Sanitized failure messages are durably committed on errors without leaking secrets.
+- **Terminal Integrity & Recovery:** Conditional database updates forbid cancelling or overwriting `COMPLETED`, `FAILED`, or `CANCELLED` experiments (`409 Conflict`). Abandoned `PENDING`/`RUNNING`/`CANCEL_REQUESTED` rows left behind after restarts are recovered cleanly via startup recovery and `POST /api/v1/research/experiments/recover`.
+
 ### Chronological Walk-Forward Validation
 - **Modes:** `ROLLING` (fixed-length sliding training window) and `EXPANDING` (anchored start, growing training window).
-- **Split Separation:** Strict ordering `train_end < val_start <= val_end < oos_start <= oos_end`, separated by configurable `purge_bars` (between train and validation, and between validation and OOS) plus `embargo_bars` prior to OOS test evaluation.
+- **Split Separation & Non-Overlapping OOS:** Strict ordering `train_end < val_start <= val_end < oos_start <= oos_end`, separated by configurable `purge_bars` and `embargo_bars`. When `step_bars < test_bars`, aggregate OOS evaluation deduplicates overlapping segments (`OVERLAPPING_DEDUPLICATED`) and reports exact `included_oos_periods`, `excluded_oos_overlap_bars`, and `excluded_oos_gap_bars` so zero bars or trades are double-counted (`enforce_non_overlapping_oos=True` rejects `step_bars < test_bars` upfront).
 - **Causal Indicator Warm-Up:** When `warmup_bars > 0`, preceding price bars `[max(0, split_start - warmup_bars) : split_start]` are passed strictly as read-only lookback history (`eval_start_bar_index`), guaranteeing **zero trades and zero metrics** are recorded outside `[split_start : split_end]`.
 - **Parameter Selection Isolation:** Out-of-sample test slices are **never evaluated during candidate selection**. Parameters are selected solely from training and validation scores, then scored once on the isolated OOS slice (`selection_used_oos = false`).
 
@@ -19,7 +24,7 @@ All Phase 5 modules share deterministic in-memory execution (`BacktestingEngine.
 
 ## 2. Statistical Robustness, Overfitting & Explicit Limits
 
-- **Monte Carlo Resampling (`monte-carlo`):** Resamples historical net trade PnLs and/or bar returns with replacement under IID assumptions, reporting return/drawdown quantiles (`p05`–`p95`) and empirical Risk-of-Ruin probabilities against a caller-specified drawdown floor.
+- **Monte Carlo Resampling (`monte-carlo`):** Resamples historical net trade PnLs and/or bar returns with replacement (`block_size=1` IID default, or circular moving-block resampling with `block_size > 1` to preserve local autocorrelation and volatility clustering), reporting return/drawdown quantiles (`p05`–`p95`) and empirical Risk-of-Ruin probabilities against a caller-specified drawdown floor.
 - **Bootstrap Confidence Intervals (`bootstrap`):** Computes percentile intervals (`95%` default) for mean trade PnL, win rate, mean bar return, and annualized Sharpe.
 - **Insufficient Sample Policy:** Minimum sample thresholds (`10` closed trades for trade Monte Carlo, `15` trades for trade Bootstrap, `20` bar returns for return simulations and Deflated Sharpe Ratio) are strictly enforced. When unmet, diagnostics mark `sufficient_sample = false` and output `"Unavailable"` rather than fabricating statistical precision.
 - **Parameter Sensitivity & Overfitting Diagnostics:** Sweeps neighboring parameter points within `StrategyParameterSpec` bounds to detect sharp-peak fragility, compares IS vs OOS decay and walk-forward parameter stability, and computes an analytical **Deflated Sharpe Ratio (DSR)** adjusting for multiple testing, sample skewness, and excess kurtosis.
@@ -29,14 +34,14 @@ All Phase 5 modules share deterministic in-memory execution (`BacktestingEngine.
 
 ## 3. Long-Only Portfolio Research, Execution Sensitivity & Balanced Ranking
 
-- **Long-Only 1x Constraints:** Multi-sleeve optimization (`EQUAL_WEIGHT`, `INVERSE_VOLATILITY`, `MIN_VARIANCE`, `RISK_PARITY`, `MAX_SHARPE` via SciPy SLSQP) enforces `0 <= min_weight <= w_i <= max_weight <= 1` and exact `sum(w_i) = 1`. Margin, leverage, and short selling remain disabled.
+- **Long-Only Bounded-Simplex Constraints:** Multi-sleeve optimization (`EQUAL_WEIGHT`, `INVERSE_VOLATILITY`, `MIN_VARIANCE`, `RISK_PARITY`, `MAX_SHARPE` via SciPy SLSQP, and all fallback paths) projects onto the exact Euclidean bounded simplex and rounds to exact $10^{-8}$ `Decimal` weights obeying `0 <= min_weight <= w_i <= max_weight <= 1` and `sum(w_i) = 1.00000000`. Margin, leverage, and short selling remain disabled; infeasible constraints fail closed.
 - **Out-of-Sample Covariance Isolation:** Correlation matrices, annualized covariance matrices, and optimal weights are computed strictly on `[0 : split_idx]` and evaluated out-of-sample on `[split_idx :]` against an equal-weight baseline.
 - **Execution Cost Provenance:** Sweep grids across slippage, fee multipliers, bid-ask spread, volume participation, and bar delay explicitly classify:
   - *Observed market data* (dataset version + SHA-256 checksum),
   - *User-configured assumptions* (bps, multiplier, delay),
   - *Estimated execution costs* (simulated drag), and
   - *Actual historical broker costs* (`Unavailable`).
-- **Multi-Criteria Balanced Comparison:** Compares backtests sharing matching dataset checksums, timeframes, capital, gap policies, and execution assumptions. Single-metric 100%-weight rankings are rejected; unavailable metrics remain `"Unavailable"`.
+- **Multi-Criteria Balanced Comparison:** Compares backtests across all 18 material assumptions (dataset checksum, timeframe, date range, capital, fee code & snapshot, slippage, spread, volume impact, delay, participation cap, execution dataset, session minutes, risk config, corporate actions, gap policy, execution model, risk-free rate), persisting an explicit `assumption_comparison_report`. Single-metric rankings are rejected, unavailable criteria never substitute zero or inflate scores, and ties favor complete criteria coverage.
 
 ---
 

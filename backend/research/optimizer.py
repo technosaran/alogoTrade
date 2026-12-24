@@ -1,4 +1,4 @@
-"""Phase 5 bounded parameter optimization with train/val isolation and cancellation."""
+"""Phase 5 bounded parameter optimization with durable multi-session jobs and cancellation."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -9,7 +9,7 @@ import uuid
 
 import numpy as np
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from backend.backtesting.engine import (
     ENGINE_VERSION,
@@ -19,7 +19,7 @@ from backend.backtesting.engine import (
     CorporateActionSpec,
 )
 from backend.core.config import Settings, get_settings
-from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
+from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, format_decimal, round_money
 from backend.monitoring.audit import AuditService
 from backend.research.context_loader import (
@@ -30,6 +30,19 @@ from backend.research.context_loader import (
     load_simulation_context,
     serialize_json_value,
     serialize_metrics,
+)
+from backend.research.job_runner import (
+    create_or_get_pending_experiment,
+    is_experiment_cancelled,
+    launch_background_worker,
+    mark_experiment_failed,
+    open_job_session,
+    recover_abandoned_experiments,
+    register_active_worker,
+    request_experiment_cancellation,
+    resolve_session_factory,
+    transition_pending_to_running,
+    unregister_active_worker,
 )
 from backend.storage.models.phase5_research import OptimizationTrialModel, ResearchExperimentModel
 from backend.strategies.base import StrategyParameterSpec
@@ -170,7 +183,6 @@ def generate_candidate_trials(
                 pruned_count += 1
     else:
         rng = np.random.default_rng(random_seed)
-        # For reasonable Cartesian sizes (< 20000), sample indices without replacement.
         if cartesian_total <= 20_000:
             all_combos = list(itertools.product(*(vals for _, vals in axis_lists)))
             perm = rng.permutation(len(all_combos))
@@ -215,7 +227,7 @@ def generate_candidate_trials(
 
 
 class StrategyOptimizationService:
-    """Executes bounded grid/random optimization strictly on train+validation splits."""
+    """Executes bounded grid/random optimization with durable multi-session job lifecycle."""
 
     def __init__(
         self,
@@ -260,10 +272,15 @@ class StrategyOptimizationService:
         corporate_actions: Sequence[CorporateActionSpec] = (),
         start_timestamp: datetime | None = None,
         end_timestamp: datetime | None = None,
+        execution_mode: str = "SYNC",
+        session_factory: sessionmaker[Session] | None = None,
         idempotency_key: str | None = None,
         request_id: str = "optimization",
     ) -> tuple[ResearchExperimentModel, list[OptimizationTrialModel]]:
-        """Optimize strategy parameters strictly on train/val; optionally score OOS once."""
+        """Optimize parameters strictly on train/val with durable job state persistence."""
+        clean_exec_mode = execution_mode.strip().upper()
+        if clean_exec_mode not in {"SYNC", "ASYNC"}:
+            raise DomainValidationError("execution_mode must be 'SYNC' or 'ASYNC'.")
         if selection_objective.strip().upper() not in OBJECTIVE_METRICS:
             raise DomainValidationError(f"Unsupported selection_objective '{selection_objective}'.")
         if train_ratio <= ZERO or val_ratio <= ZERO or oos_ratio < ZERO:
@@ -275,23 +292,7 @@ class StrategyOptimizationService:
         if purge_bars < 0 or embargo_bars < 0 or warmup_bars < 0:
             raise DomainValidationError("purge_bars, embargo_bars, and warmup_bars must be >= 0.")
 
-        if idempotency_key:
-            existing = session.execute(
-                select(ResearchExperimentModel).where(
-                    ResearchExperimentModel.idempotency_key == idempotency_key
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                trials = list(
-                    session.execute(
-                        select(OptimizationTrialModel)
-                        .where(OptimizationTrialModel.experiment_id == existing.id)
-                        .order_by(OptimizationTrialModel.trial_index.asc())
-                    )
-                    .scalars()
-                    .all()
-                )
-                return existing, trials
+        factory = resolve_session_factory(session, session_factory)
 
         ctx = load_simulation_context(
             session,
@@ -313,7 +314,7 @@ class StrategyOptimizationService:
             random_seed=random_seed,
         )
         StrategyRegistry.create(strategy_id, params=candidates[0]).validate_compatibility(
-            ctx.spec, ctx.dataset.timeframe
+            ctx.spec, ctx.timeframe
         )
 
         total_bars = len(ctx.bars)
@@ -349,20 +350,21 @@ class StrategyOptimizationService:
                 f"{pruned_count} invalid parameter combinations failed constraints and were pruned."
             )
 
-        now_utc = datetime.now(UTC)
         clean_obj = selection_objective.strip().upper()
-        experiment = ResearchExperimentModel(
+        exp_id, already_existed = create_or_get_pending_experiment(
+            factory=factory,
+            fallback_session=session,
             experiment_type="OPTIMIZATION",
-            name=name.strip(),
-            status="RUNNING",
+            name=name,
             strategy_id=strategy_meta.strategy_id,
             strategy_version=strategy_meta.version,
-            dataset_id=ctx.dataset.id,
-            dataset_version=ctx.dataset.version,
-            dataset_checksum_sha256=ctx.dataset.checksum_sha256,
-            timeframe=ctx.dataset.timeframe,
+            dataset_id=ctx.dataset_id,
+            dataset_version=ctx.dataset_version,
+            dataset_checksum_sha256=ctx.dataset_checksum_sha256,
+            timeframe=ctx.timeframe,
             random_seed=random_seed,
             config_json={
+                "execution_mode": clean_exec_mode,
                 "search_method": search_method.strip().upper(),
                 "selection_objective": clean_obj,
                 "max_trials": max_trials,
@@ -392,285 +394,335 @@ class StrategyOptimizationService:
                 ),
             },
             warnings_json=warnings,
-            progress_completed=0,
             progress_total=len(candidates),
+            max_concurrent_jobs=self._settings.MAX_CONCURRENT_RESEARCH_JOBS,
             idempotency_key=idempotency_key,
-            started_at=now_utc,
-            created_at=now_utc,
-        )
-        session.add(experiment)
-        session.flush()
-
-        trial_models: list[OptimizationTrialModel] = []
-        best_trial: OptimizationTrialModel | None = None
-        best_val_score: Decimal | None = None
-        best_train_score: Decimal | None = None
-        cancelled = False
-
-        with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
-            try:
-                train_slice = ctx.bars[train_start : train_end + 1]
-                val_ctx_start = max(0, val_start - warmup_bars)
-                val_slice = ctx.bars[val_ctx_start : val_end + 1]
-
-                for idx, cand in enumerate(candidates):
-                    session.refresh(experiment)
-                    if experiment.cancel_requested or experiment.status == "CANCEL_REQUESTED":
-                        cancelled = True
-                        break
-
-                    chash = canonical_params_hash(cand)
-                    try:
-                        tr_sim = self._engine.simulate_in_memory(
-                            spec=ctx.spec,
-                            timeframe=ctx.dataset.timeframe,
-                            bars=train_slice,
-                            fee_schedule=ctx.fee_schedule,
-                            session_minutes=ctx.session_minutes,
-                            strategy_id=strategy_id,
-                            strategy_params=cand,
-                            initial_capital=initial_capital,
-                            slippage_bps=slippage_bps,
-                            volume_impact_bps=volume_impact_bps,
-                            spread_bps=spread_bps,
-                            execution_delay_bars=execution_delay_bars,
-                            max_participation_rate=max_participation_rate,
-                            risk_config=risk_config,
-                            gap_policy=ctx.gap_policy,
-                            corporate_actions=ctx.corporate_actions,
-                            dataset_checksum_sha256=ctx.dataset.checksum_sha256,
-                            dataset_status=ctx.dataset.status,
-                            eval_start_bar_index=0,
-                        )
-                        val_sim = self._engine.simulate_in_memory(
-                            spec=ctx.spec,
-                            timeframe=ctx.dataset.timeframe,
-                            bars=val_slice,
-                            fee_schedule=ctx.fee_schedule,
-                            session_minutes=ctx.session_minutes,
-                            strategy_id=strategy_id,
-                            strategy_params=cand,
-                            initial_capital=initial_capital,
-                            slippage_bps=slippage_bps,
-                            volume_impact_bps=volume_impact_bps,
-                            spread_bps=spread_bps,
-                            execution_delay_bars=execution_delay_bars,
-                            max_participation_rate=max_participation_rate,
-                            risk_config=risk_config,
-                            gap_policy=ctx.gap_policy,
-                            corporate_actions=ctx.corporate_actions,
-                            dataset_checksum_sha256=ctx.dataset.checksum_sha256,
-                            dataset_status=ctx.dataset.status,
-                            eval_start_bar_index=val_start - val_ctx_start,
-                        )
-                        tr_score = extract_objective_score(tr_sim.metrics, clean_obj)
-                        v_score = extract_objective_score(val_sim.metrics, clean_obj)
-                        eff_val = (
-                            v_score
-                            if v_score is not None
-                            else extract_objective_score(val_sim.metrics, "NET_RETURN_PCT")
-                        )
-                        eff_tr = (
-                            tr_score
-                            if tr_score is not None
-                            else extract_objective_score(tr_sim.metrics, "NET_RETURN_PCT")
-                        )
-
-                        trial = OptimizationTrialModel(
-                            experiment_id=experiment.id,
-                            trial_index=idx,
-                            params_json=dict(serialize_json_value(cand)),
-                            params_hash=chash,
-                            status="COMPLETED",
-                            train_score=round_money(eff_tr) if eff_tr is not None else None,
-                            val_score=round_money(eff_val) if eff_val is not None else None,
-                            train_metrics_json=serialize_metrics(tr_sim.metrics),
-                            val_metrics_json=serialize_metrics(val_sim.metrics),
-                            is_selected=False,
-                            created_at=datetime.now(UTC),
-                        )
-                        if eff_val is not None and (
-                            best_val_score is None
-                            or eff_val > best_val_score
-                            or (
-                                eff_val == best_val_score
-                                and eff_tr is not None
-                                and (best_train_score is None or eff_tr > best_train_score)
-                            )
-                        ):
-                            best_val_score = eff_val
-                            best_train_score = eff_tr
-                            best_trial = trial
-                    except Exception as trial_exc:
-                        trial = OptimizationTrialModel(
-                            experiment_id=experiment.id,
-                            trial_index=idx,
-                            params_json=dict(serialize_json_value(cand)),
-                            params_hash=chash,
-                            status="FAILED",
-                            failure_reason=str(trial_exc)[:250],
-                            is_selected=False,
-                            created_at=datetime.now(UTC),
-                        )
-                    session.add(trial)
-                    trial_models.append(trial)
-                    experiment.progress_completed = idx + 1
-                    session.flush()
-
-                if best_trial is not None:
-                    best_trial.is_selected = True
-                    session.flush()
-
-                final_oos_eval: dict[str, object] | None = None
-                if (
-                    not cancelled
-                    and evaluate_final_oos
-                    and best_trial is not None
-                    and oos_len >= 2
-                    and oos_end >= oos_start
-                ):
-                    oos_ctx_start = max(0, oos_start - warmup_bars)
-                    oos_slice = ctx.bars[oos_ctx_start : oos_end + 1]
-                    selected_params = dict(best_trial.params_json)
-                    oos_sim = self._engine.simulate_in_memory(
-                        spec=ctx.spec,
-                        timeframe=ctx.dataset.timeframe,
-                        bars=oos_slice,
-                        fee_schedule=ctx.fee_schedule,
-                        session_minutes=ctx.session_minutes,
-                        strategy_id=strategy_id,
-                        strategy_params=selected_params,
-                        initial_capital=initial_capital,
-                        slippage_bps=slippage_bps,
-                        volume_impact_bps=volume_impact_bps,
-                        spread_bps=spread_bps,
-                        execution_delay_bars=execution_delay_bars,
-                        max_participation_rate=max_participation_rate,
-                        risk_config=risk_config,
-                        gap_policy=ctx.gap_policy,
-                        corporate_actions=ctx.corporate_actions,
-                        dataset_checksum_sha256=ctx.dataset.checksum_sha256,
-                        dataset_status=ctx.dataset.status,
-                        eval_start_bar_index=oos_start - oos_ctx_start,
-                    )
-                    final_oos_eval = {
-                        "oos_start": ctx.bars[oos_start].timestamp.isoformat(),
-                        "oos_end": ctx.bars[oos_end].timestamp.isoformat(),
-                        "bars_count": oos_end - oos_start + 1,
-                        "trades_count": len(oos_sim.trades),
-                        "final_equity": format_decimal(oos_sim.final_equity),
-                        "metrics": serialize_metrics(oos_sim.metrics),
-                        "selection_used_oos": False,
-                    }
-
-                experiment.status = "CANCELLED" if cancelled else "COMPLETED"
-                experiment.completed_at = datetime.now(UTC)
-                experiment.summary_json = {
-                    "trials_evaluated": len(trial_models),
-                    "completed_trials": sum(1 for t in trial_models if t.status == "COMPLETED"),
-                    "failed_trials": sum(1 for t in trial_models if t.status == "FAILED"),
-                    "cancelled": cancelled,
-                    "selected_trial_index": best_trial.trial_index if best_trial else None,
-                    "selected_params": best_trial.params_json if best_trial else None,
-                    "best_train_score": format_decimal(best_trial.train_score)
-                    if best_trial and best_trial.train_score is not None
-                    else "Unavailable",
-                    "best_val_score": format_decimal(best_trial.val_score)
-                    if best_trial and best_trial.val_score is not None
-                    else "Unavailable",
-                    "final_oos_evaluation": final_oos_eval,
-                    "selection_used_oos": False,
-                }
-                session.flush()
-            except Exception as exc:
-                experiment.status = "FAILED"
-                experiment.completed_at = datetime.now(UTC)
-                experiment.error_message = str(exc)[:500]
-                session.flush()
-                raise
-
-        self._audit.record(
-            session,
             request_id=request_id,
-            event_type="RESEARCH_OPTIMIZATION_FINISHED",
-            entity_type="research_experiment",
-            entity_id=str(experiment.id),
-            actor="optimization_service",
-            payload={
-                "status": experiment.status,
-                "trials_evaluated": len(trial_models),
-                "selection_used_oos": False,
-            },
-            occurred_at=datetime.now(UTC),
+            audit_service=self._audit,
         )
-        return experiment, trial_models
+
+        if already_existed:
+            with open_job_session(factory, session) as read_sess:
+                exp = read_sess.get(ResearchExperimentModel, exp_id)
+                if exp is None:
+                    raise ResourceNotFoundError(f"Research experiment '{exp_id}' not found.")
+                existing_trials = list(
+                    read_sess.execute(
+                        select(OptimizationTrialModel)
+                        .where(OptimizationTrialModel.experiment_id == exp_id)
+                        .order_by(OptimizationTrialModel.trial_index.asc())
+                    )
+                    .scalars()
+                    .all()
+                )
+                if factory is not None:
+                    read_sess.expunge(exp)
+                    for t in existing_trials:
+                        read_sess.expunge(t)
+                return exp, existing_trials
+
+        def _execute_worker() -> None:
+            best_trial_index: int | None = None
+            best_trial_params: dict[str, object] | None = None
+            best_train_score: Decimal | None = None
+            best_val_score: Decimal | None = None
+            completed_cnt = 0
+            failed_cnt = 0
+            evaluated_cnt = 0
+            cancelled = False
+
+            with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
+                try:
+                    started = transition_pending_to_running(
+                        factory=factory,
+                        fallback_session=session,
+                        experiment_id=exp_id,
+                    )
+                    if not started:
+                        return
+
+                    train_slice = ctx.bars[train_start : train_end + 1]
+                    val_ctx_start = max(0, val_start - warmup_bars)
+                    val_slice = ctx.bars[val_ctx_start : val_end + 1]
+
+                    for idx, cand in enumerate(candidates):
+                        if is_experiment_cancelled(
+                            factory=factory,
+                            fallback_session=session,
+                            experiment_id=exp_id,
+                        ):
+                            cancelled = True
+                            break
+
+                        chash = canonical_params_hash(cand)
+                        try:
+                            tr_sim = self._engine.simulate_in_memory(
+                                spec=ctx.spec,
+                                timeframe=ctx.timeframe,
+                                bars=train_slice,
+                                fee_schedule=ctx.fee_schedule,
+                                session_minutes=ctx.session_minutes,
+                                strategy_id=strategy_id,
+                                strategy_params=cand,
+                                initial_capital=initial_capital,
+                                slippage_bps=slippage_bps,
+                                volume_impact_bps=volume_impact_bps,
+                                spread_bps=spread_bps,
+                                execution_delay_bars=execution_delay_bars,
+                                max_participation_rate=max_participation_rate,
+                                risk_config=risk_config,
+                                gap_policy=ctx.gap_policy,
+                                corporate_actions=ctx.corporate_actions,
+                                dataset_checksum_sha256=ctx.dataset_checksum_sha256,
+                                dataset_status=ctx.dataset_status,
+                                eval_start_bar_index=0,
+                            )
+                            val_sim = self._engine.simulate_in_memory(
+                                spec=ctx.spec,
+                                timeframe=ctx.timeframe,
+                                bars=val_slice,
+                                fee_schedule=ctx.fee_schedule,
+                                session_minutes=ctx.session_minutes,
+                                strategy_id=strategy_id,
+                                strategy_params=cand,
+                                initial_capital=initial_capital,
+                                slippage_bps=slippage_bps,
+                                volume_impact_bps=volume_impact_bps,
+                                spread_bps=spread_bps,
+                                execution_delay_bars=execution_delay_bars,
+                                max_participation_rate=max_participation_rate,
+                                risk_config=risk_config,
+                                gap_policy=ctx.gap_policy,
+                                corporate_actions=ctx.corporate_actions,
+                                dataset_checksum_sha256=ctx.dataset_checksum_sha256,
+                                dataset_status=ctx.dataset_status,
+                                eval_start_bar_index=val_start - val_ctx_start,
+                            )
+                            tr_score = extract_objective_score(tr_sim.metrics, clean_obj)
+                            v_score = extract_objective_score(val_sim.metrics, clean_obj)
+                            eff_val = (
+                                v_score
+                                if v_score is not None
+                                else extract_objective_score(val_sim.metrics, "NET_RETURN_PCT")
+                            )
+                            eff_tr = (
+                                tr_score
+                                if tr_score is not None
+                                else extract_objective_score(tr_sim.metrics, "NET_RETURN_PCT")
+                            )
+                            trial = OptimizationTrialModel(
+                                experiment_id=exp_id,
+                                trial_index=idx,
+                                params_json=dict(serialize_json_value(cand)),
+                                params_hash=chash,
+                                status="COMPLETED",
+                                train_score=round_money(eff_tr) if eff_tr is not None else None,
+                                val_score=round_money(eff_val) if eff_val is not None else None,
+                                train_metrics_json=serialize_metrics(tr_sim.metrics),
+                                val_metrics_json=serialize_metrics(val_sim.metrics),
+                                is_selected=False,
+                                created_at=datetime.now(UTC),
+                            )
+                            completed_cnt += 1
+                            if eff_val is not None and (
+                                best_val_score is None
+                                or eff_val > best_val_score
+                                or (
+                                    eff_val == best_val_score
+                                    and eff_tr is not None
+                                    and (best_train_score is None or eff_tr > best_train_score)
+                                )
+                            ):
+                                best_val_score = eff_val
+                                best_train_score = eff_tr
+                                best_trial_index = idx
+                                best_trial_params = dict(trial.params_json)
+                        except Exception as trial_exc:
+                            trial = OptimizationTrialModel(
+                                experiment_id=exp_id,
+                                trial_index=idx,
+                                params_json=dict(serialize_json_value(cand)),
+                                params_hash=chash,
+                                status="FAILED",
+                                failure_reason=str(trial_exc)[:250],
+                                is_selected=False,
+                                created_at=datetime.now(UTC),
+                            )
+                            failed_cnt += 1
+
+                        with open_job_session(factory, session) as step_sess:
+                            step_sess.add(trial)
+                            exp_row = step_sess.get(ResearchExperimentModel, exp_id)
+                            if exp_row is not None:
+                                exp_row.progress_completed = idx + 1
+                            step_sess.flush()
+                        evaluated_cnt += 1
+
+                    final_oos_eval: dict[str, object] | None = None
+                    if (
+                        not cancelled
+                        and evaluate_final_oos
+                        and best_trial_params is not None
+                        and oos_len >= 2
+                        and oos_end >= oos_start
+                    ):
+                        oos_ctx_start = max(0, oos_start - warmup_bars)
+                        oos_slice = ctx.bars[oos_ctx_start : oos_end + 1]
+                        oos_sim = self._engine.simulate_in_memory(
+                            spec=ctx.spec,
+                            timeframe=ctx.timeframe,
+                            bars=oos_slice,
+                            fee_schedule=ctx.fee_schedule,
+                            session_minutes=ctx.session_minutes,
+                            strategy_id=strategy_id,
+                            strategy_params=best_trial_params,
+                            initial_capital=initial_capital,
+                            slippage_bps=slippage_bps,
+                            volume_impact_bps=volume_impact_bps,
+                            spread_bps=spread_bps,
+                            execution_delay_bars=execution_delay_bars,
+                            max_participation_rate=max_participation_rate,
+                            risk_config=risk_config,
+                            gap_policy=ctx.gap_policy,
+                            corporate_actions=ctx.corporate_actions,
+                            dataset_checksum_sha256=ctx.dataset_checksum_sha256,
+                            dataset_status=ctx.dataset_status,
+                            eval_start_bar_index=oos_start - oos_ctx_start,
+                        )
+                        final_oos_eval = {
+                            "oos_start": ctx.bars[oos_start].timestamp.isoformat(),
+                            "oos_end": ctx.bars[oos_end].timestamp.isoformat(),
+                            "bars_count": oos_end - oos_start + 1,
+                            "trades_count": len(oos_sim.trades),
+                            "final_equity": format_decimal(oos_sim.final_equity),
+                            "metrics": serialize_metrics(oos_sim.metrics),
+                            "selection_used_oos": False,
+                        }
+
+                    with open_job_session(factory, session) as fin_sess:
+                        if best_trial_index is not None:
+                            sel_row = fin_sess.execute(
+                                select(OptimizationTrialModel).where(
+                                    OptimizationTrialModel.experiment_id == exp_id,
+                                    OptimizationTrialModel.trial_index == best_trial_index,
+                                )
+                            ).scalar_one_or_none()
+                            if sel_row is not None:
+                                sel_row.is_selected = True
+                        exp_fin = fin_sess.get(ResearchExperimentModel, exp_id)
+                        if exp_fin is not None:
+                            exp_fin.status = "CANCELLED" if cancelled else "COMPLETED"
+                            exp_fin.completed_at = datetime.now(UTC)
+                            exp_fin.summary_json = {
+                                "trials_evaluated": evaluated_cnt,
+                                "completed_trials": completed_cnt,
+                                "failed_trials": failed_cnt,
+                                "cancelled": cancelled,
+                                "selected_trial_index": best_trial_index,
+                                "selected_params": best_trial_params,
+                                "best_train_score": format_decimal(round_money(best_train_score))
+                                if best_train_score is not None
+                                else "Unavailable",
+                                "best_val_score": format_decimal(round_money(best_val_score))
+                                if best_val_score is not None
+                                else "Unavailable",
+                                "final_oos_evaluation": final_oos_eval,
+                                "selection_used_oos": False,
+                            }
+                            self._audit.record(
+                                fin_sess,
+                                request_id=request_id,
+                                event_type="RESEARCH_OPTIMIZATION_FINISHED",
+                                entity_type="research_experiment",
+                                entity_id=str(exp_id),
+                                actor="optimization_service",
+                                payload={
+                                    "status": exp_fin.status,
+                                    "trials_evaluated": evaluated_cnt,
+                                    "selection_used_oos": False,
+                                },
+                                occurred_at=datetime.now(UTC),
+                            )
+                except BaseException as exc:
+                    mark_experiment_failed(
+                        factory=factory,
+                        fallback_session=session,
+                        experiment_id=exp_id,
+                        error=exc,
+                        request_id=request_id,
+                        audit_service=self._audit,
+                    )
+                    if clean_exec_mode == "SYNC":
+                        raise
+
+        if clean_exec_mode == "ASYNC":
+            if factory is None:
+                raise DomainValidationError(
+                    "ASYNC execution requires persistent database session factory."
+                )
+            launch_background_worker(experiment_id=exp_id, worker_fn=_execute_worker)
+            with open_job_session(factory, session) as read_sess:
+                exp_pending = read_sess.get(ResearchExperimentModel, exp_id)
+                if exp_pending is None:
+                    raise ResourceNotFoundError(f"Research experiment '{exp_id}' not found.")
+                read_sess.expunge(exp_pending)
+                return exp_pending, []
+
+        register_active_worker(exp_id)
+        try:
+            _execute_worker()
+        finally:
+            unregister_active_worker(exp_id)
+
+        with open_job_session(factory, session) as out_sess:
+            exp_out = out_sess.get(ResearchExperimentModel, exp_id)
+            if exp_out is None:
+                raise ResourceNotFoundError(f"Research experiment '{exp_id}' not found.")
+            trial_out = list(
+                out_sess.execute(
+                    select(OptimizationTrialModel)
+                    .where(OptimizationTrialModel.experiment_id == exp_id)
+                    .order_by(OptimizationTrialModel.trial_index.asc())
+                )
+                .scalars()
+                .all()
+            )
+            if factory is not None:
+                out_sess.expunge(exp_out)
+                for t in trial_out:
+                    out_sess.expunge(t)
+            return exp_out, trial_out
 
     def request_cancellation(
         self,
         session: Session,
         experiment_id: uuid.UUID,
         *,
+        session_factory: sessionmaker[Session] | None = None,
         request_id: str = "cancel-experiment",
     ) -> ResearchExperimentModel:
         """Mark an active optimization/research experiment for cooperative cancellation."""
-        exp = session.get(ResearchExperimentModel, experiment_id)
-        if exp is None:
-            raise ResourceNotFoundError(f"Research experiment '{experiment_id}' not found.")
-        if exp.status in {"COMPLETED", "FAILED", "CANCELLED"}:
-            raise ConflictError(
-                f"Research experiment '{experiment_id}' is already terminal ('{exp.status}')."
-            )
-        exp.cancel_requested = True
-        exp.status = "CANCEL_REQUESTED"
-        session.flush()
-        self._audit.record(
-            session,
+        factory = resolve_session_factory(session, session_factory)
+        return request_experiment_cancellation(
+            factory=factory,
+            fallback_session=session,
+            experiment_id=experiment_id,
             request_id=request_id,
-            event_type="RESEARCH_EXPERIMENT_CANCEL_REQUESTED",
-            entity_type="research_experiment",
-            entity_id=str(exp.id),
-            actor="research_service",
-            payload={"previous_status": exp.status},
-            occurred_at=datetime.now(UTC),
+            audit_service=self._audit,
         )
-        return exp
 
     def recover_interrupted_experiments(
         self,
         session: Session,
         *,
+        session_factory: sessionmaker[Session] | None = None,
         request_id: str = "recover-experiments",
     ) -> list[ResearchExperimentModel]:
-        """Safely transition interrupted RUNNING / CANCEL_REQUESTED runs after restart."""
-        interrupted = list(
-            session.execute(
-                select(ResearchExperimentModel).where(
-                    ResearchExperimentModel.status.in_(("RUNNING", "CANCEL_REQUESTED"))
-                )
-            )
-            .scalars()
-            .all()
+        """Safely transition abandoned PENDING/RUNNING/CANCEL_REQUESTED runs after restart."""
+        factory = resolve_session_factory(session, session_factory)
+        return recover_abandoned_experiments(
+            factory=factory,
+            fallback_session=session,
+            request_id=request_id,
+            audit_service=self._audit,
         )
-        now_utc = datetime.now(UTC)
-        for exp in interrupted:
-            new_status = "CANCELLED" if exp.cancel_requested else "FAILED"
-            exp.status = new_status
-            exp.completed_at = now_utc
-            exp.error_message = (
-                "Recovered after interruption/cancellation; experiment terminated cleanly."
-            )
-            warnings = list(exp.warnings_json or [])
-            warnings.append("Recovered after unexpected interruption during execution.")
-            exp.warnings_json = warnings
-            self._audit.record(
-                session,
-                request_id=request_id,
-                event_type="RESEARCH_EXPERIMENT_RECOVERED",
-                entity_type="research_experiment",
-                entity_id=str(exp.id),
-                actor="research_recovery",
-                payload={"recovered_to": new_status},
-                occurred_at=now_utc,
-            )
-        session.flush()
-        return interrupted

@@ -26,6 +26,7 @@ import {
   WalkForwardWindowChart,
 } from "@/components/research-charts";
 import {
+  cancelResearchExperiment,
   fetchResearchExperiments,
   recoverResearchExperiments,
   runBootstrapAnalysis,
@@ -49,6 +50,19 @@ import {
 } from "@/lib/research-api";
 
 type QuantLabTab = "walkforward" | "optimize" | "robustness" | "portfolio" | "experiments";
+
+const JOB_STATUS_LABELS: Record<string, string> = {
+  PENDING: "Accepted",
+  RUNNING: "Running",
+  CANCEL_REQUESTED: "Cancellation Requested",
+  COMPLETED: "Completed",
+  FAILED: "Failed",
+  CANCELLED: "Cancelled",
+};
+
+function formatJobStatus(status: string): string {
+  return JOB_STATUS_LABELS[status] ?? status;
+}
 
 export function Phase5QuantLab({
   datasets,
@@ -76,6 +90,7 @@ export function Phase5QuantLab({
   const [labMessage, setLabMessage] = React.useState<string | null>(null);
   const [labError, setLabError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const [executionMode, setExecutionMode] = React.useState<"SYNC" | "ASYNC">("SYNC");
 
   // Walk-Forward state
   const [wfMode, setWfMode] = React.useState<"ROLLING" | "EXPANDING">("ROLLING");
@@ -174,10 +189,16 @@ export function Phase5QuantLab({
       warmup_bars: Number.parseInt(wfWarmupBars, 10) || 0,
       base_params: parsedParams(),
       gap_policy: gapPolicy,
+      execution_mode: executionMode,
     });
     if (res.ok && res.payload?.data) {
       setWfResult(res.payload.data);
-      setLabMessage("Walk-forward validation completed with isolated OOS windows.");
+      const st = res.payload.data.experiment.status;
+      setLabMessage(
+        st === "PENDING" || st === "RUNNING"
+          ? `Walk-forward job ${formatJobStatus(st)}; inspect progress or cancel in Experiments tab.`
+          : "Walk-forward validation completed with isolated OOS windows.",
+      );
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Walk-forward failed.");
@@ -210,10 +231,16 @@ export function Phase5QuantLab({
       max_trials: Number.parseInt(optMaxTrials, 10) || 25,
       random_seed: Number.parseInt(optSeed, 10) || 42,
       gap_policy: gapPolicy,
+      execution_mode: executionMode,
     });
     if (res.ok && res.payload?.data) {
       setOptResult(res.payload.data);
-      setLabMessage("Parameter optimization finished strictly on train+validation splits.");
+      const st = res.payload.data.experiment.status;
+      setLabMessage(
+        st === "PENDING" || st === "RUNNING"
+          ? `Optimization job ${formatJobStatus(st)}; monitor or cancel in Experiments tab.`
+          : "Parameter optimization finished strictly on train+validation splits.",
+      );
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Optimization failed.");
@@ -398,6 +425,19 @@ export function Phase5QuantLab({
     setBusy(false);
   }
 
+  async function handleCancelExperiment(experimentId: string) {
+    setBusy(true);
+    setLabError(null);
+    const res = await cancelResearchExperiment(experimentId);
+    if (res.ok && res.payload?.data) {
+      setLabMessage(`Experiment ${experimentId.slice(0, 8)} status: ${formatJobStatus(res.payload.data.status)}.`);
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Cancellation failed.");
+    }
+    setBusy(false);
+  }
+
   return (
     <Card>
       <CardHeader>
@@ -413,26 +453,40 @@ export function Phase5QuantLab({
       </CardHeader>
       <CardContent className="space-y-4">
         {/* Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-border pb-3">
-          {(
-            [
-              ["walkforward", "Walk-Forward"],
-              ["optimize", "Optimization"],
-              ["robustness", "Robustness & Overfitting"],
-              ["portfolio", "Portfolio, Costs & Ranking"],
-              ["experiments", `Experiments (${experiments.length})`],
-            ] as Array<[QuantLabTab, string]>
-          ).map(([tabKey, label]) => (
-            <Button
-              key={tabKey}
-              type="button"
-              size="sm"
-              variant={activeTab === tabKey ? "default" : "outline"}
-              onClick={() => setActiveTab(tabKey)}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ["walkforward", "Walk-Forward"],
+                ["optimize", "Optimization"],
+                ["robustness", "Robustness & Overfitting"],
+                ["portfolio", "Portfolio, Costs & Ranking"],
+                ["experiments", `Experiments (${experiments.length})`],
+              ] as Array<[QuantLabTab, string]>
+            ).map(([tabKey, label]) => (
+              <Button
+                key={tabKey}
+                type="button"
+                size="sm"
+                variant={activeTab === tabKey ? "default" : "outline"}
+                onClick={() => setActiveTab(tabKey)}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span>Execution Mode:</span>
+            <select
+              aria-label="Job Execution Mode"
+              value={executionMode}
+              onChange={(e) => setExecutionMode(e.target.value as "SYNC" | "ASYNC")}
+              className="rounded border border-border bg-background px-1.5 py-1 text-xs text-foreground"
             >
-              {label}
-            </Button>
-          ))}
+              <option value="SYNC">SYNC</option>
+              <option value="ASYNC">ASYNC</option>
+            </select>
+          </label>
         </div>
 
         {labError ? (
@@ -932,11 +986,16 @@ export function Phase5QuantLab({
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <p className="text-xs text-muted-foreground">
-                Reproducible Phase 5 quantitative research runs stored in PostgreSQL.
+                Reproducible Phase 5 quantitative research jobs stored in PostgreSQL.
               </p>
-              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRecoverExperiments()}>
-                <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Recover Interrupted Runs
-              </Button>
+              <div className="flex gap-2">
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void refreshExperiments()}>
+                  Refresh
+                </Button>
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRecoverExperiments()}>
+                  <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Recover Interrupted Runs
+                </Button>
+              </div>
             </div>
             {experiments.length === 0 ? (
               <p className="text-xs text-muted-foreground">
@@ -951,21 +1010,45 @@ export function Phase5QuantLab({
                       <th className="py-1.5 pr-3">Name</th>
                       <th className="py-1.5 pr-3">Strategy</th>
                       <th className="py-1.5 pr-3">Status</th>
-                      <th className="py-1.5">Progress</th>
+                      <th className="py-1.5 pr-3">Progress</th>
+                      <th className="py-1.5 pr-3">Detail</th>
+                      <th className="py-1.5">Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {experiments.map((exp) => (
-                      <tr key={exp.id} className="border-b border-border/40 font-mono">
-                        <td className="py-1.5 pr-3">{exp.experiment_type}</td>
-                        <td className="py-1.5 pr-3">{exp.name}</td>
-                        <td className="py-1.5 pr-3">{exp.strategy_id ?? "Multi"}</td>
-                        <td className="py-1.5 pr-3">{exp.status}</td>
-                        <td className="py-1.5">
-                          {exp.progress_completed}/{exp.progress_total}
-                        </td>
-                      </tr>
-                    ))}
+                    {experiments.map((exp) => {
+                      const canCancel = exp.status === "PENDING" || exp.status === "RUNNING";
+                      return (
+                        <tr key={exp.id} className="border-b border-border/40 font-mono">
+                          <td className="py-1.5 pr-3">{exp.experiment_type}</td>
+                          <td className="py-1.5 pr-3">{exp.name}</td>
+                          <td className="py-1.5 pr-3">{exp.strategy_id ?? "Multi"}</td>
+                          <td className="py-1.5 pr-3">{formatJobStatus(exp.status)}</td>
+                          <td className="py-1.5 pr-3">
+                            {exp.progress_completed}/{exp.progress_total}
+                          </td>
+                          <td className="py-1.5 pr-3 text-muted-foreground">
+                            {exp.error_message ? exp.error_message.slice(0, 60) : "—"}
+                          </td>
+                          <td className="py-1.5">
+                            {canCancel ? (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="border-rose-500/40 text-rose-600 hover:bg-rose-500/10"
+                                disabled={busy}
+                                onClick={() => void handleCancelExperiment(exp.id)}
+                              >
+                                Cancel
+                              </Button>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

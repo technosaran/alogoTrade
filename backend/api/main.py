@@ -12,7 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.v1.router import api_v1_router
 from backend.core.config import Settings, get_settings
 from backend.core.exceptions import register_exception_handlers
+from backend.monitoring.audit import AuditService
 from backend.monitoring.logging import configure_logging
+from backend.research.job_runner import (
+    has_active_workers,
+    recover_abandoned_experiments,
+    shutdown_research_workers,
+)
 from backend.storage.database import DatabaseManager
 
 logger = logging.getLogger(__name__)
@@ -39,6 +45,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fastapi_app.state.settings = resolved_settings
         fastapi_app.state.app_version = resolved_settings.APP_VERSION
         fastapi_app.state.db_manager = db_manager
+        if resolved_settings.is_database_configured and resolved_settings.APP_ENV != "test":
+            try:
+                recover_abandoned_experiments(
+                    factory=db_manager.get_session_factory(),
+                    fallback_session=None,
+                    request_id="startup-recovery",
+                    audit_service=AuditService(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Startup research recovery skipped: %s", type(exc).__name__)
         logger.info(
             "Application startup complete",
             extra={
@@ -52,6 +68,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            if db_manager.is_configured and (
+                resolved_settings.APP_ENV != "test" or has_active_workers()
+            ):
+                try:
+                    shutdown_research_workers(
+                        factory=db_manager.get_session_factory(),
+                        timeout_seconds=5.0,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Shutdown worker drain warning: %s", type(exc).__name__)
             db_manager.dispose()
             logger.info("Application shutdown complete")
 

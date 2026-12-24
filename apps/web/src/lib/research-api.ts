@@ -529,6 +529,7 @@ export interface MultiComparisonResult {
   experiment: ResearchExperimentItem;
   comparison_id: string;
   assumptions_matched: boolean;
+  assumption_report?: Record<string, unknown>;
   weights: Record<string, string>;
   scorecard: Array<{
     backtest_run_id: string;
@@ -536,6 +537,7 @@ export interface MultiComparisonResult {
     strategy_version: string;
     composite_score: string;
     weight_coverage_pct: string;
+    missing_weighted_criteria?: string[];
     metrics: Record<string, string>;
   }>;
   ranking: Array<{
@@ -543,6 +545,7 @@ export interface MultiComparisonResult {
     backtest_run_id: string;
     strategy_id: string;
     composite_score: string;
+    weight_coverage_pct?: string;
   }>;
   warnings: string[];
 }
@@ -569,6 +572,8 @@ export function runWalkForward(body: {
   selection_objective?: string;
   slippage_bps?: string;
   gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+  enforce_non_overlapping_oos?: boolean;
+  execution_mode?: "SYNC" | "ASYNC";
 }): Promise<BackendCheckResult<WalkForwardRunResult>> {
   return requestEndpoint<WalkForwardRunResult>("/api/v1/research/walk-forward", {
     method: "POST",
@@ -593,6 +598,7 @@ export function runParameterOptimization(body: {
   max_trials?: number;
   random_seed?: number;
   gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+  execution_mode?: "SYNC" | "ASYNC";
 }): Promise<BackendCheckResult<OptimizationRunResult>> {
   return requestEndpoint<OptimizationRunResult>("/api/v1/research/optimize", {
     method: "POST",
@@ -606,6 +612,15 @@ export function recoverResearchExperiments(): Promise<
   return requestEndpoint<ResearchExperimentItem[]>("/api/v1/research/experiments/recover", {
     method: "POST",
   });
+}
+
+export function cancelResearchExperiment(
+  experimentId: string,
+): Promise<BackendCheckResult<ResearchExperimentItem>> {
+  return requestEndpoint<ResearchExperimentItem>(
+    `/api/v1/research/experiments/${experimentId}/cancel`,
+    { method: "POST" },
+  );
 }
 
 export function runMonteCarloAnalysis(body: {

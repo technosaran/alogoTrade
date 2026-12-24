@@ -28,7 +28,13 @@ from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers.csv_provider import CsvMarketDataProvider
+from backend.monitoring.audit import AuditService
 from backend.portfolio.ledger import PortfolioAccountingService
+from backend.research.job_runner import (
+    create_or_get_pending_experiment,
+    recover_abandoned_experiments,
+    request_experiment_cancellation,
+)
 from backend.risk.policies import RiskPolicyService
 from backend.storage.database import DatabaseManager, check_database_connection
 import tests.integration.db_safety as db_safety
@@ -500,20 +506,47 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     p3_conn.commit()
                 p3_conn.rollback()
 
-        # Verify Phase 5 table persistence on PostgreSQL before testing migration chain
-        with manager.get_session_factory()() as p5_sess:
-            p5_sess.execute(
-                text(
-                    "INSERT INTO research_experiments "
-                    "(id, experiment_type, name, status, config_json, assumptions_json, "
-                    "warnings_json, cancel_requested, progress_completed, progress_total, "
-                    "created_at) "
-                    "VALUES (:eid, 'WALK_FORWARD', 'PG-Integration-WF', 'COMPLETED', "
-                    "'{}'::jsonb, '{}'::jsonb, '[]'::jsonb, false, 1, 1, NOW())"
-                ),
-                {"eid": str(uuid.uuid4())},
+        # Verify Phase 5 durable multi-session job lifecycle on real PostgreSQL
+        p5_factory = manager.get_session_factory()
+        with p5_factory() as p5_sess:
+            p5_audit = AuditService()
+            pg_exp_id, existed = create_or_get_pending_experiment(
+                factory=p5_factory,
+                fallback_session=p5_sess,
+                experiment_type="OPTIMIZATION",
+                name="PG-Integration-Lock-Job",
+                strategy_id="sma_crossover",
+                strategy_version="1.0.0",
+                dataset_id=None,
+                dataset_version=None,
+                dataset_checksum_sha256=None,
+                timeframe="1d",
+                random_seed=42,
+                config_json={},
+                assumptions_json={},
+                warnings_json=[],
+                progress_total=5,
+                max_concurrent_jobs=2,
+                idempotency_key="pg-p51-idemp",
+                request_id="pg-p51",
+                audit_service=p5_audit,
             )
-            p5_sess.commit()
+            assert existed is False
+            cancelled_pg = request_experiment_cancellation(
+                factory=p5_factory,
+                fallback_session=p5_sess,
+                experiment_id=pg_exp_id,
+                request_id="pg-p51-cancel",
+                audit_service=p5_audit,
+            )
+            assert cancelled_pg.status == "CANCEL_REQUESTED"
+            rec_pg = recover_abandoned_experiments(
+                factory=p5_factory,
+                fallback_session=p5_sess,
+                request_id="pg-p51-rec",
+                audit_service=p5_audit,
+            )
+            assert any(r.id == pg_exp_id and r.status == "CANCELLED" for r in rec_pg)
 
         # Verify 0010 -> 0009 -> 0008 -> 0007 -> 0006 -> ... downgrade & re-upgrade
         command.downgrade(alembic_cfg, "0009_phase3_remediation")

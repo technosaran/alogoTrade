@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 import math
 import uuid
 
@@ -90,25 +90,113 @@ def _portfolio_window_metrics(
     }
 
 
+def project_onto_bounded_simplex(
+    raw_weights: np.ndarray,
+    min_w: float,
+    max_w: float,
+) -> np.ndarray:
+    """Euclidean projection onto {w : min_w <= w_i <= max_w, sum(w) == 1}."""
+    n = len(raw_weights)
+    if n == 0:
+        raise DomainValidationError("Cannot project empty portfolio weights.")
+    if not np.all(np.isfinite(raw_weights)):
+        raise DomainValidationError("Portfolio optimizer produced non-finite weights.")
+    if min_w * n > 1.0 + 1e-9 or max_w * n < 1.0 - 1e-9:
+        raise DomainValidationError(
+            f"Infeasible bounded simplex: n={n}, min_w={min_w}, max_w={max_w}."
+        )
+    if abs(min_w * n - 1.0) <= 1e-9:
+        return np.full(n, min_w, dtype=float)
+    if abs(max_w * n - 1.0) <= 1e-9:
+        return np.full(n, max_w, dtype=float)
+
+    lo_nu = float(np.min(raw_weights - max_w)) - 1.0
+    hi_nu = float(np.max(raw_weights - min_w)) + 1.0
+    for _ in range(120):
+        mid = 0.5 * (lo_nu + hi_nu)
+        s = float(np.sum(np.clip(raw_weights - mid, min_w, max_w)))
+        if s > 1.0:
+            lo_nu = mid
+        else:
+            hi_nu = mid
+    proj = np.clip(raw_weights - 0.5 * (lo_nu + hi_nu), min_w, max_w)
+    if not np.all(np.isfinite(proj)):
+        raise DomainValidationError("Bounded-simplex projection produced non-finite weights.")
+    return np.asarray(proj, dtype=float)
+
+
 def _normalize_weights_decimal(
     raw_weights: np.ndarray,
     labels: list[str],
-    min_w: float,
-    max_w: float,
-) -> dict[str, str]:
-    """Clamp numerical tolerance and return Decimal weights summing strictly to 1.00000000."""
-    w = np.clip(raw_weights, min_w, max_w)
-    total = float(np.sum(w))
-    if total <= 0.0:
-        w = np.full(len(labels), 1.0 / len(labels), dtype=float)
-    else:
-        w = w / total
-    dec_weights = [Decimal(str(float(val))).quantize(Decimal("0.00000001")) for val in w]
-    diff = Decimal("1.00000000") - sum(dec_weights, ZERO)
-    if diff != ZERO:
-        largest_idx = max(range(len(dec_weights)), key=lambda i: dec_weights[i])
-        dec_weights[largest_idx] = dec_weights[largest_idx] + diff
-    return {label: format_decimal(val) for label, val in zip(labels, dec_weights, strict=True)}
+    min_w: Decimal,
+    max_w: Decimal,
+) -> tuple[np.ndarray, dict[str, str]]:
+    """Project onto bounded simplex and round to exact 10^-8 Decimal weights within bounds."""
+    scale = 100_000_000
+    tick = Decimal("0.00000001")
+    min_q = min_w.quantize(tick)
+    max_q = max_w.quantize(tick)
+    min_ticks = int(min_q * scale)
+    max_ticks = int(max_q * scale)
+    n = len(labels)
+    if min_ticks * n > scale or max_ticks * n < scale:
+        raise DomainValidationError(
+            f"Infeasible rounded weight bounds: min_weight={min_w}, max_weight={max_w}, n={n}."
+        )
+
+    proj = project_onto_bounded_simplex(raw_weights, float(min_q), float(max_q))
+    scaled = proj * scale
+    floors = [
+        max(
+            min_ticks,
+            min(max_ticks, int(Decimal(str(val)).to_integral_value(rounding=ROUND_FLOOR))),
+        )
+        for val in scaled
+    ]
+    residuals = [float(val) - fl for val, fl in zip(scaled, floors, strict=True)]
+    rem = scale - sum(floors)
+
+    if rem > 0:
+        order = sorted(range(n), key=lambda i: (-residuals[i], i))
+        for idx in order:
+            if rem <= 0:
+                break
+            headroom = max_ticks - floors[idx]
+            if headroom > 0:
+                add = min(rem, headroom)
+                floors[idx] += add
+                rem -= add
+    elif rem < 0:
+        need = -rem
+        order = sorted(range(n), key=lambda i: (residuals[i], i))
+        for idx in order:
+            if need <= 0:
+                break
+            surplus = floors[idx] - min_ticks
+            if surplus > 0:
+                sub = min(need, surplus)
+                floors[idx] -= sub
+                need -= sub
+        rem = -need
+
+    if rem != 0:
+        raise DomainValidationError(
+            "Unable to satisfy exact bounded-simplex Decimal weight allocation."
+        )
+
+    dec_weights = [Decimal(t) / Decimal(scale) for t in floors]
+    if sum(dec_weights, ZERO) != Decimal("1.00000000"):
+        raise DomainValidationError("Rounded portfolio weights do not sum to 1.00000000.")
+    for lbl, dw in zip(labels, dec_weights, strict=True):
+        if dw < min_q or dw > max_q or dw < ZERO or dw > Decimal("1"):
+            raise DomainValidationError(
+                f"Portfolio weight for '{lbl}' ({dw}) violates bounds [{min_q}, {max_q}]."
+            )
+
+    exact_float_w = np.asarray([float(dw) for dw in dec_weights], dtype=float)
+    return exact_float_w, {
+        label: format_decimal(val) for label, val in zip(labels, dec_weights, strict=True)
+    }
 
 
 class PortfolioResearchService:
@@ -316,9 +404,8 @@ class PortfolioResearchService:
             opt_w = init_w
         elif clean_method == "INVERSE_VOLATILITY":
             inv_v = 1.0 / stds_ann
-            opt_w = inv_v / np.sum(inv_v)
-            opt_w = np.clip(opt_w, min_w_f, max_w_f)
-            opt_w = opt_w / np.sum(opt_w)
+            raw_inv = inv_v / np.sum(inv_v)
+            opt_w = project_onto_bounded_simplex(raw_inv, min_w_f, max_w_f)
         elif clean_method == "MIN_VARIANCE":
             res = optimize.minimize(
                 lambda w: float(w @ cov_ann @ w),
@@ -327,13 +414,15 @@ class PortfolioResearchService:
                 bounds=bounds,
                 constraints=[sum_constraint],
             )
-            if not res.success:
+            if not res.success or not np.all(np.isfinite(res.x)):
                 warnings.append(
-                    "SLSQP MIN_VARIANCE did not fully converge; fell back to equal weight."
+                    "SLSQP MIN_VARIANCE did not fully converge; fell back to bounded equal weight."
                 )
-                opt_w = init_w
+                opt_w = project_onto_bounded_simplex(init_w, min_w_f, max_w_f)
             else:
-                opt_w = np.asarray(res.x, dtype=float)
+                opt_w = project_onto_bounded_simplex(
+                    np.asarray(res.x, dtype=float), min_w_f, max_w_f
+                )
         elif clean_method == "RISK_PARITY":
 
             def _rp_obj(w: np.ndarray) -> float:
@@ -350,14 +439,16 @@ class PortfolioResearchService:
                 bounds=bounds,
                 constraints=[sum_constraint],
             )
-            if not res.success:
+            if not res.success or not np.all(np.isfinite(res.x)):
                 warnings.append(
-                    "SLSQP RISK_PARITY did not fully converge; fell back to inverse volatility."
+                    "SLSQP RISK_PARITY did not converge; fell back to bounded inverse volatility."
                 )
                 inv_v = 1.0 / stds_ann
-                opt_w = inv_v / np.sum(inv_v)
+                opt_w = project_onto_bounded_simplex(inv_v / np.sum(inv_v), min_w_f, max_w_f)
             else:
-                opt_w = np.asarray(res.x, dtype=float)
+                opt_w = project_onto_bounded_simplex(
+                    np.asarray(res.x, dtype=float), min_w_f, max_w_f
+                )
         else:  # MAX_SHARPE
 
             def _neg_sharpe(w: np.ndarray) -> float:
@@ -372,17 +463,17 @@ class PortfolioResearchService:
                 bounds=bounds,
                 constraints=[sum_constraint],
             )
-            if not res.success:
+            if not res.success or not np.all(np.isfinite(res.x)):
                 warnings.append(
-                    "SLSQP MAX_SHARPE did not fully converge; fell back to equal weight."
+                    "SLSQP MAX_SHARPE did not fully converge; fell back to bounded equal weight."
                 )
-                opt_w = init_w
+                opt_w = project_onto_bounded_simplex(init_w, min_w_f, max_w_f)
             else:
-                opt_w = np.asarray(res.x, dtype=float)
+                opt_w = project_onto_bounded_simplex(
+                    np.asarray(res.x, dtype=float), min_w_f, max_w_f
+                )
 
-        opt_w = np.clip(opt_w, min_w_f, max_w_f)
-        opt_w = opt_w / np.sum(opt_w)
-        weights_dict = _normalize_weights_decimal(opt_w, labels, min_w_f, max_w_f)
+        opt_w, weights_dict = _normalize_weights_decimal(opt_w, labels, min_weight, max_weight)
 
         # Risk contributions & diversification metrics
         port_var = max(1e-12, float(opt_w @ cov_ann @ opt_w))
