@@ -3,6 +3,8 @@
 import json
 import logging
 from pathlib import Path
+import shutil
+import subprocess
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -106,7 +108,29 @@ def test_5xx_http_exception_does_not_leak_internal_detail() -> None:
 
 
 def test_no_env_or_dump_files_exist_in_repository_root() -> None:
-    """Verify no accidental .env or dump files are present at repo root."""
+    """Verify no .env, dump, or key secrets are Git-tracked and no dumps clutter repo root."""
     repo_root = Path(__file__).resolve().parents[2]
-    assert not (repo_root / ".env").exists()
     assert list(repo_root.glob("*.dump")) == []
+
+    gitignore = (repo_root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".env" in gitignore
+    assert "*.dump" in gitignore
+
+    if (repo_root / ".git").exists():
+        git_exe = shutil.which("git")
+        assert git_exe is not None
+        tracked = subprocess.run(  # noqa: S603
+            [git_exe, "ls-files"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        forbidden = [
+            path
+            for path in tracked
+            if Path(path).name == ".env"
+            or (Path(path).name.startswith(".env.") and Path(path).name != ".env.example")
+            or path.endswith((".dump", ".pem", ".key"))
+        ]
+        assert forbidden == []

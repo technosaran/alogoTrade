@@ -175,9 +175,9 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 > **Important:** Offsite/external backups are **not automatically configured or active** by default; you must perform and verify these manual steps:
 
 1. Generate a verified local dump (`.\scripts\backup_postgres.ps1 -ContainerName pqts-postgres`).
-2. Encrypt **both** the `.dump` and `.sha256` before copying off the workstation using free open-source [`age`](https://github.com/FiloSottile/age) or `gpg`:
+2. Encrypt **both** the `.dump` and `.sha256` before copying off the workstation using free open-source [`age`](https://github.com/FiloSottile/age) or `gpg` (on Windows with Git for Windows, `gpg.exe` is bundled at `C:\Program Files\Git\usr\bin\gpg.exe`):
    ```powershell
-   gpg --symmetric --cipher-algo AES256 .\backups\quant_trading_<TIMESTAMP>.dump
+   & "C:\Program Files\Git\usr\bin\gpg.exe" --symmetric --cipher-algo AES256 .\backups\quant_trading_<TIMESTAMP>.dump
    ```
 3. Copy the `.dump.gpg` (or `.age`) and `.sha256` file to a dedicated external USB SSD drive stored offline in a separate physical location (and optionally copy `.env` secrets to an encrypted password manager — never in plain text or Git).
 4. Quarterly, verify the SSD file by decrypting into a temporary folder and restoring into `quant_trading_restore_verify`.
@@ -242,9 +242,8 @@ Keep the four verification tiers strictly distinct:
    - Both `test_crash_recovery_integration.py` and local workstation drills kill an active `uvicorn` OS process (`SIGKILL` / `TerminateProcess`) while PostgreSQL persists state; this proves **process-crash recovery against a durable PostgreSQL server**, NOT immunity from physical workstation power loss or OS disk-write-cache loss.
    - Local drills on earlier revisions verified `quant_app_role` (`NOSUPERUSER`), PowerShell & Git Bash `pg_dump`/`pg_restore`, SHA-256 verification, explicit `-ConfirmOverwrite` on a scratch database, and direct `ExecutionReconciliationService` verification on restored databases; any subsequent migration/ACL updates require re-running `provision_app_role.py` and PG CI checks.
 4. **User Actions Still Required Before Active Local Use:**
-   - Create `.env` from `.env.example` with local-only credentials and `TRADING_MODE=paper` (`LIVE_TRADING_ENABLED=false`).
-   - Start your active local PostgreSQL database, run `init.sql` (`UTC`), run `alembic upgrade head`, and provision `quant_app_role` + `ALTER DEFAULT PRIVILEGES`.
-   - Schedule `scripts/backup_postgres.ps1` (or `.sh`) and manually encrypt + copy verified dumps & `.sha256` files to an external USB SSD (offsite backups are not automated).
+   - Rotate or issue your interactive UI reviewer credential via `.\.venv\Scripts\python.exe scripts/hash_reviewer_token.py --reviewer operator` whenever approving promotions in `/governance` (so `.env` keeps only the salted PBKDF2-SHA256 hash).
+   - Once physical external USB SSD storage is connected, copy the AES-256 `.dump.gpg` and `.sha256` archive onto the external USB SSD (offsite physical copy cannot be automated without attached external hardware).
 
 ---
 

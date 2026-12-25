@@ -49,6 +49,7 @@ See [Local Development Guide](docs/operations/local-development.md) for full Pyt
 - [OHLC Paper Execution Assumptions](docs/operations/paper-execution.md)
 - [Backtesting Methodology](docs/research/backtesting-methodology.md)
 - [Phase 5 Quantitative Research & Optimization](docs/research/phase5-quant-research.md)
+- [Phase 5 Sign-Off & Readiness Report](docs/research/phase5-sign-off.md)
 - [Initial Technology Decisions](docs/decisions/initial-technology-decisions.md)
 - [Security Baseline](docs/security/security-baseline.md)
 - [Operational Runbook (Phase 4 Setup, Trading, Recovery & DR)](docs/operations/operational-runbook.md)

@@ -408,6 +408,33 @@ def test_bash_backup_restore_script_matrix(tmp_path: Path) -> None:
     call_lines = (state_dir / "calls.log").read_text(encoding="utf-8").splitlines()
     assert any(ln.startswith("pg_restore ") and " -d quant_sh_scratch" in ln for ln in call_lines)
     assert any(ln.startswith("createdb ") and ln.endswith(" quant_sh_scratch") for ln in call_lines)
+
+    # 12. Literal $ characters (e.g. PBKDF2-SHA256 hashes) in .env must not trigger unbound vars
+    dotenv_probe = tmp_path / "pbkdf2_probe.env"
+    dotenv_probe.write_text(
+        'PROMOTION_REVIEWER_TOKEN_HASHES={"operator":"pbkdf2_sha256$210000$abcd1234$deadbeef"}\n',
+        encoding="utf-8",
+    )
+    probe_env = env.copy()
+    probe_env["DOTENV_PATH"] = to_posix(dotenv_probe)
+    for probe_script, probe_args in [
+        (BACKUP_SH, ""),
+        (RESTORE_SH, f"{ok_args} --confirm-overwrite"),
+    ]:
+        probe_res = subprocess.run(  # noqa: S603
+            [
+                bash_exe,
+                "-c",
+                f'export PATH="{bin_posix}:$PATH"; bash "{to_posix(probe_script)}" {probe_args}',
+            ],
+            env=probe_env,
+            stdin=subprocess.DEVNULL if probe_script == BACKUP_SH else None,
+            input="quant_sh_scratch\n" if probe_script == RESTORE_SH else None,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        assert probe_res.returncode == 0, probe_res.stderr
     assert not any(
         ln.startswith(("pg_restore ", "psql ")) and " -d quant_src" in ln for ln in call_lines
     )
