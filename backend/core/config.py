@@ -15,6 +15,13 @@ AppEnvironment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 TradingMode = Literal["disabled", "paper"]
 
+ALLOWED_REVIEWER_ROLES: frozenset[str] = frozenset(
+    {"PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"}
+)
+FORBIDDEN_REVIEWER_IDS: frozenset[str] = frozenset(
+    {"", "auto", "automation", "bot", "system", "scheduler", "cron", "anonymous"}
+)
+
 _MIN_PBKDF2_ITERATIONS = 100_000
 _DEFAULT_PBKDF2_ITERATIONS = 210_000
 
@@ -123,6 +130,8 @@ class Settings(BaseSettings):
     PROMOTION_AUTHORIZED_REVIEWERS: list[str] = Field(default_factory=list)
     PROMOTION_REVIEWER_TOKENS: dict[str, SecretStr] = Field(default_factory=dict)
     PROMOTION_REVIEWER_TOKEN_HASHES: dict[str, SecretStr] = Field(default_factory=dict)
+    PROMOTION_REVIEWER_ROLES: dict[str, list[str]] = Field(default_factory=dict)
+    PROMOTION_DISABLED_REVIEWERS: list[str] = Field(default_factory=list)
 
     @field_validator("API_V1_PREFIX")
     @classmethod
@@ -211,11 +220,17 @@ class Settings(BaseSettings):
         cls, value: dict[str, SecretStr]
     ) -> dict[str, SecretStr]:
         cleaned: dict[str, SecretStr] = {}
+        seen_lower: set[str] = set()
         for reviewer_id, secret in value.items():
             clean_id = reviewer_id.strip()
             raw_tok = secret.get_secret_value().strip()
-            if len(clean_id) < 2:
+            if len(clean_id) < 2 or clean_id.lower() in FORBIDDEN_REVIEWER_IDS:
                 raise ValueError("PROMOTION_REVIEWER_TOKENS keys must be valid reviewer IDs.")
+            if clean_id.lower() in seen_lower:
+                raise ValueError(
+                    f"Ambiguous duplicate reviewer ID '{clean_id}' in PROMOTION_REVIEWER_TOKENS."
+                )
+            seen_lower.add(clean_id.lower())
             if len(raw_tok) < 12 or "change_me" in raw_tok.lower():
                 raise ValueError(
                     "Each PROMOTION_REVIEWER_TOKENS secret must be >= 12 chars and non-placeholder."
@@ -229,14 +244,64 @@ class Settings(BaseSettings):
         cls, value: dict[str, SecretStr]
     ) -> dict[str, SecretStr]:
         cleaned: dict[str, SecretStr] = {}
+        seen_lower: set[str] = set()
         for reviewer_id, secret in value.items():
             clean_id = reviewer_id.strip()
             raw_hash = secret.get_secret_value().strip()
-            if len(clean_id) < 2:
+            if len(clean_id) < 2 or clean_id.lower() in FORBIDDEN_REVIEWER_IDS:
                 raise ValueError("PROMOTION_REVIEWER_TOKEN_HASHES keys must be valid reviewer IDs.")
+            if clean_id.lower() in seen_lower:
+                raise ValueError(
+                    f"Ambiguous duplicate reviewer ID '{clean_id}' in "
+                    "PROMOTION_REVIEWER_TOKEN_HASHES."
+                )
+            seen_lower.add(clean_id.lower())
             parse_reviewer_token_hash(raw_hash)
             cleaned[clean_id] = SecretStr(raw_hash)
         return cleaned
+
+    @field_validator("PROMOTION_REVIEWER_ROLES", mode="before")
+    @classmethod
+    def validate_promotion_reviewer_roles(cls, value: object) -> dict[str, list[str]]:
+        if value is None or value == "":
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError(
+                "PROMOTION_REVIEWER_ROLES must be a JSON object mapping id -> role(s)."
+            )
+        cleaned: dict[str, list[str]] = {}
+        seen_lower: set[str] = set()
+        for raw_id, raw_roles in value.items():
+            clean_id = str(raw_id).strip()
+            if len(clean_id) < 2 or clean_id.lower() in FORBIDDEN_REVIEWER_IDS:
+                raise ValueError(f"Invalid reviewer ID '{clean_id}' in PROMOTION_REVIEWER_ROLES.")
+            if clean_id.lower() in seen_lower:
+                raise ValueError(
+                    f"Ambiguous duplicate reviewer ID '{clean_id}' in PROMOTION_REVIEWER_ROLES."
+                )
+            seen_lower.add(clean_id.lower())
+            role_items = [raw_roles] if isinstance(raw_roles, str) else list(raw_roles)
+            norm_roles: list[str] = []
+            for r in role_items:
+                clean_role = str(r).strip().upper()
+                if clean_role not in ALLOWED_REVIEWER_ROLES:
+                    raise ValueError(
+                        f"Unsupported reviewer role '{clean_role}' for '{clean_id}'; "
+                        f"must be one of {sorted(ALLOWED_REVIEWER_ROLES)}."
+                    )
+                if clean_role not in norm_roles:
+                    norm_roles.append(clean_role)
+            if not norm_roles:
+                raise ValueError(
+                    f"Reviewer '{clean_id}' in PROMOTION_REVIEWER_ROLES must define >= 1 role."
+                )
+            cleaned[clean_id] = norm_roles
+        return cleaned
+
+    @field_validator("PROMOTION_DISABLED_REVIEWERS")
+    @classmethod
+    def validate_disabled_reviewers(cls, value: list[str]) -> list[str]:
+        return [str(v).strip() for v in value if str(v).strip()]
 
     @field_validator("DEFAULT_BASE_CURRENCY")
     @classmethod

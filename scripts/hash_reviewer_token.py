@@ -33,8 +33,9 @@ def main() -> int:
 
     raw_token = secrets.token_urlsafe(24)
     encoded_hash = hash_reviewer_token(raw_token)
-    print("Store ONLY the hash entry in .env (keep the raw token out of .env):")
+    print("Store ONLY the hash & role binding in .env (keep the raw token out of .env):")
     print(f"PROMOTION_REVIEWER_TOKEN_HASHES={json.dumps({reviewer_id: encoded_hash})}")
+    print(f"PROMOTION_REVIEWER_ROLES={json.dumps({reviewer_id: ['PORTFOLIO_MANAGER']})}")
     print("\nPaste this one-time raw token into the Governance UI / X-Reviewer-Token header:")
     print(raw_token)
     return 0

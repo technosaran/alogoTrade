@@ -123,3 +123,22 @@ def test_reviewer_token_hash_generation_validation_and_rejection() -> None:
             _env_file=None,
             PROMOTION_REVIEWER_TOKEN_HASHES={"saran": "sha256$not-pbkdf2"},
         )
+
+    role_settings = Settings(
+        _env_file=None,
+        PROMOTION_REVIEWER_TOKEN_HASHES={"saran": encoded},
+        PROMOTION_REVIEWER_ROLES={"saran": "PORTFOLIO_MANAGER", "alice": ["RISK_REVIEWER"]},
+        PROMOTION_DISABLED_REVIEWERS=["alice"],
+    )
+    assert role_settings.PROMOTION_REVIEWER_ROLES == {
+        "saran": ["PORTFOLIO_MANAGER"],
+        "alice": ["RISK_REVIEWER"],
+    }
+    assert role_settings.PROMOTION_DISABLED_REVIEWERS == ["alice"]
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, PROMOTION_REVIEWER_ROLES={"saran": "SUPER_ADMIN"})
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, PROMOTION_REVIEWER_ROLES={"saran": []})
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, PROMOTION_REVIEWER_ROLES={"bot": "PORTFOLIO_MANAGER"})

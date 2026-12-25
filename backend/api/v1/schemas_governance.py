@@ -54,7 +54,7 @@ class EvaluateEligibilityRequest(BaseModel):
 class ReviewPromotionRequest(BaseModel):
     decision: str = Field(min_length=6, max_length=16)  # APPROVED | REJECTED
     reviewer_id: str | None = Field(default=None, max_length=64)
-    reviewer_role: str = Field(default="PORTFOLIO_MANAGER", max_length=32)
+    reviewer_role: str | None = Field(default=None, max_length=32)
     approval_notes: str = Field(default="", max_length=1000)
     rejection_reason: str | None = Field(default=None, max_length=500)
     account_id: uuid.UUID | None = None
@@ -69,14 +69,14 @@ class ReviewPromotionRequest(BaseModel):
 
 class DeploymentLifecycleRequest(BaseModel):
     actor: str | None = Field(default=None, max_length=64)
-    reviewer_role: str = Field(default="PORTFOLIO_MANAGER", max_length=32)
+    reviewer_role: str | None = Field(default=None, max_length=32)
     reason: str = Field(default="Operator lifecycle update", min_length=1, max_length=500)
     session_name: str | None = Field(default=None, max_length=128)
 
 
 class ControlledSnapshotRevisionRequest(BaseModel):
     reviewer_id: str | None = Field(default=None, max_length=64)
-    reviewer_role: str = Field(default="PORTFOLIO_MANAGER", max_length=32)
+    reviewer_role: str | None = Field(default=None, max_length=32)
     starting_paper_capital: StrictDecimal
     slippage_bps: StrictDecimal | None = None
     max_participation_rate: StrictDecimal | None = None
@@ -86,6 +86,7 @@ class ControlledSnapshotRevisionRequest(BaseModel):
 
 class RunValidationRequest(BaseModel):
     actor: str = Field(default="validation_runner", min_length=2, max_length=64)
+    portfolio_experiment_id: uuid.UUID | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 

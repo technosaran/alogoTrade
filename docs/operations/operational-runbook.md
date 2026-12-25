@@ -264,9 +264,9 @@ Promotion approval, rejection, snapshot revision, deployment activation, pause, 
    ```powershell
    .\.venv\Scripts\python.exe scripts/hash_reviewer_token.py --reviewer your_local_username
    ```
-   Copy **only** the printed `PROMOTION_REVIEWER_TOKEN_HASHES={...}` line into `.env`, and keep the printed raw token for entering into the Governance UI (`X-Reviewer-Token`).
+   Copy **only** the printed `PROMOTION_REVIEWER_TOKEN_HASHES={...}` and `PROMOTION_REVIEWER_ROLES={...}` lines into `.env`, and keep the printed raw token for entering into the Governance UI (`X-Reviewer-Token`). Roles are bound strictly server-side (`PORTFOLIO_MANAGER`, `RISK_REVIEWER`, `RESEARCH_OWNER`); client requests cannot elevate roles, and disabled reviewers (`PROMOTION_DISABLED_REVIEWERS`) or reviewers missing role bindings fail closed.
 
-   *(Alternative plaintext mode for local scripts/tests: set `PROMOTION_AUTHORIZED_REVIEWERS=["your_local_username"]` and `PROMOTION_REVIEWER_TOKEN=<>=12-char-secret>`, or per-reviewer `PROMOTION_REVIEWER_TOKENS={"alice":"<secret-1>","bob":"<secret-2>"}`, never containing `change_me`.)*
+   *(Alternative plaintext mode for local scripts/tests: set `PROMOTION_AUTHORIZED_REVIEWERS=["your_local_username"]`, `PROMOTION_REVIEWER_TOKEN=<>=12-char-secret>`, and `PROMOTION_REVIEWER_ROLES={"your_local_username":["PORTFOLIO_MANAGER"]}`, or per-reviewer `PROMOTION_REVIEWER_TOKENS`, never containing `change_me`.)*
 2. **Usage in UI / API:**
    Paste the token into the **Reviewer Token (`X-Reviewer-Token`)** input on `/governance`. The frontend keeps this token strictly in React component memory (`useState`) and never stores it in `localStorage`, `sessionStorage`, logs, or URL parameters. The backend binds `approved_by` / `reviewer_id` / `actor` strictly from the authenticated server credential.
 3. **Token Recovery / Rotation:**

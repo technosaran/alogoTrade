@@ -151,6 +151,7 @@ def test_strategy_version_immutability_and_state_machine_guards(
         LIVE_TRADING_ENABLED=False,
         PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
         PROMOTION_REVIEWER_TOKEN=token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
     )
     inst, _, bt_run, wf_id = _build_research_bundle(
         sess, factory, settings=settings, symbol="INFY55"
@@ -269,7 +270,7 @@ def test_strategy_version_immutability_and_state_machine_guards(
             override_warnings=False,
         )
 
-    # Auth rejects missing/empty allowlist, missing secret, wrong roles, spoofing, & bad tokens
+    # Auth rejects empty allowlist, missing secret, missing role binding, wrong roles, spoofing
     for bad_settings, bad_id, bad_role, bad_tok in (
         (
             Settings(
@@ -278,6 +279,7 @@ def test_strategy_version_immutability_and_state_machine_guards(
                 LIVE_TRADING_ENABLED=False,
                 PROMOTION_AUTHORIZED_REVIEWERS=[],
                 PROMOTION_REVIEWER_TOKEN=token,
+                PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
             ),
             None,
             "PORTFOLIO_MANAGER",
@@ -290,12 +292,27 @@ def test_strategy_version_immutability_and_state_machine_guards(
                 LIVE_TRADING_ENABLED=False,
                 PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
                 PROMOTION_REVIEWER_TOKEN=None,
+                PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
             ),
             None,
             "PORTFOLIO_MANAGER",
             token,
         ),
+        (
+            Settings(
+                _env_file=None,
+                TRADING_MODE="paper",
+                LIVE_TRADING_ENABLED=False,
+                PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
+                PROMOTION_REVIEWER_TOKEN=token,
+                PROMOTION_REVIEWER_ROLES={},
+            ),
+            None,
+            None,
+            token,
+        ),
         (settings, None, "INTERN", token),
+        (settings, None, "RISK_REVIEWER", token),
         (settings, "other_user", "PORTFOLIO_MANAGER", token),
         (settings, None, "PORTFOLIO_MANAGER", "wrong-token-value"),
         (settings, None, "PORTFOLIO_MANAGER", None),
@@ -329,6 +346,7 @@ def test_full_governed_paper_lifecycle_duplicate_guard_and_archive_revalidation(
         PAPER_MAX_BAR_AGE_HOURS=8760,
         PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
         PROMOTION_REVIEWER_TOKEN=token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
     )
     inst, _, bt_run, wf_id = _build_research_bundle(
         sess, factory, settings=settings, symbol="HDFC55"
@@ -520,6 +538,7 @@ def test_independent_validation_gate_failure_staleness_and_mismatch(
         LIVE_TRADING_ENABLED=False,
         PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
         PROMOTION_REVIEWER_TOKEN=token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
     )
     _, _, bt_run, wf_id = _build_research_bundle(sess, factory, settings=settings, symbol="VAL551")
     gov = PromotionGovernanceService(settings=settings)
@@ -694,9 +713,11 @@ def test_alembic_0012_migration_and_transaction_rollback(tmp_path: Path) -> None
 
 
 def test_hashed_reviewer_token_auth_and_ambiguity_rejection() -> None:
-    """Verify PBKDF2-SHA256 reviewer hashes authenticate and reject ambiguity."""
+    """Verify PBKDF2-SHA256 reviewer hashes bind server roles and reject ambiguity/escalation."""
     raw_alice = "alice-super-secret-token"
     raw_bob = "bob-another-secret-token"
+    raw_carol = "carol-risk-reviewer-token"
+    raw_dave = "dave-disabled-pm-token"
     settings = Settings(
         _env_file=None,
         TRADING_MODE="paper",
@@ -704,18 +725,72 @@ def test_hashed_reviewer_token_auth_and_ambiguity_rejection() -> None:
         PROMOTION_REVIEWER_TOKEN_HASHES={
             "alice": hash_reviewer_token(raw_alice, salt_hex="1122334455667788"),
             "bob": hash_reviewer_token(raw_bob, salt_hex="8877665544332211"),
+            "carol": hash_reviewer_token(raw_carol, salt_hex="aabbccddeeff0011"),
+            "dave": hash_reviewer_token(raw_dave, salt_hex="1100ffeeddccbbaa"),
         },
+        PROMOTION_REVIEWER_ROLES={
+            "alice": ["PORTFOLIO_MANAGER"],
+            "bob": ["RESEARCH_OWNER"],
+            "carol": ["RISK_REVIEWER"],
+            "dave": ["PORTFOLIO_MANAGER"],
+        },
+        PROMOTION_DISABLED_REVIEWERS=["dave"],
     )
     gov = PromotionGovernanceService(settings=settings)
     reviewer, role = gov.validate_reviewer_authorization(
-        reviewer_role="PORTFOLIO_MANAGER", provided_token=raw_alice
+        required_action="REVIEW_APPROVE", provided_token=raw_alice
     )
     assert reviewer == "alice" and role == "PORTFOLIO_MANAGER"
 
+    # RISK_REVIEWER can approve/pause/archive/invalidate, NEVER activate/resume/revise
+    r_carol, role_carol = gov.validate_reviewer_authorization(
+        required_action="REVIEW_APPROVE", provided_token=raw_carol
+    )
+    assert r_carol == "carol" and role_carol == "RISK_REVIEWER"
+    with pytest.raises(AuthorizationError, match="not authorized"):
+        gov.validate_reviewer_authorization(
+            required_action="DEPLOYMENT_ACTIVATE", provided_token=raw_carol
+        )
+
+    # RESEARCH_OWNER can reject ONLY, never approve or control deployments, nor escalate role
+    r_bob, role_bob = gov.validate_reviewer_authorization(
+        required_action="REVIEW_REJECT", provided_token=raw_bob
+    )
+    assert r_bob == "bob" and role_bob == "RESEARCH_OWNER"
+    for forbidden_action in (
+        "REVIEW_APPROVE",
+        "DEPLOYMENT_ACTIVATE",
+        "DEPLOYMENT_PAUSE",
+        "DEPLOYMENT_RESUME",
+        "DEPLOYMENT_REVISE",
+        "DEPLOYMENT_ARCHIVE",
+        "VALIDATION_INVALIDATE",
+    ):
+        with pytest.raises(AuthorizationError):
+            gov.validate_reviewer_authorization(
+                required_action=forbidden_action, provided_token=raw_bob
+            )
+    with pytest.raises(AuthorizationError, match="Role escalation rejected"):
+        gov.validate_reviewer_authorization(
+            required_action="REVIEW_APPROVE",
+            claimed_reviewer_role="PORTFOLIO_MANAGER",
+            provided_token=raw_bob,
+        )
+
+    # Disabled reviewer rejected even with valid hash & role
+    with pytest.raises(AuthorizationError, match="disabled"):
+        gov.validate_reviewer_authorization(
+            required_action="REVIEW_APPROVE", provided_token=raw_dave
+        )
+
     with pytest.raises(AuthorizationError, match="Spoofed"):
-        gov.validate_reviewer_authorization(claimed_reviewer_id="bob", provided_token=raw_alice)
+        gov.validate_reviewer_authorization(
+            required_action="REVIEW_APPROVE", claimed_reviewer_id="bob", provided_token=raw_alice
+        )
     with pytest.raises(AuthorizationError, match="Invalid"):
-        gov.validate_reviewer_authorization(provided_token="not-a-valid-token")
+        gov.validate_reviewer_authorization(
+            required_action="REVIEW_APPROVE", provided_token="not-a-valid-token"
+        )
 
     shared = "shared-secret-token-forbidden"
     ambig_settings = Settings(
@@ -726,8 +801,272 @@ def test_hashed_reviewer_token_auth_and_ambiguity_rejection() -> None:
             "alice": hash_reviewer_token(shared, salt_hex="1122334455667788"),
             "bob": hash_reviewer_token(shared, salt_hex="8877665544332211"),
         },
+        PROMOTION_REVIEWER_ROLES={"alice": ["PORTFOLIO_MANAGER"], "bob": ["PORTFOLIO_MANAGER"]},
     )
     with pytest.raises(AuthorizationError, match="Ambiguous"):
         PromotionGovernanceService(settings=ambig_settings).validate_reviewer_authorization(
-            provided_token=shared
+            required_action="REVIEW_APPROVE", provided_token=shared
+        )
+
+
+def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
+    gov_db: tuple[sessionmaker[Session], Session],
+) -> None:
+    """Reject bad suite/version/tolerance/dataset/FAILED validation; verify Phase 5.4."""
+    from backend.research.portfolio_research import PortfolioResearchService
+    from backend.research.robustness import RobustnessAnalysisService
+    from backend.storage.models.research import HistoricalDatasetModel
+    from backend.validation.reference_verifier import (
+        APPROVED_TOLERANCE_PROFILE,
+        REFERENCE_VALIDATION_VERSION,
+        TEST_SUITE_ID,
+    )
+
+    factory, sess = gov_db
+    token = "super-secret-local-token"
+    settings = Settings(
+        _env_file=None,
+        TRADING_MODE="paper",
+        LIVE_TRADING_ENABLED=False,
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
+        PROMOTION_REVIEWER_TOKEN=token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+    )
+    _, ds_id, bt_run, wf_id = _build_research_bundle(
+        sess, factory, settings=settings, symbol="EXP552"
+    )
+    bt_run2 = BacktestingEngine(settings=settings).run_backtest(
+        sess,
+        dataset_id=ds_id,
+        strategy_id="ema_crossover",
+        strategy_params={"fast_period": 2, "slow_period": 6},
+        initial_capital=Decimal("100000.00"),
+        slippage_bps=Decimal("5"),
+    )
+    pr_exp, _ = PortfolioResearchService(settings=settings).run_portfolio_research(
+        sess,
+        name="Port-552",
+        backtest_run_ids=[bt_run.id, bt_run2.id],
+        optimization_method="RISK_PARITY",
+        estimation_ratio=Decimal("0.60"),
+    )
+    mc_exp, _ = RobustnessAnalysisService(settings=settings).run_monte_carlo(
+        sess, name="MC-552", backtest_run_id=bt_run.id, simulations=100, random_seed=552
+    )
+    bs_exp, _ = RobustnessAnalysisService(settings=settings).run_bootstrap(
+        sess, name="BS-552", backtest_run_id=bt_run.id, resamples=100, random_seed=552
+    )
+    ov_exp, _ = RobustnessAnalysisService(settings=settings).run_overfitting_diagnostics(
+        sess, name="OV-552", backtest_run_id=bt_run.id, source_experiment_id=wf_id
+    )
+    acct = PortfolioAccountingService().create_account(
+        sess, name="Exp552Acct", base_currency="INR", initial_cash=Decimal("200000.00")
+    )
+    sess.commit()
+
+    gov = PromotionGovernanceService(settings=settings)
+    sv, promo = gov.create_strategy_version(
+        sess,
+        backtest_run_id=bt_run.id,
+        created_by="saran",
+        walk_forward_experiment_id=wf_id,
+        monte_carlo_experiment_id=mc_exp.id,
+        bootstrap_experiment_id=bs_exp.id,
+        overfitting_experiment_id=ov_exp.id,
+    )
+
+    ds_row = sess.get(HistoricalDatasetModel, ds_id)
+    assert ds_row is not None
+    # Seed wrong/tampered synthetic ValidationRunModel variants sequentially chronologically
+    other_ds_id = uuid.uuid4()
+    bad_variants = [
+        (
+            "wrong_suite",
+            {
+                "test_suite_id": "forged_suite",
+                "reference_validation_version": REFERENCE_VALIDATION_VERSION,
+                "tolerance_profile_json": dict(APPROVED_TOLERANCE_PROFILE),
+                "dataset_id": sv.dataset_id,
+                "validation_status": "PASSED",
+                "results_summary_json": {},
+            },
+            -50,
+        ),
+        (
+            "legacy_version",
+            {
+                "test_suite_id": TEST_SUITE_ID,
+                "reference_validation_version": "phase54-ref-1.0.0",
+                "tolerance_profile_json": dict(APPROVED_TOLERANCE_PROFILE),
+                "dataset_id": sv.dataset_id,
+                "validation_status": "PASSED",
+                "results_summary_json": {},
+            },
+            -40,
+        ),
+        (
+            "weak_tolerance",
+            {
+                "test_suite_id": TEST_SUITE_ID,
+                "reference_validation_version": REFERENCE_VALIDATION_VERSION,
+                "tolerance_profile_json": {**APPROVED_TOLERANCE_PROFILE, "ratio_abs_tol": "5.0"},
+                "dataset_id": sv.dataset_id,
+                "validation_status": "PASSED",
+                "results_summary_json": {},
+            },
+            -30,
+        ),
+        (
+            "wrong_dataset_id",
+            {
+                "test_suite_id": TEST_SUITE_ID,
+                "reference_validation_version": REFERENCE_VALIDATION_VERSION,
+                "tolerance_profile_json": dict(APPROVED_TOLERANCE_PROFILE),
+                "dataset_id": other_ds_id,
+                "validation_status": "PASSED",
+                "results_summary_json": {},
+            },
+            -20,
+        ),
+        (
+            "pending_status",
+            {
+                "test_suite_id": TEST_SUITE_ID,
+                "reference_validation_version": REFERENCE_VALIDATION_VERSION,
+                "tolerance_profile_json": dict(APPROVED_TOLERANCE_PROFILE),
+                "dataset_id": sv.dataset_id,
+                "validation_status": "PENDING",
+                "results_summary_json": {},
+            },
+            -10,
+        ),
+    ]
+    for _label, overrides, sec_off in bad_variants:
+        ds_ovr = overrides["dataset_id"]
+        tol_ovr = overrides["tolerance_profile_json"]
+        sum_ovr = overrides["results_summary_json"]
+        assert isinstance(ds_ovr, uuid.UUID)
+        assert isinstance(tol_ovr, dict)
+        assert isinstance(sum_ovr, dict)
+        vr = ValidationRunModel(
+            strategy_version_id=sv.id,
+            strategy_id=sv.strategy_id,
+            version_number=sv.version_number,
+            config_hash_sha256=sv.config_hash_sha256,
+            backtest_run_id=bt_run.id,
+            dataset_id=ds_ovr,
+            dataset_checksum_sha256=sv.dataset_checksum_sha256,
+            quant_engine_version=bt_run.engine_version,
+            reference_validation_version=str(overrides["reference_validation_version"]),
+            test_suite_id=str(overrides["test_suite_id"]),
+            tolerance_profile_json=dict(tol_ovr),
+            validation_status=str(overrides["validation_status"]),
+            failed_check_count=0,
+            total_check_count=10,
+            results_summary_json=dict(sum_ovr),
+            validated_by="saran",
+            validation_timestamp=datetime.now(UTC) + timedelta(seconds=sec_off),
+        )
+        sess.add(vr)
+        sess.flush()
+        p_blk, _ = gov.evaluate_eligibility(
+            sess,
+            promo.id,
+            policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+        )
+        assert p_blk.current_state == "RESEARCH_REJECTED"
+
+    # Authentic full Phase 5.4 validation executes and passes all checks cleanly
+    real_vr = gov.run_independent_validation(
+        sess, sv.id, actor="saran", portfolio_experiment_id=pr_exp.id
+    )
+    assert real_vr.validation_status == "PASSED"
+    assert real_vr.failed_check_count == 0
+    raw_checks_list = real_vr.results_summary_json.get("checks")
+    assert isinstance(raw_checks_list, list)
+    check_names = {str(c["check"]) for c in raw_checks_list if isinstance(c, dict)}
+    assert {
+        "strategy_dependency_hashes",
+        "config_fingerprint_integrity",
+        "dataset_and_backtest_integrity",
+        "independent_metrics_parity",
+        "fees_cash_equity_reconciliation",
+        "long_only_cash_settled_invariants",
+        "trade_ledger_parity",
+        "independent_reference_fixtures",
+        "walk_forward_zero_leakage",
+        "monte_carlo_verification",
+        "bootstrap_verification",
+        "overfitting_dsr_pbo_verification",
+        "portfolio_math_verification",
+    }.issubset(check_names)
+
+    # Full workflow passes once verified, then invalidating BEFORE activation blocks activation!
+    p_ok, _ = gov.evaluate_eligibility(
+        sess,
+        promo.id,
+        policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+    )
+    assert p_ok.current_state == "ELIGIBLE_FOR_REVIEW"
+    _, snap = gov.review_promotion(
+        sess,
+        promo.id,
+        decision="APPROVED",
+        provided_token=token,
+        account_id=acct.id,
+        starting_paper_capital=Decimal("100000.00"),
+        approval_notes="All checks passed",
+        override_warnings=True,
+    )
+    assert snap is not None
+    gov.invalidate_validation(
+        sess, real_vr.id, reason="Post-approval dependency drift", provided_token=token
+    )
+    with pytest.raises(ConflictError, match="INVALIDATED"):
+        gov.activate_paper_deployment(sess, snap.id, provided_token=token)
+
+    # Failed validation (tampered metric/summary) CANNOT pass eligibility or be promoted
+    sv_fail, promo_fail = gov.create_strategy_version(
+        sess, backtest_run_id=bt_run.id, created_by="saran"
+    )
+    vr_fail = ValidationRunModel(
+        strategy_version_id=sv_fail.id,
+        strategy_id=sv_fail.strategy_id,
+        version_number=sv_fail.version_number,
+        config_hash_sha256=sv_fail.config_hash_sha256,
+        backtest_run_id=bt_run.id,
+        dataset_id=sv_fail.dataset_id,
+        dataset_checksum_sha256=sv_fail.dataset_checksum_sha256,
+        quant_engine_version=bt_run.engine_version,
+        reference_validation_version=REFERENCE_VALIDATION_VERSION,
+        test_suite_id=TEST_SUITE_ID,
+        tolerance_profile_json=dict(APPROVED_TOLERANCE_PROFILE),
+        validation_status="FAILED",
+        failed_check_count=1,
+        total_check_count=8,
+        results_summary_json={"checks": [{"check": "independent_metrics_parity", "passed": False}]},
+        failure_reason="Sortino mismatch",
+        validated_by="saran",
+        validation_timestamp=datetime.now(UTC),
+    )
+    sess.add(vr_fail)
+    sess.flush()
+    p_fail_res, _ = gov.evaluate_eligibility(
+        sess,
+        promo_fail.id,
+        policy=EligibilityPolicyConfig(
+            require_walk_forward=False, require_verified_calendar=False, min_trades_count=1
+        ),
+    )
+    assert p_fail_res.current_state == "RESEARCH_REJECTED"
+    with pytest.raises(ConflictError, match="ELIGIBLE_FOR_REVIEW"):
+        gov.review_promotion(
+            sess,
+            promo_fail.id,
+            decision="APPROVED",
+            provided_token=token,
+            account_id=acct.id,
+            starting_paper_capital=Decimal("100000.00"),
+            approval_notes="Attempt promote failed validation",
+            override_warnings=True,
         )

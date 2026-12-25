@@ -290,7 +290,6 @@ export function reviewPromotion(
   promotionId: string,
   body: {
     decision: "APPROVED" | "REJECTED";
-    reviewer_role: string;
     approval_notes: string;
     rejection_reason?: string;
     account_id?: string;
@@ -311,7 +310,7 @@ export function reviewPromotion(
 
 export function archivePromotion(
   promotionId: string,
-  body: { reviewer_role: string; reason: string },
+  body: { reason: string },
   reviewerToken: string,
 ): Promise<BackendCheckResult<StrategyPromotionItem>> {
   return requestEndpoint<StrategyPromotionItem>(
@@ -326,7 +325,7 @@ export function fetchDeployments(): Promise<BackendCheckResult<PaperDeploymentSn
 
 export function activateDeployment(
   snapshotId: string,
-  body: { reviewer_role: string; reason: string; session_name?: string },
+  body: { reason: string; session_name?: string },
   reviewerToken: string,
 ): Promise<BackendCheckResult<DeploymentActivationPayload>> {
   return requestEndpoint<DeploymentActivationPayload>(
@@ -337,7 +336,7 @@ export function activateDeployment(
 
 export function pauseDeployment(
   snapshotId: string,
-  body: { reviewer_role: string; reason: string },
+  body: { reason: string },
   reviewerToken: string,
 ): Promise<BackendCheckResult<PaperDeploymentSnapshotItem>> {
   return requestEndpoint<PaperDeploymentSnapshotItem>(
@@ -348,7 +347,7 @@ export function pauseDeployment(
 
 export function resumeDeployment(
   snapshotId: string,
-  body: { reviewer_role: string; reason: string },
+  body: { reason: string },
   reviewerToken: string,
 ): Promise<BackendCheckResult<PaperDeploymentSnapshotItem>> {
   return requestEndpoint<PaperDeploymentSnapshotItem>(

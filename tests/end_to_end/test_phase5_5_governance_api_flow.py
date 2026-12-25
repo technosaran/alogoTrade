@@ -11,7 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.api.main import create_app
-from backend.core.config import Settings
+from backend.core.config import Settings, hash_reviewer_token
 from backend.execution.fees import FeeScheduleService
 from backend.market_data.calendars import MarketCalendarService
 from backend.storage.base import Base
@@ -50,13 +50,25 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 FeeScheduleService().seed_defaults(seed_sess)
                 seed_sess.commit()
 
+            pm_token = "local-pm-secret-token"
+            owner_token = "local-owner-secret-token"
+            disabled_token = "local-disabled-secret-token"
             settings = Settings(
                 _env_file=None,
                 APP_ENV="test",
                 TRADING_MODE="paper",
                 LIVE_TRADING_ENABLED=False,
-                PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
-                PROMOTION_REVIEWER_TOKEN="local-pm-secret",
+                PROMOTION_REVIEWER_TOKEN_HASHES={
+                    "saran": hash_reviewer_token(pm_token, salt_hex="1111222233334444"),
+                    "owner": hash_reviewer_token(owner_token, salt_hex="5555666677778888"),
+                    "disabled_op": hash_reviewer_token(disabled_token, salt_hex="9999aaaabbbbcccc"),
+                },
+                PROMOTION_REVIEWER_ROLES={
+                    "saran": ["PORTFOLIO_MANAGER"],
+                    "owner": ["RESEARCH_OWNER"],
+                    "disabled_op": ["PORTFOLIO_MANAGER"],
+                },
+                PROMOTION_DISABLED_REVIEWERS=["disabled_op"],
                 DATABASE_URL="postgresql+psycopg://quant:secret@127.0.0.1:5432/quant_trading",
             )
             app = create_app(settings)
@@ -195,12 +207,11 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 assert ev_res.status_code == 200
                 assert ev_res.json()["data"]["current_state"] == "ELIGIBLE_FOR_REVIEW"
 
-                # 3. Missing reviewer token returns HTTP 403
+                # 3. Missing, disabled, wrong-role, & escalated requests fail closed (403)
                 bad_rev = client.post(
                     f"/api/v1/governance/promotions/{promo_id}/review",
                     json={
                         "decision": "APPROVED",
-                        "reviewer_role": "PORTFOLIO_MANAGER",
                         "approval_notes": "Approved",
                         "account_id": acct_id,
                         "starting_paper_capital": "100000.00",
@@ -209,14 +220,55 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 )
                 assert bad_rev.status_code == 403
 
+                # Disabled reviewer token rejected
+                dis_rev = client.post(
+                    f"/api/v1/governance/promotions/{promo_id}/review",
+                    headers={"X-Reviewer-Token": disabled_token},
+                    json={
+                        "decision": "APPROVED",
+                        "approval_notes": "Disabled attempt",
+                        "account_id": acct_id,
+                        "starting_paper_capital": "100000.00",
+                        "override_warnings": True,
+                    },
+                )
+                assert dis_rev.status_code == 403
+
+                # Valid RESEARCH_OWNER token cannot approve OR escalate to PORTFOLIO_MANAGER
+                unauth_role_rev = client.post(
+                    f"/api/v1/governance/promotions/{promo_id}/review",
+                    headers={"X-Reviewer-Token": owner_token},
+                    json={
+                        "decision": "APPROVED",
+                        "approval_notes": "Unauthorized role attempt",
+                        "account_id": acct_id,
+                        "starting_paper_capital": "100000.00",
+                        "override_warnings": True,
+                    },
+                )
+                assert unauth_role_rev.status_code == 403
+
+                escalate_rev = client.post(
+                    f"/api/v1/governance/promotions/{promo_id}/review",
+                    headers={"X-Reviewer-Token": owner_token},
+                    json={
+                        "decision": "APPROVED",
+                        "reviewer_role": "PORTFOLIO_MANAGER",
+                        "approval_notes": "Privilege escalation attempt",
+                        "account_id": acct_id,
+                        "starting_paper_capital": "100000.00",
+                        "override_warnings": True,
+                    },
+                )
+                assert escalate_rev.status_code == 403
+
                 # 3b. Spoofed reviewer_id claiming wrong user fails with HTTP 403
                 spoof_rev = client.post(
                     f"/api/v1/governance/promotions/{promo_id}/review",
-                    headers={"X-Reviewer-Token": "local-pm-secret"},
+                    headers={"X-Reviewer-Token": pm_token},
                     json={
                         "decision": "APPROVED",
                         "reviewer_id": "attacker_spoof",
-                        "reviewer_role": "PORTFOLIO_MANAGER",
                         "approval_notes": "Spoof attempt",
                         "account_id": acct_id,
                         "starting_paper_capital": "100000.00",
@@ -225,13 +277,12 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 )
                 assert spoof_rev.status_code == 403
 
-                # 4. Authorized approval binds reviewer_id server-side and creates Snapshot
+                # 4. Approval without client reviewer_role binds ID & role server-side
                 ok_rev = client.post(
                     f"/api/v1/governance/promotions/{promo_id}/review",
-                    headers={"X-Reviewer-Token": "local-pm-secret"},
+                    headers={"X-Reviewer-Token": pm_token},
                     json={
                         "decision": "APPROVED",
-                        "reviewer_role": "PORTFOLIO_MANAGER",
                         "approval_notes": "Approved for simulated paper trading.",
                         "account_id": acct_id,
                         "starting_paper_capital": "100000.00",
@@ -240,19 +291,30 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 )
                 assert ok_rev.status_code == 200
                 assert ok_rev.json()["data"]["promotion"]["reviewer_id"] == "saran"
+                assert ok_rev.json()["data"]["promotion"]["reviewer_role"] == "PORTFOLIO_MANAGER"
                 snap_id = ok_rev.json()["data"]["snapshot"]["id"]
                 assert ok_rev.json()["data"]["promotion"]["current_state"] == "APPROVED_FOR_PAPER"
 
-                # 5. Unauthorized activation blocked (403); authenticated lifecycle succeeds
-                unauth_act = client.post(
-                    f"/api/v1/governance/deployments/{snap_id}/activate",
-                    json={"reason": "Unauthorized activation attempt"},
+                # 5. Unauthorized / wrong-role lifecycle ops blocked (403); PM succeeds + revise
+                assert (
+                    client.post(
+                        f"/api/v1/governance/deployments/{snap_id}/activate",
+                        json={"reason": "Unauthorized activation attempt"},
+                    ).status_code
+                    == 403
                 )
-                assert unauth_act.status_code == 403
+                assert (
+                    client.post(
+                        f"/api/v1/governance/deployments/{snap_id}/activate",
+                        headers={"X-Reviewer-Token": owner_token},
+                        json={"reason": "RESEARCH_OWNER cannot activate"},
+                    ).status_code
+                    == 403
+                )
 
                 act_res = client.post(
                     f"/api/v1/governance/deployments/{snap_id}/activate",
-                    headers={"X-Reviewer-Token": "local-pm-secret"},
+                    headers={"X-Reviewer-Token": pm_token},
                     json={"reason": "Start simulated run"},
                 )
                 assert act_res.status_code == 200
@@ -267,33 +329,140 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 assert (
                     client.post(
                         f"/api/v1/governance/deployments/{snap_id}/pause",
-                        headers={"X-Reviewer-Token": "local-pm-secret"},
+                        headers={"X-Reviewer-Token": owner_token},
+                        json={"reason": "Unauthorized pause"},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/governance/deployments/{snap_id}/pause",
+                        headers={"X-Reviewer-Token": pm_token},
                         json={"reason": "Pause check"},
                     ).status_code
                     == 200
                 )
                 assert (
                     client.post(
-                        f"/api/v1/governance/deployments/{snap_id}/resume",
-                        headers={"X-Reviewer-Token": "local-pm-secret"},
-                        json={"reason": "Resume check"},
+                        f"/api/v1/governance/deployments/{snap_id}/revise",
+                        headers={"X-Reviewer-Token": owner_token},
+                        json={
+                            "starting_paper_capital": "110000.00",
+                            "reason": "Unauthorized revision",
+                        },
+                    ).status_code
+                    == 403
+                )
+                revise_res = client.post(
+                    f"/api/v1/governance/deployments/{snap_id}/revise",
+                    headers={"X-Reviewer-Token": pm_token},
+                    json={
+                        "starting_paper_capital": "110000.00",
+                        "reason": "Controlled capital adjustment",
+                    },
+                )
+                assert revise_res.status_code == 201
+                revised_snap_id = revise_res.json()["data"]["id"]
+                assert (
+                    client.post(
+                        f"/api/v1/governance/deployments/{revised_snap_id}/activate",
+                        headers={"X-Reviewer-Token": pm_token},
+                        json={"reason": "Activate revised snapshot"},
+                    ).status_code
+                    == 200
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/governance/deployments/{revised_snap_id}/pause",
+                        headers={"X-Reviewer-Token": pm_token},
+                        json={"reason": "Pause revised"},
+                    ).status_code
+                    == 200
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/governance/deployments/{revised_snap_id}/resume",
+                        headers={"X-Reviewer-Token": owner_token},
+                        json={"reason": "Unauthorized resume"},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/governance/deployments/{revised_snap_id}/resume",
+                        headers={"X-Reviewer-Token": pm_token},
+                        json={"reason": "Resume revised"},
                     ).status_code
                     == 200
                 )
                 assert (
                     client.post(
                         f"/api/v1/governance/promotions/{promo_id}/archive",
-                        headers={"X-Reviewer-Token": "local-pm-secret"},
+                        headers={"X-Reviewer-Token": owner_token},
+                        json={"reason": "Unauthorized archive"},
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/governance/promotions/{promo_id}/archive",
+                        headers={"X-Reviewer-Token": pm_token},
                         json={"reason": "Close out E2E"},
                     ).status_code
                     == 200
                 )
+
+                # Test human REJECTED flow (RESEARCH_OWNER CAN reject, never approve)
+                sv2_res = client.post(
+                    "/api/v1/governance/versions",
+                    json={"backtest_run_id": bt_id, "created_by": "owner"},
+                )
+                assert sv2_res.status_code == 201
+                sv2_id = sv2_res.json()["data"]["version"]["id"]
+                p2_id = sv2_res.json()["data"]["promotion"]["id"]
+                assert (
+                    client.post(
+                        f"/api/v1/governance/versions/{sv2_id}/validate",
+                        json={"actor": "owner"},
+                    ).status_code
+                    == 201
+                )
+                assert (
+                    client.post(
+                        f"/api/v1/governance/promotions/{p2_id}/evaluate",
+                        json={
+                            "actor": "owner",
+                            "policy": {
+                                "require_walk_forward": False,
+                                "require_verified_calendar": False,
+                                "min_sample_bars": 60,
+                                "min_trades_count": 1,
+                            },
+                        },
+                    ).status_code
+                    == 200
+                )
+                rej_res = client.post(
+                    f"/api/v1/governance/promotions/{p2_id}/review",
+                    headers={"X-Reviewer-Token": owner_token},
+                    json={
+                        "decision": "REJECTED",
+                        "rejection_reason": "RESEARCH_OWNER vetoed paper promotion.",
+                    },
+                )
+                assert rej_res.status_code == 200
+                assert rej_res.json()["data"]["promotion"]["reviewer_id"] == "owner"
+                assert rej_res.json()["data"]["promotion"]["reviewer_role"] == "RESEARCH_OWNER"
+                assert rej_res.json()["data"]["promotion"]["current_state"] == "PAPER_REJECTED"
+
                 aud_res = client.get(f"/api/v1/governance/audit-events?promotion_id={promo_id}")
                 assert aud_res.status_code == 200
                 actions = [item["action"] for item in aud_res.json()["data"]]
                 assert "VERSION_CREATED" in actions
                 assert "HUMAN_APPROVED" in actions
                 assert "PAPER_ACTIVATED" in actions
+                assert "SNAPSHOT_REVISED" in actions
+                assert "PAPER_RESUMED" in actions
                 assert "ARCHIVED" in actions
         finally:
             engine.dispose()

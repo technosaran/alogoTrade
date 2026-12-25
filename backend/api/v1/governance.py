@@ -396,6 +396,7 @@ def run_version_validation(
         session,
         version_id,
         actor=body.actor,
+        portfolio_experiment_id=body.portfolio_experiment_id,
         idempotency_key=body.idempotency_key,
         request_id=request_id,
     )

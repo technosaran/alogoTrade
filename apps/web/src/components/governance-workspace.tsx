@@ -96,8 +96,7 @@ export function GovernanceWorkspace() {
   const [reqVerifiedCal, setReqVerifiedCal] = React.useState(true);
   const [maxDrawdownCap, setMaxDrawdownCap] = React.useState("35");
 
-  // Human review inputs (token held in React memory only; server derives authenticated identity)
-  const [reviewerRole, setReviewerRole] = React.useState("PORTFOLIO_MANAGER");
+  // Human review inputs (token held in React memory only; server binds identity & role)
   const [reviewerToken, setReviewerToken] = React.useState("");
   const [targetAccountId, setTargetAccountId] = React.useState("");
   const [startingCapital, setStartingCapital] = React.useState("100000.00");
@@ -309,7 +308,6 @@ export function GovernanceWorkspace() {
       activePromo.id,
       {
         decision,
-        reviewer_role: reviewerRole,
         approval_notes: approvalNotes,
         rejection_reason: decision === "REJECTED" ? rejectionReason || "Rejected on governance review" : undefined,
         account_id: decision === "APPROVED" ? targetAccountId : undefined,
@@ -346,18 +344,18 @@ export function GovernanceWorkspace() {
       action === "activate"
         ? await activateDeployment(
             snapshotId,
-            { reviewer_role: reviewerRole, reason: "Operator simulated paper activation" },
+            { reason: "Operator simulated paper activation" },
             reviewerToken.trim(),
           )
         : action === "pause"
           ? await pauseDeployment(
               snapshotId,
-              { reviewer_role: reviewerRole, reason: "Operator paused simulated deployment" },
+              { reason: "Operator paused simulated deployment" },
               reviewerToken.trim(),
             )
           : await resumeDeployment(
               snapshotId,
-              { reviewer_role: reviewerRole, reason: "Operator resumed simulated deployment" },
+              { reason: "Operator resumed simulated deployment" },
               reviewerToken.trim(),
             );
     setBusyAction(null);
@@ -380,7 +378,7 @@ export function GovernanceWorkspace() {
     setErrorBanner(null);
     const res = await archivePromotion(
       promoId,
-      { reviewer_role: reviewerRole, reason: "Archived via governance console" },
+      { reason: "Archived via governance console" },
       reviewerToken.trim(),
     );
     setBusyAction(null);
@@ -651,8 +649,8 @@ export function GovernanceWorkspace() {
               </div>
             )}
             <div className="grid gap-2 sm:grid-cols-2">
-              <label>
-                Reviewer Token (X-Reviewer-Token, in-memory only)
+              <label className="sm:col-span-2">
+                Reviewer Token (X-Reviewer-Token, in-memory only; server assigns identity &amp; role)
                 <input
                   type="password"
                   aria-label="Reviewer Token"
@@ -661,19 +659,6 @@ export function GovernanceWorkspace() {
                   value={reviewerToken}
                   onChange={(e) => setReviewerToken(e.target.value)}
                 />
-              </label>
-              <label>
-                Reviewer Role
-                <select
-                  aria-label="Reviewer Role"
-                  className="mt-1 w-full rounded border bg-background px-2 py-1.5"
-                  value={reviewerRole}
-                  onChange={(e) => setReviewerRole(e.target.value)}
-                >
-                  <option value="PORTFOLIO_MANAGER">PORTFOLIO_MANAGER</option>
-                  <option value="RISK_REVIEWER">RISK_REVIEWER</option>
-                  <option value="RESEARCH_OWNER">RESEARCH_OWNER</option>
-                </select>
               </label>
               <label>
                 Target PAPER Account

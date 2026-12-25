@@ -1,7 +1,7 @@
 """Configurable multi-gate research eligibility evaluator for paper promotion."""
 
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 import math
 
@@ -18,6 +18,7 @@ from backend.storage.models.phase5_research import (
     WalkForwardWindowModel,
 )
 from backend.storage.models.research import BacktestRunModel, HistoricalDatasetModel
+from backend.validation.reference_verifier import verify_persisted_validation_evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,42 +151,14 @@ class ResearchEligibilityEvaluator:
             .order_by(ValidationRunModel.validation_timestamp.desc())
             .limit(1)
         ).scalar_one_or_none()
-        val_failure_reasons: list[str] = []
-        if latest_val is None:
-            val_failure_reasons.append("No persisted ValidationRunModel exists for this version.")
-        else:
-            if latest_val.validation_status != "PASSED":
-                val_failure_reasons.append(
-                    f"Validation status is '{latest_val.validation_status}' (must be PASSED)."
-                )
-            if latest_val.failed_check_count != 0 or latest_val.total_check_count < 5:
-                val_failure_reasons.append(
-                    f"Validation failed_check_count={latest_val.failed_check_count}, "
-                    f"total={latest_val.total_check_count}."
-                )
-            if latest_val.config_hash_sha256 != version.config_hash_sha256:
-                val_failure_reasons.append("Strategy config fingerprint mismatch.")
-            if (
-                latest_val.backtest_run_id != version.backtest_run_id
-                or backtest.id != version.backtest_run_id
-            ):
-                val_failure_reasons.append("Backtest run ID mismatch.")
-            if (
-                latest_val.dataset_checksum_sha256 != version.dataset_checksum_sha256
-                or dataset.checksum_sha256 != version.dataset_checksum_sha256
-            ):
-                val_failure_reasons.append("Dataset SHA-256 checksum mismatch.")
-            if latest_val.quant_engine_version != backtest.engine_version:
-                val_failure_reasons.append("Quant engine version mismatch.")
-            val_ts = latest_val.validation_timestamp
-            if val_ts.tzinfo is None:
-                val_ts = val_ts.replace(tzinfo=UTC)
-            else:
-                val_ts = val_ts.astimezone(UTC)
-            if (now_utc - val_ts) > timedelta(hours=policy.max_validation_age_hours):
-                val_failure_reasons.append(
-                    f"Validation evidence is stale (> {policy.max_validation_age_hours}h old)."
-                )
+        val_failure_reasons = verify_persisted_validation_evidence(
+            latest_val,
+            version=version,
+            backtest=backtest,
+            dataset=dataset,
+            now_utc=now_utc,
+            max_age_hours=policy.max_validation_age_hours,
+        )
         if backtest.status != "SUCCEEDED" or not all_finite:
             val_failure_reasons.append("Backtest metrics incomplete or non-SUCCEEDED.")
 
@@ -196,13 +169,24 @@ class ResearchEligibilityEvaluator:
             "PASS" if indep_ok else "BLOCKED",
             (
                 f"Independent validation {latest_val.id} PASSED "
-                f"({latest_val.total_check_count} checks) for version {version.version_tag}."
+                f"({latest_val.total_check_count} checks, "
+                f"{latest_val.reference_validation_version}) "
+                f"for version {version.version_tag}."
                 if indep_ok and latest_val is not None
                 else "; ".join(val_failure_reasons)
             ),
             {
                 "validation_run_id": str(latest_val.id) if latest_val else None,
                 "validation_status": latest_val.validation_status if latest_val else "MISSING",
+                "reference_validation_version": (
+                    latest_val.reference_validation_version if latest_val else None
+                ),
+                "test_suite_id": latest_val.test_suite_id if latest_val else None,
+                "tolerance_profile_id": (
+                    (latest_val.tolerance_profile_json or {}).get("profile_id")
+                    if latest_val
+                    else None
+                ),
                 "validation_timestamp": latest_val.validation_timestamp.isoformat()
                 if latest_val
                 else None,

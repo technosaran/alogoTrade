@@ -72,8 +72,14 @@ def _run_live_postgresql_suite(db_url: str) -> None:
         DATABASE_URL=db_url,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
-        PROMOTION_AUTHORIZED_REVIEWERS=["pg-pm"],
-        PROMOTION_REVIEWER_TOKEN="pg-local-secret-token",
+        PROMOTION_REVIEWER_TOKENS={
+            "pg-pm": "pg-local-secret-token",
+            "pg-research": "pg-research-secret-token",
+        },
+        PROMOTION_REVIEWER_ROLES={
+            "pg-pm": ["PORTFOLIO_MANAGER"],
+            "pg-research": ["RESEARCH_OWNER"],
+        },
     )
     assert check_database_connection(settings) is True, (
         "Configured PostgreSQL instance is unreachable."
@@ -345,6 +351,7 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             # Phase 5.5 + 5.5.1 PostgreSQL verification: validation, audit immutability, & race lock
             import threading as _gov_th
 
+            from backend.core.exceptions import AuthorizationError as _GovAuthError
             from backend.core.exceptions import ConflictError as _GovConflict
             from backend.governance.eligibility import EligibilityPolicyConfig
             from backend.governance.service import PromotionGovernanceService
@@ -432,7 +439,71 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             assert sum(1 for st, _ in gov_race_res if st == "CONFLICT") == 1
             winning_snap_id = uuid.UUID(approved_snaps[0])
 
+            # Concurrent approval vs validation invalidation in separate PG sessions
+            with manager.get_session_factory()() as pg_inv_setup:
+                gov_inv = PromotionGovernanceService(settings=settings)
+                pg_sv_inv, pg_promo_inv = gov_inv.create_strategy_version(
+                    pg_inv_setup, backtest_run_id=bt_run.id, created_by="pg-researcher"
+                )
+                pg_val_inv = gov_inv.run_independent_validation(pg_inv_setup, pg_sv_inv.id)
+                gov_inv.evaluate_eligibility(
+                    pg_inv_setup,
+                    pg_promo_inv.id,
+                    policy=EligibilityPolicyConfig(
+                        require_walk_forward=False,
+                        require_verified_calendar=False,
+                        max_drawdown_pct=None,
+                        max_annualized_volatility_pct=None,
+                        min_sample_bars=5,
+                        min_trades_count=0,
+                    ),
+                    actor="pg-researcher",
+                )
+                pg_inv_setup.commit()
+                inv_val_id, inv_promo_id = pg_val_inv.id, pg_promo_inv.id
+
+            with manager.get_session_factory()() as pg_inv_exec:
+                PromotionGovernanceService(settings=settings).invalidate_validation(
+                    pg_inv_exec,
+                    inv_val_id,
+                    reason="PG evidence changed before approval",
+                    provided_token="pg-local-secret-token",
+                )
+                pg_inv_exec.commit()
+
+            with manager.get_session_factory()() as pg_block_sess:
+                with pytest.raises(_GovAuthError, match="Role escalation|authorized"):
+                    PromotionGovernanceService(settings=settings).review_promotion(
+                        pg_block_sess,
+                        inv_promo_id,
+                        decision="APPROVED",
+                        reviewer_role="PORTFOLIO_MANAGER",
+                        provided_token="pg-research-secret-token",
+                        account_id=acct_id,
+                        starting_paper_capital=Decimal("50000.00"),
+                        approval_notes="Escalation attempt",
+                        override_warnings=True,
+                    )
+                with pytest.raises(_GovConflict, match="INVALIDATED"):
+                    PromotionGovernanceService(settings=settings).review_promotion(
+                        pg_block_sess,
+                        inv_promo_id,
+                        decision="APPROVED",
+                        provided_token="pg-local-secret-token",
+                        account_id=acct_id,
+                        starting_paper_capital=Decimal("50000.00"),
+                        approval_notes="Should block invalidated evidence",
+                        override_warnings=True,
+                    )
+                pg_block_sess.rollback()
+
             with manager.get_session_factory()() as pg_act_sess:
+                with pytest.raises(_GovAuthError):
+                    PromotionGovernanceService(settings=settings).activate_paper_deployment(
+                        pg_act_sess,
+                        winning_snap_id,
+                        provided_token="pg-research-secret-token",
+                    )
                 pg_snap_act, pg_ps = PromotionGovernanceService(
                     settings=settings
                 ).activate_paper_deployment(

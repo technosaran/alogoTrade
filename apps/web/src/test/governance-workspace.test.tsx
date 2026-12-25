@@ -222,7 +222,18 @@ describe("GovernanceWorkspace (Phase 5.5)", () => {
         return jsonOk(promoItem);
       }
       if (url.includes("/governance/promotions") && url.endsWith("/review")) {
-        return jsonOk({ promotion: { ...promoItem, current_state: "APPROVED_FOR_PAPER" }, snapshot: snapItem });
+        const parsedBody = JSON.parse(String(init?.body ?? "{}"));
+        expect(parsedBody).not.toHaveProperty("reviewer_id");
+        expect(parsedBody).not.toHaveProperty("reviewer_role");
+        return jsonOk({
+          promotion: {
+            ...promoItem,
+            current_state: "APPROVED_FOR_PAPER",
+            reviewer_id: "saran",
+            reviewer_role: "PORTFOLIO_MANAGER",
+          },
+          snapshot: snapItem,
+        });
       }
       if (url.includes("/governance/promotions")) return jsonOk([promoItem]);
       if (url.includes("/monitoring")) {
@@ -315,8 +326,9 @@ describe("GovernanceWorkspace (Phase 5.5)", () => {
       expect(screen.getByText(/Val: PASSED \(7\/7\)/i)).toBeInTheDocument();
     });
 
-    // Browser must never trust or expose an editable Reviewer ID field
+    // Browser must never trust or expose editable Reviewer ID or Reviewer Role selectors
     expect(screen.queryByLabelText(/Reviewer ID/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Reviewer Role/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText(/Run Independent Validation/i));
     await waitFor(() => {
@@ -331,6 +343,10 @@ describe("GovernanceWorkspace (Phase 5.5)", () => {
     // Token is held only in memory (not stored in localStorage/sessionStorage)
     const tokenInput = screen.getByLabelText(/Reviewer Token/i);
     fireEvent.change(tokenInput, { target: { value: "local-secret-token" } });
+    fireEvent.click(screen.getByText(/Approve for Simulated Paper/i));
+    await waitFor(() => {
+      expect(screen.getByText(/Authenticated review by saran recorded/i)).toBeInTheDocument();
+    });
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
   });
