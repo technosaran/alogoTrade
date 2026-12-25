@@ -767,6 +767,14 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             PAPER_MAX_PARTICIPATION_RATE=Decimal("0.10"),
         )
         with manager.get_session_factory()() as p3_sess:
+            p3_acct = PortfolioAccountingService().create_account(
+                p3_sess,
+                name="PG Phase 3 Acct",
+                base_currency="INR",
+                initial_cash=Decimal("100000.00"),
+                reporting_timezone="Asia/Kolkata",
+            )
+            p3_acct_id = p3_acct.id
             p3_engine = PaperTradingEngine(settings=p3_settings)
             p3_oms = OrderManagementService(settings=p3_settings)
             p3_bar_ts = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
@@ -787,14 +795,14 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             ps = p3_engine.create_session(
                 p3_sess,
                 name="PG Phase 3 Session",
-                account_id=acct_id,
+                account_id=p3_acct_id,
                 instrument_id=inst_id,
                 timeframe="1d",
             )
             p3_engine.start_session(p3_sess, ps.id)
             p3_ord = p3_oms.submit_order(
                 p3_sess,
-                account_id=acct_id,
+                account_id=p3_acct_id,
                 instrument_id=inst_id,
                 idempotency_key=f"pg-p3-rest-{uuid.uuid4()}",
                 side=OrderSide.BUY,
@@ -864,7 +872,7 @@ def _run_live_postgresql_suite(db_url: str) -> None:
 
         with manager.get_session_factory()() as p3_rec_sess:
             rep = ExecutionReconciliationService(settings=p3_settings).reconcile_account(
-                p3_rec_sess, account_id=acct_id, as_of_utc=p3_bar_ts2
+                p3_rec_sess, account_id=p3_acct_id, as_of_utc=p3_bar_ts2
             )
             p3_rec_sess.commit()
             assert rep.status == "BALANCED"
