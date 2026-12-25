@@ -1575,14 +1575,14 @@ def _verify_phase554_1_postgres_governance_integrity(
             {},
         ),
         (
-            "UPDATE strategy_promotions SET validation_evidence_json = '{\"fake\":true}'::jsonb "
+            "UPDATE strategy_promotions SET validation_evidence_json = CAST(:ve AS jsonb) "
             "WHERE id = :pid",
-            {},
+            {"ve": _json.dumps({"fake": True})},
         ),
         (
-            "UPDATE strategy_promotions SET approved_risk_config_json = "
-            '\'{"allow_short_selling":true,"leverage":"5.0"}\'::jsonb WHERE id = :pid',
-            {},
+            "UPDATE strategy_promotions SET approved_risk_config_json = CAST(:rc AS jsonb) "
+            "WHERE id = :pid",
+            {"rc": _json.dumps({"allow_short_selling": True, "leverage": "5.0"})},
         ),
     ]
     with manager.get_engine().connect() as raw_conn:
