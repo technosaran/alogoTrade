@@ -34,6 +34,7 @@ from backend.storage.models.phase5_research import (
     ResearchExperimentModel,
     RobustnessResultModel,
     StrategyComparisonRunModel,
+    StrategyEvaluationReportModel,
     WalkForwardWindowModel,
 )
 from backend.storage.models.portfolio import (
@@ -86,6 +87,7 @@ __all__ = [
     "RiskPolicyModel",
     "RobustnessResultModel",
     "StrategyComparisonRunModel",
+    "StrategyEvaluationReportModel",
     "StrategyPromotionModel",
     "StrategyVersionModel",
     "TradingCalendarModel",

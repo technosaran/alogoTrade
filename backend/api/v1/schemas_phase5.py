@@ -55,6 +55,9 @@ class WalkForwardRequest(BaseModel):
     initial_capital: StrictDecimal = Decimal("100000.00")
     base_params: dict[str, object] | None = None
     candidate_params_list: list[dict[str, object]] | None = None
+    axes: list["ParameterAxisRequest"] = Field(default_factory=list, max_length=10)
+    search_method: Literal["GRID", "RANDOM"] = "GRID"
+    max_trials: int = Field(default=50, ge=1, le=500)
     selection_objective: str = Field(default="BALANCED_SCORE", max_length=32)
     slippage_bps: StrictDecimal = Decimal("5")
     volume_impact_bps: StrictDecimal = Decimal("0")
@@ -165,6 +168,7 @@ class OptimizationRunResponse(BaseModel):
 class MonteCarloRequest(BaseModel):
     name: str = Field(default="Monte Carlo Robustness", min_length=1, max_length=128)
     backtest_run_id: uuid.UUID | None = None
+    source_experiment_id: uuid.UUID | None = None
     trade_pnls: list[StrictDecimal] | None = Field(default=None, max_length=20000)
     bar_returns: list[StrictDecimal] | None = Field(default=None, max_length=50000)
     initial_capital: StrictDecimal | None = None
@@ -172,6 +176,9 @@ class MonteCarloRequest(BaseModel):
     random_seed: int = Field(default=42, ge=0)
     ruin_drawdown_threshold_pct: StrictDecimal = Field(
         default=Decimal("40"), gt=Decimal("0"), lt=Decimal("100")
+    )
+    drawdown_limit_pct: StrictDecimal = Field(
+        default=Decimal("20"), gt=Decimal("0"), lt=Decimal("100")
     )
     resample_mode: Literal["TRADES", "RETURNS", "BOTH"] = "BOTH"
     block_size: int = Field(default=1, ge=1, le=60)
@@ -181,6 +188,7 @@ class MonteCarloRequest(BaseModel):
 class BootstrapRequest(BaseModel):
     name: str = Field(default="Bootstrap Confidence Intervals", min_length=1, max_length=128)
     backtest_run_id: uuid.UUID | None = None
+    source_experiment_id: uuid.UUID | None = None
     trade_pnls: list[StrictDecimal] | None = Field(default=None, max_length=20000)
     bar_returns: list[StrictDecimal] | None = Field(default=None, max_length=50000)
     resamples: int = Field(default=1000, ge=100, le=10000)
@@ -189,6 +197,7 @@ class BootstrapRequest(BaseModel):
     )
     block_size: int = Field(default=1, ge=1, le=60)
     random_seed: int = Field(default=42, ge=0)
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class SensitivityRequest(BaseModel):
@@ -197,8 +206,16 @@ class SensitivityRequest(BaseModel):
     strategy_id: str = Field(min_length=1, max_length=64)
     base_params: dict[str, object]
     parameter_name: str = Field(min_length=1, max_length=64)
-    candidate_values: list[int | str] = Field(min_length=1, max_length=100)
+    candidate_values: list[int | StrictDecimal | str] = Field(min_length=1, max_length=100)
+    secondary_parameter_name: str | None = Field(default=None, min_length=1, max_length=64)
+    secondary_candidate_values: list[int | StrictDecimal | str] | None = Field(
+        default=None, max_length=50
+    )
     objective: str = Field(default="NET_RETURN_PCT", max_length=32)
+    evaluation_scope: Literal["FULL_DATASET", "TRAIN_VAL_ONLY"] = "FULL_DATASET"
+    train_val_ratio: StrictDecimal = Field(
+        default=Decimal("0.75"), gt=Decimal("0.10"), le=Decimal("1.00")
+    )
     initial_capital: StrictDecimal = Decimal("100000.00")
     slippage_bps: StrictDecimal = Decimal("5")
     gap_policy: Literal["REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"] = "REJECT_INCOMPLETE"
@@ -216,6 +233,125 @@ class OverfittingDiagnosticsRequest(BaseModel):
     out_of_sample_return_pct: StrictDecimal | None = None
     trial_return_matrix: list[list[StrictDecimal]] | None = Field(default=None, max_length=200)
     cscv_partitions: int | None = Field(default=None, ge=4, le=12)
+    trade_pnls: list[StrictDecimal] | None = Field(default=None, max_length=20000)
+    strategy_params_count: int | None = Field(default=None, ge=1, le=50)
+
+
+class MarketRegimeRequest(BaseModel):
+    name: str = Field(default="Causal Market Regime Analysis", min_length=1, max_length=128)
+    backtest_run_id: uuid.UUID | None = None
+    dataset_id: uuid.UUID | None = None
+    strategy_id: str | None = Field(default=None, min_length=1, max_length=64)
+    strategy_params: dict[str, object] | None = None
+    trend_window: int = Field(default=14, ge=3, le=100)
+    vol_window: int = Field(default=14, ge=3, le=100)
+    vol_lookback: int = Field(default=60, ge=5, le=1000)
+    adx_threshold: StrictDecimal = Field(default=Decimal("22"), ge=Decimal("5"), le=Decimal("60"))
+    efficiency_threshold: StrictDecimal = Field(
+        default=Decimal("0.35"), ge=Decimal("0.05"), le=Decimal("0.95")
+    )
+    initial_capital: StrictDecimal = Decimal("100000.00")
+    slippage_bps: StrictDecimal = Decimal("5")
+    gap_policy: Literal["REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"] = "REJECT_INCOMPLETE"
+    fee_schedule_code: str | None = None
+    corporate_actions: list[CorporateActionRequest] = Field(default_factory=list)
+    risk_config: BacktestRiskConfigRequest | None = None
+
+
+class StrategyEvaluationRequest(BaseModel):
+    name: str = Field(default="Unified Strategy Evaluation", min_length=1, max_length=128)
+    dataset_id: uuid.UUID
+    strategy_id: str = Field(min_length=1, max_length=64)
+    strategy_params: dict[str, object] | None = None
+    candidate_axes: list[ParameterAxisRequest] = Field(default_factory=list, max_length=10)
+    candidate_params_list: list[dict[str, object]] | None = None
+    initial_capital: StrictDecimal = Decimal("100000.00")
+    slippage_bps: StrictDecimal = Decimal("5")
+    volume_impact_bps: StrictDecimal = Decimal("0")
+    spread_bps: StrictDecimal = Decimal("0")
+    execution_delay_bars: int = Field(default=0, ge=0, le=10)
+    max_participation_rate: StrictDecimal = Decimal("0.10")
+    risk_config: BacktestRiskConfigRequest | None = None
+    gap_policy: Literal["REJECT_INCOMPLETE", "ALLOW_GAPS_EXPLICIT"] = "REJECT_INCOMPLETE"
+    fee_schedule_code: str | None = None
+    corporate_actions: list[CorporateActionRequest] = Field(default_factory=list)
+    start_timestamp: datetime | None = None
+    end_timestamp: datetime | None = None
+    wf_window_mode: Literal["ROLLING", "EXPANDING"] = "ROLLING"
+    wf_train_bars: int | None = Field(default=None, ge=5, le=20000)
+    wf_val_bars: int | None = Field(default=None, ge=3, le=10000)
+    wf_test_bars: int | None = Field(default=None, ge=2, le=10000)
+    wf_step_bars: int | None = Field(default=None, ge=1, le=10000)
+    wf_purge_bars: int = Field(default=2, ge=0, le=500)
+    wf_embargo_bars: int = Field(default=1, ge=0, le=500)
+    wf_warmup_bars: int = Field(default=0, ge=0, le=500)
+    selection_objective: str = Field(default="BALANCED_SCORE", max_length=32)
+    mc_simulations: int = Field(default=500, ge=50, le=10000)
+    bootstrap_resamples: int = Field(default=500, ge=100, le=10000)
+    block_size: int = Field(default=1, ge=1, le=60)
+    drawdown_limit_pct: StrictDecimal = Field(
+        default=Decimal("25"), gt=Decimal("0"), lt=Decimal("100")
+    )
+    ruin_drawdown_threshold_pct: StrictDecimal = Field(
+        default=Decimal("40"), gt=Decimal("0"), lt=Decimal("100")
+    )
+    sensitivity_param: str | None = Field(default=None, min_length=1, max_length=64)
+    sensitivity_values: list[int | StrictDecimal | str] | None = Field(default=None, max_length=100)
+    sensitivity_secondary_param: str | None = Field(default=None, min_length=1, max_length=64)
+    sensitivity_secondary_values: list[int | StrictDecimal | str] | None = Field(
+        default=None, max_length=50
+    )
+    execution_slippage_grid: list[StrictDecimal] = Field(
+        default_factory=lambda: [Decimal("0"), Decimal("5"), Decimal("15")],
+        min_length=1,
+    )
+    execution_fee_multipliers: list[StrictDecimal] = Field(
+        default_factory=lambda: [Decimal("1.0"), Decimal("1.5")],
+        min_length=1,
+    )
+    trend_window: int = Field(default=14, ge=3, le=100)
+    vol_window: int = Field(default=14, ge=3, le=100)
+    vol_lookback: int = Field(default=60, ge=5, le=1000)
+    random_seed: int = Field(default=42, ge=0)
+    execution_mode: Literal["SYNC", "ASYNC"] = "SYNC"
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class StrategyEvaluationReportPayload(BaseModel):
+    id: uuid.UUID
+    experiment_id: uuid.UUID
+    baseline_backtest_run_id: uuid.UUID
+    walk_forward_experiment_id: uuid.UUID | None
+    monte_carlo_experiment_id: uuid.UUID | None
+    bootstrap_experiment_id: uuid.UUID | None
+    sensitivity_experiment_id: uuid.UUID | None
+    overfitting_experiment_id: uuid.UUID | None
+    regime_experiment_id: uuid.UUID | None
+    execution_experiment_id: uuid.UUID | None
+    strategy_id: str
+    strategy_version: str
+    dataset_id: uuid.UUID
+    dataset_version: int
+    dataset_checksum_sha256: str
+    timeframe: str
+    random_seed: int
+    start_timestamp: datetime
+    end_timestamp: datetime
+    robustness_classification: str
+    reproducibility_hash_sha256: str
+    report: dict[str, object]
+    assumptions: dict[str, object]
+    warnings: list[str]
+    created_at: datetime
+
+
+class StrategyEvaluationResponse(BaseModel):
+    experiment: ResearchExperimentResponse
+    evaluation: StrategyEvaluationReportPayload | None = None
+
+
+class EvaluationComparisonRequest(BaseModel):
+    evaluation_ids: list[uuid.UUID] = Field(min_length=2, max_length=10)
 
 
 class RobustnessResponse(BaseModel):

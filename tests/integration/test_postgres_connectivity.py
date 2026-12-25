@@ -46,7 +46,7 @@ from tests.integration.db_safety import (
 
 
 def test_alembic_offline_sql_generation() -> None:
-    """Alembic offline upgrade & 0016->0015 downgrade SQL runs without an active DB server."""
+    """Alembic offline upgrade & 0017->0016/0015 downgrade SQL runs without an active DB."""
     alembic_cfg = Config("alembic.ini")
     alembic_cfg.set_main_option(
         "sqlalchemy.url",
@@ -55,7 +55,12 @@ def test_alembic_offline_sql_generation() -> None:
     command.heads(alembic_cfg)
     command.upgrade(
         alembic_cfg,
-        "0015_phase55_4_1_meta_guard:0016_phase55_5_complete_audit",
+        "0016_phase55_5_complete_audit:0017_phase7_research_engine",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0017_phase7_research_engine:0016_phase55_5_complete_audit",
         sql=True,
     )
     command.downgrade(
@@ -2593,7 +2598,13 @@ def _verify_least_privilege_runtime_role_postgres(
 
                     assert rest_cat == src_cat
                     rest_tables = rest_cat["tables"]
-                    assert isinstance(rest_tables, list) and len(rest_tables) >= 39
+                    assert isinstance(rest_tables, list) and len(rest_tables) >= 40
+                    # Least-privilege runtime role cannot delete Phase 7 evaluation reports
+                    with rest_lp_mgr.get_engine().connect() as p7_lp_conn:
+                        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                            p7_lp_conn.execute(text("DELETE FROM strategy_evaluation_reports"))
+                            p7_lp_conn.commit()
+                        p7_lp_conn.rollback()
                     rest_sec = rest_cat["schema_sec"]
                     assert isinstance(rest_sec, dict)
                     assert rest_sec["tz"] == "UTC"

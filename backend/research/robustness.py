@@ -124,6 +124,311 @@ def _percentiles_dict(values: np.ndarray) -> dict[str, str]:
     }
 
 
+def _compute_tail_risk_summary(
+    ret_dist: np.ndarray,
+    dd_dist: np.ndarray,
+    drawdown_limit_pct: float,
+) -> dict[str, object]:
+    """Compute VaR, Expected Shortfall (CVaR), loss probabilities, and drawdown breach risk."""
+    if len(ret_dist) == 0 or len(dd_dist) == 0:
+        return {"status": "Unavailable"}
+    var95 = float(np.percentile(ret_dist, 5.0))
+    var99 = float(np.percentile(ret_dist, 1.0))
+    tail95_ret = ret_dist[ret_dist <= var95]
+    tail99_ret = ret_dist[ret_dist <= var99]
+    es95_ret = float(np.mean(tail95_ret)) if len(tail95_ret) > 0 else var95
+    es99_ret = float(np.mean(tail99_ret)) if len(tail99_ret) > 0 else var99
+
+    dd95 = float(np.percentile(dd_dist, 95.0))
+    dd99 = float(np.percentile(dd_dist, 99.0))
+    tail95_dd = dd_dist[dd_dist >= dd95]
+    tail99_dd = dd_dist[dd_dist >= dd99]
+    es95_dd = float(np.mean(tail95_dd)) if len(tail95_dd) > 0 else dd95
+    es99_dd = float(np.mean(tail99_dd)) if len(tail99_dd) > 0 else dd99
+
+    losses = np.maximum(-ret_dist, 0.0)
+    breach_prob = float(np.mean(dd_dist >= drawdown_limit_pct))
+    loss_prob = float(np.mean(ret_dist < 0.0))
+    return {
+        "var_95_return_pct": format_decimal(round_money(Decimal(str(var95)))),
+        "var_99_return_pct": format_decimal(round_money(Decimal(str(var99)))),
+        "expected_shortfall_95_return_pct": format_decimal(round_money(Decimal(str(es95_ret)))),
+        "expected_shortfall_99_return_pct": format_decimal(round_money(Decimal(str(es99_ret)))),
+        "expected_shortfall_95_max_drawdown_pct": format_decimal(
+            round_money(Decimal(str(es95_dd)))
+        ),
+        "expected_shortfall_99_max_drawdown_pct": format_decimal(
+            round_money(Decimal(str(es99_dd)))
+        ),
+        "drawdown_limit_pct": format_decimal(round_money(Decimal(str(drawdown_limit_pct)))),
+        "probability_drawdown_limit_breach": format_decimal(round_money(Decimal(str(breach_prob)))),
+        "probability_net_loss": format_decimal(round_money(Decimal(str(loss_prob)))),
+        "loss_pct_distribution": _percentiles_dict(losses),
+    }
+
+
+def _compute_equity_fan(
+    sample_paths: np.ndarray | None,
+    initial_capital: float,
+    *,
+    max_points: int = 24,
+) -> list[dict[str, object]]:
+    """Summarize simulated equity envelope quantiles along steps for visualization."""
+    if sample_paths is None or sample_paths.ndim != 2 or sample_paths.shape[1] == 0:
+        return []
+    n_steps = sample_paths.shape[1]
+    raw_idx = np.unique(np.linspace(0, n_steps - 1, num=min(max_points, n_steps), dtype=int))
+    fan: list[dict[str, object]] = [
+        {
+            "step": 0,
+            "p05": format_decimal(round_money(Decimal(str(initial_capital)))),
+            "p25": format_decimal(round_money(Decimal(str(initial_capital)))),
+            "p50": format_decimal(round_money(Decimal(str(initial_capital)))),
+            "p75": format_decimal(round_money(Decimal(str(initial_capital)))),
+            "p95": format_decimal(round_money(Decimal(str(initial_capital)))),
+        }
+    ]
+    for col_idx in raw_idx:
+        col = sample_paths[:, int(col_idx)]
+        fan.append(
+            {
+                "step": int(col_idx) + 1,
+                "p05": format_decimal(round_money(Decimal(str(float(np.percentile(col, 5)))))),
+                "p25": format_decimal(round_money(Decimal(str(float(np.percentile(col, 25)))))),
+                "p50": format_decimal(round_money(Decimal(str(float(np.percentile(col, 50)))))),
+                "p75": format_decimal(round_money(Decimal(str(float(np.percentile(col, 75)))))),
+                "p95": format_decimal(round_money(Decimal(str(float(np.percentile(col, 95)))))),
+            }
+        )
+    return fan
+
+
+def _compute_profit_concentration(
+    trade_pnls: Sequence[float],
+    *,
+    trade_timestamps: Sequence[datetime] | None = None,
+    initial_capital: float = 100_000.0,
+) -> dict[str, object]:
+    """Measure profit reliance on outlier trades and concentrated calendar periods."""
+    n_trades = len(trade_pnls)
+    if n_trades < 3:
+        return {
+            "status": "Unavailable",
+            "reason": f"Profit concentration requires >= 3 closed trades (got {n_trades}).",
+            "trades_count": n_trades,
+            "profit_concentration_warning": False,
+        }
+
+    pnls_sorted = sorted((float(x) for x in trade_pnls), reverse=True)
+    total_net = float(sum(pnls_sorted))
+    wins = [x for x in pnls_sorted if x > 0.0]
+    gross_profit = float(sum(wins))
+    gross_loss = float(sum(-x for x in pnls_sorted if x < 0.0))
+
+    if gross_profit <= 1e-12:
+        return {
+            "status": "Unavailable",
+            "reason": "Zero positive winning trades observed; profit concentration undefined.",
+            "trades_count": n_trades,
+            "net_pnl": format_decimal(round_money(Decimal(str(total_net)))),
+            "profit_concentration_warning": True,
+        }
+
+    denom = total_net if total_net > 1e-9 else gross_profit
+    share_basis = "NET_PROFIT" if total_net > 1e-9 else "GROSS_WINNING_PROFIT"
+    top_1 = pnls_sorted[0]
+    top_3 = sum(pnls_sorted[:3])
+    top_5 = sum(pnls_sorted[: min(5, n_trades)])
+    k_10 = max(1, math.ceil(0.10 * n_trades))
+    top_10pct = sum(pnls_sorted[:k_10])
+
+    ex_1_net = total_net - top_1
+    ex_3_net = total_net - top_3
+    wins_shares = [w / gross_profit for w in wins]
+    profit_hhi = float(sum(s * s for s in wins_shares))
+
+    pf_ex_1: str = "Unavailable"
+    if gross_loss > 1e-12:
+        pf_ex_1 = format_decimal(
+            round_money(Decimal(str(max(0.0, gross_profit - max(0.0, top_1)) / gross_loss)))
+        )
+
+    top_period_share: str = "Unavailable"
+    positive_periods_frac: str = "Unavailable"
+    if trade_timestamps and len(trade_timestamps) == n_trades:
+        by_month: dict[str, float] = {}
+        for ts, pnl_v in zip(trade_timestamps, trade_pnls, strict=True):
+            mk = ts.strftime("%Y-%m")
+            by_month[mk] = by_month.get(mk, 0.0) + float(pnl_v)
+        if by_month:
+            max_m = max(by_month.values())
+            pos_m = sum(1 for v in by_month.values() if v > 0.0)
+            positive_periods_frac = format_decimal(round_money(Decimal(str(pos_m / len(by_month)))))
+            if total_net > 1e-9:
+                top_period_share = format_decimal(
+                    round_money(Decimal(str((max_m / total_net) * 100.0)))
+                )
+
+    top_1_pct = (top_1 / denom) * 100.0
+    top_3_pct = (top_3 / denom) * 100.0
+    top_5_pct = (top_5 / denom) * 100.0
+    top_10_pct = (top_10pct / denom) * 100.0
+    ret_ex_1_pct = (ex_1_net / initial_capital) * 100.0 if initial_capital > 0.0 else 0.0
+
+    turns_neg_1 = total_net > 0.0 and ex_1_net <= 0.0
+    turns_neg_3 = total_net > 0.0 and ex_3_net <= 0.0
+    conc_warn = (
+        turns_neg_1
+        or (top_1_pct > 50.0 and total_net > 0.0)
+        or (profit_hhi > 0.40 and len(wins) >= 3)
+    )
+    return {
+        "status": "COMPUTED",
+        "trades_count": n_trades,
+        "winning_trades_count": len(wins),
+        "share_denominator_basis": share_basis,
+        "top_1_trade_profit_share_pct": format_decimal(round_money(Decimal(str(top_1_pct)))),
+        "top_3_trades_profit_share_pct": format_decimal(round_money(Decimal(str(top_3_pct)))),
+        "top_5_trades_profit_share_pct": format_decimal(round_money(Decimal(str(top_5_pct)))),
+        "top_10pct_trades_profit_share_pct": format_decimal(round_money(Decimal(str(top_10_pct)))),
+        "net_pnl_ex_top_1": format_decimal(round_money(Decimal(str(ex_1_net)))),
+        "net_pnl_ex_top_3": format_decimal(round_money(Decimal(str(ex_3_net)))),
+        "return_ex_top_1_pct": format_decimal(round_money(Decimal(str(ret_ex_1_pct)))),
+        "profit_factor_ex_top_1": pf_ex_1,
+        "strategy_turns_unprofitable_without_top_1": turns_neg_1,
+        "strategy_turns_unprofitable_without_top_3": turns_neg_3,
+        "profit_hhi": format_decimal(round_money(Decimal(str(profit_hhi)))),
+        "top_period_profit_share_pct": top_period_share,
+        "positive_periods_fraction": positive_periods_frac,
+        "profit_concentration_warning": conc_warn,
+    }
+
+
+def _compute_multiple_testing_diagnostics(
+    returns: np.ndarray,
+    *,
+    num_trials: int,
+    periods_per_year: float | None,
+    risk_free_rate: float = 0.0,
+    trial_matrix: np.ndarray | None = None,
+) -> dict[str, object]:
+    """Estimate effective independent trials N_eff and multiple-testing Sharpe t-haircuts."""
+    n_obs = len(returns)
+    if n_obs < MIN_DSR_OBSERVATIONS or periods_per_year is None:
+        return {
+            "status": "Unavailable",
+            "reason": (
+                f"Requires >= {MIN_DSR_OBSERVATIONS} observations and verified annualization "
+                f"(got obs={n_obs})."
+            ),
+            "effective_independent_trials": num_trials,
+        }
+    std = float(np.std(returns, ddof=1))
+    if std <= DEFAULT_PBO_STD_TOLERANCE:
+        return {
+            "status": "Unavailable",
+            "reason": "Near-zero return variance; Sharpe t-statistic undefined.",
+            "effective_independent_trials": num_trials,
+        }
+
+    mean_r = float(np.mean(returns))
+    rf_period = ((1.0 + risk_free_rate) ** (1.0 / periods_per_year)) - 1.0
+    sr_non_ann = (mean_r - rf_period) / std
+    raw_t_stat = sr_non_ann * math.sqrt(float(n_obs))
+    raw_p_value = 2.0 * float(stats.norm.sf(abs(raw_t_stat)))
+
+    avg_corr: float | None = None
+    n_eff = max(1, int(num_trials))
+    if trial_matrix is not None and trial_matrix.shape[0] >= 2 and trial_matrix.shape[1] >= 5:
+        stds = np.std(trial_matrix, axis=1, ddof=1)
+        valid_rows = np.flatnonzero(stds > DEFAULT_PBO_STD_TOLERANCE)
+        if len(valid_rows) >= 2:
+            sub = trial_matrix[valid_rows]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                cmat = np.corrcoef(sub)
+            k = len(valid_rows)
+            mask_off = ~np.eye(k, dtype=bool)
+            off_vals = cmat[mask_off]
+            off_vals = off_vals[np.isfinite(off_vals)]
+            if len(off_vals) > 0:
+                avg_corr = float(np.mean(off_vals))
+                rho_pos = max(0.0, min(0.9999, avg_corr))
+                n_eff = max(
+                    1, min(num_trials, round(num_trials / (1.0 + (num_trials - 1) * rho_pos)))
+                )
+
+    bonf_p = min(1.0, raw_p_value * float(max(1, n_eff)))
+    bonf_z_threshold = float(stats.norm.ppf(1.0 - (0.05 / (2.0 * float(max(1, n_eff))))))
+    passes_bonferroni_5pct = abs(raw_t_stat) >= bonf_z_threshold
+    return {
+        "status": "COMPUTED",
+        "raw_trials_count": int(num_trials),
+        "effective_independent_trials": int(n_eff),
+        "avg_trial_pairwise_correlation": format_decimal(round_money(Decimal(str(avg_corr))))
+        if avg_corr is not None
+        else "Unavailable",
+        "raw_sharpe_t_stat": format_decimal(round_money(Decimal(str(raw_t_stat)))),
+        "raw_two_sided_p_value": format_decimal(round_money(Decimal(str(raw_p_value)))),
+        "bonferroni_adjusted_p_value": format_decimal(round_money(Decimal(str(bonf_p)))),
+        "bonferroni_two_sided_z_cutoff_5pct": format_decimal(
+            round_money(Decimal(str(bonf_z_threshold)))
+        ),
+        "passes_multiple_testing_5pct": passes_bonferroni_5pct,
+        "methodology_note": (
+            "N_eff shrinks raw trial counts when tested parameter sets produce correlated returns "
+            "(N / (1 + (N - 1) * max(0, mean_rho))); Bonferroni 5% cutoff controls family-wise "
+            "false discoveries at alpha=0.05."
+        ),
+    }
+
+
+def _compute_sample_size_diagnostics(
+    *,
+    bars_count: int,
+    trades_count: int,
+    free_params_count: int,
+    effective_trials: int,
+) -> dict[str, object]:
+    """Assess sample-size adequacy and parameter degrees of freedom conservatively."""
+    warnings: list[str] = []
+    if trades_count < 30:
+        warnings.append(
+            f"Low closed trade count ({trades_count} < 30); performance ratios have wide "
+            "sampling error."
+        )
+    if bars_count < 120:
+        warnings.append(
+            f"Short return history ({bars_count} < 120 observations); annualized Sharpe and "
+            "regime estimates carry high estimation variance."
+        )
+    eff_p = max(1, free_params_count)
+    trades_per_param = Decimal(trades_count) / Decimal(eff_p)
+    bars_per_param = Decimal(bars_count) / Decimal(eff_p)
+    if trades_per_param < Decimal("15"):
+        warnings.append(
+            f"Low degrees of freedom ({format_decimal(round_money(trades_per_param))} trades per "
+            "tunable parameter < 15); high curve-fitting exposure."
+        )
+    if trades_count < 15 or bars_count < 30:
+        tier = "INSUFFICIENT"
+    elif trades_count < 30 or bars_count < 120 or trades_per_param < Decimal("15"):
+        tier = "BORDERLINE"
+    else:
+        tier = "ADEQUATE"
+    return {
+        "bars_count": bars_count,
+        "trades_count": trades_count,
+        "free_parameters_count": eff_p,
+        "effective_trials_tested": effective_trials,
+        "trades_per_free_parameter": format_decimal(round_money(trades_per_param)),
+        "bars_per_free_parameter": format_decimal(round_money(bars_per_param)),
+        "min_recommended_trades": 30,
+        "min_recommended_bars": 120,
+        "sample_sufficiency_tier": tier,
+        "warnings": warnings,
+    }
+
+
 def _compute_deflated_sharpe_ratio(
     returns: np.ndarray,
     *,
@@ -547,22 +852,45 @@ class RobustnessAnalysisService:
                 bar_returns.append((cur_eq - prev_eq) / prev_eq)
         return run, trade_pnls, bar_returns
 
+    def _load_wf_oos_series(
+        self,
+        session: Session,
+        source_experiment_id: uuid.UUID,
+    ) -> tuple[ResearchExperimentModel, list[float], list[float], Decimal | None]:
+        """Load stitched non-overlapping OOS trade PnLs and bar returns from Walk-Forward."""
+        exp = session.get(ResearchExperimentModel, source_experiment_id)
+        if exp is None:
+            raise ResourceNotFoundError(
+                f"Source research experiment '{source_experiment_id}' not found."
+            )
+        summary = dict(exp.summary_json or {})
+        raw_pnls = summary.get("oos_stitched_trade_pnls") or []
+        raw_rets = summary.get("oos_stitched_bar_returns") or []
+        pnls = [float(str(x)) for x in raw_pnls] if isinstance(raw_pnls, list) else []
+        rets = [float(str(x)) for x in raw_rets] if isinstance(raw_rets, list) else []
+        cap_raw = (exp.config_json or {}).get("initial_capital")
+        cap = Decimal(str(cap_raw)) if cap_raw is not None else None
+        return exp, pnls, rets, cap
+
     def run_monte_carlo(
         self,
         session: Session,
         *,
         name: str,
         backtest_run_id: uuid.UUID | None = None,
+        source_experiment_id: uuid.UUID | None = None,
         trade_pnls: Sequence[Decimal] | None = None,
         bar_returns: Sequence[Decimal] | None = None,
         initial_capital: Decimal | None = None,
         simulations: int = 500,
         random_seed: int = 42,
         ruin_drawdown_threshold_pct: Decimal = Decimal("40"),
+        drawdown_limit_pct: Decimal = Decimal("20"),
         resample_mode: str = "BOTH",
         block_size: int = 1,
         idempotency_key: str | None = None,
         request_id: str = "monte-carlo",
+        _internal_substep: bool = False,
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
         """Run reproducible Monte Carlo resampling on trades and/or bar returns."""
         if simulations < 50 or simulations > 10_000:
@@ -571,6 +899,8 @@ class RobustnessAnalysisService:
             raise DomainValidationError("block_size must be in [1, 60].")
         if ruin_drawdown_threshold_pct <= ZERO or ruin_drawdown_threshold_pct >= Decimal("100"):
             raise DomainValidationError("ruin_drawdown_threshold_pct must be in (0, 100).")
+        if drawdown_limit_pct <= ZERO or drawdown_limit_pct >= Decimal("100"):
+            raise DomainValidationError("drawdown_limit_pct must be in (0, 100).")
         if random_seed < 0:
             raise DomainValidationError("random_seed must be non-negative (>= 0).")
         clean_mode = resample_mode.strip().upper()
@@ -601,12 +931,16 @@ class RobustnessAnalysisService:
                 return existing, res
 
         loaded_run: BacktestRunModel | None = None
+        src_exp: ResearchExperimentModel | None = None
         pnls: list[float]
         rets: list[float]
         cap_dec: Decimal
         if backtest_run_id is not None:
             loaded_run, pnls, rets = self._load_backtest_series(session, backtest_run_id)
             cap_dec = initial_capital or loaded_run.initial_capital
+        elif source_experiment_id is not None:
+            src_exp, pnls, rets, src_cap = self._load_wf_oos_series(session, source_experiment_id)
+            cap_dec = initial_capital or src_cap or Decimal("100000.00")
         else:
             pnls = [float(x) for x in (trade_pnls or ())]
             rets = [float(x) for x in (bar_returns or ())]
@@ -624,11 +958,15 @@ class RobustnessAnalysisService:
         rng = np.random.default_rng(random_seed)
         warnings: list[str] = []
 
-        with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
+        with ResearchConcurrencyGuard(
+            self._settings.MAX_CONCURRENT_RESEARCH_JOBS,
+            bypass=_internal_substep,
+        ):
             return self._execute_monte_carlo_locked(
                 session,
                 name=name,
                 loaded_run=loaded_run,
+                src_exp=src_exp,
                 pnls=pnls,
                 rets=rets,
                 cap_dec=cap_dec,
@@ -637,6 +975,7 @@ class RobustnessAnalysisService:
                 simulations=simulations,
                 random_seed=random_seed,
                 ruin_drawdown_threshold_pct=ruin_drawdown_threshold_pct,
+                drawdown_limit_pct=drawdown_limit_pct,
                 clean_mode=clean_mode,
                 block_size=block_size,
                 rng=rng,
@@ -651,6 +990,7 @@ class RobustnessAnalysisService:
         *,
         name: str,
         loaded_run: BacktestRunModel | None,
+        src_exp: ResearchExperimentModel | None,
         pnls: list[float],
         rets: list[float],
         cap_dec: Decimal,
@@ -659,6 +999,7 @@ class RobustnessAnalysisService:
         simulations: int,
         random_seed: int,
         ruin_drawdown_threshold_pct: Decimal,
+        drawdown_limit_pct: Decimal,
         clean_mode: str,
         block_size: int,
         rng: np.random.Generator,
@@ -666,6 +1007,7 @@ class RobustnessAnalysisService:
         idempotency_key: str | None,
         request_id: str,
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
+        dd_limit_f = float(drawdown_limit_pct)
         trade_res: dict[str, object]
         if clean_mode in {"TRADES", "BOTH"}:
             if len(pnls) < MIN_MONTE_CARLO_TRADES:
@@ -695,6 +1037,7 @@ class RobustnessAnalysisService:
                 chunk_sz = 500
                 ret_chunks: list[np.ndarray] = []
                 dd_chunks: list[np.ndarray] = []
+                first_paths_t: np.ndarray | None = None
                 ruin_cnt = 0
                 for start_i in range(0, simulations, chunk_sz):
                     cur_draws = min(chunk_sz, simulations - start_i)
@@ -702,6 +1045,8 @@ class RobustnessAnalysisService:
                         arr, num_draws=cur_draws, block_size=block_size, rng=rng
                     )
                     paths = cap_f + np.cumsum(sampled, axis=1)
+                    if first_paths_t is None:
+                        first_paths_t = paths
                     r_ch, d_ch, rp_ch = _compute_path_drawdowns_and_ruin(paths, cap_f, ruin_floor)
                     ret_chunks.append(r_ch)
                     dd_chunks.append(d_ch)
@@ -709,6 +1054,7 @@ class RobustnessAnalysisService:
                 ret_dist = np.concatenate(ret_chunks)
                 dd_dist = np.concatenate(dd_chunks)
                 ruin_p = float(ruin_cnt) / float(simulations)
+                tail_t = _compute_tail_risk_summary(ret_dist, dd_dist, dd_limit_f)
                 trade_res = {
                     "status": "COMPUTED",
                     "sample_size": len(pnls),
@@ -721,6 +1067,8 @@ class RobustnessAnalysisService:
                     "probability_positive_return": format_decimal(
                         round_money(Decimal(str(float(np.mean(ret_dist > 0.0)))))
                     ),
+                    "tail_risk": tail_t,
+                    "equity_fan_series": _compute_equity_fan(first_paths_t, cap_f),
                 }
         else:
             trade_res = {"status": "NOT_REQUESTED"}
@@ -754,6 +1102,7 @@ class RobustnessAnalysisService:
                 chunk_sz = 500
                 ret_chunks_r: list[np.ndarray] = []
                 dd_chunks_r: list[np.ndarray] = []
+                first_paths_r: np.ndarray | None = None
                 ruin_cnt_r = 0
                 for start_i in range(0, simulations, chunk_sz):
                     cur_draws = min(chunk_sz, simulations - start_i)
@@ -768,6 +1117,8 @@ class RobustnessAnalysisService:
                             "Return compounding overflowed finite float64 bounds under extreme "
                             "outliers."
                         )
+                    if first_paths_r is None:
+                        first_paths_r = paths_r
                     r_ch, d_ch, rp_ch = _compute_path_drawdowns_and_ruin(paths_r, cap_f, ruin_floor)
                     ret_chunks_r.append(r_ch)
                     dd_chunks_r.append(d_ch)
@@ -775,6 +1126,7 @@ class RobustnessAnalysisService:
                 ret_dist_r = np.concatenate(ret_chunks_r)
                 dd_dist_r = np.concatenate(dd_chunks_r)
                 ruin_p_r = float(ruin_cnt_r) / float(simulations)
+                tail_r = _compute_tail_risk_summary(ret_dist_r, dd_dist_r, dd_limit_f)
                 ret_res = {
                     "status": "COMPUTED",
                     "sample_size": len(rets),
@@ -787,6 +1139,8 @@ class RobustnessAnalysisService:
                     "probability_positive_return": format_decimal(
                         round_money(Decimal(str(float(np.mean(ret_dist_r > 0.0)))))
                     ),
+                    "tail_risk": tail_r,
+                    "equity_fan_series": _compute_equity_fan(first_paths_r, cap_f),
                 }
         else:
             ret_res = {"status": "NOT_REQUESTED"}
@@ -809,26 +1163,29 @@ class RobustnessAnalysisService:
             "random_seed": random_seed,
             "block_size": block_size,
             "ruin_drawdown_threshold_pct": format_decimal(ruin_drawdown_threshold_pct),
+            "drawdown_limit_pct": format_decimal(drawdown_limit_pct),
             "initial_capital": format_decimal(cap_dec),
             "resampling_method": resamp_desc,
             "trade_resampling_model": "FIXED_POSITION_ADDITIVE_PNL",
             "return_resampling_model": "GEOMETRIC_COMPOUNDED_RETURNS",
+            "source_experiment_id": str(src_exp.id) if src_exp else None,
             "disclaimer": (
                 "Monte Carlo distributions reflect historical sample resampling and do NOT "
                 "guarantee future returns or drawdown limits."
             ),
         }
         now_utc = datetime.now(UTC)
+        meta_src = loaded_run or src_exp
         exp = ResearchExperimentModel(
             experiment_type="ROBUSTNESS",
             name=name.strip(),
             status="COMPLETED",
-            strategy_id=loaded_run.strategy_id if loaded_run else None,
-            strategy_version=loaded_run.strategy_version if loaded_run else None,
-            dataset_id=loaded_run.dataset_id if loaded_run else None,
-            dataset_version=loaded_run.dataset_version if loaded_run else None,
-            dataset_checksum_sha256=loaded_run.dataset_checksum_sha256 if loaded_run else None,
-            timeframe=loaded_run.timeframe if loaded_run else None,
+            strategy_id=meta_src.strategy_id if meta_src else None,
+            strategy_version=meta_src.strategy_version if meta_src else None,
+            dataset_id=meta_src.dataset_id if meta_src else None,
+            dataset_version=meta_src.dataset_version if meta_src else None,
+            dataset_checksum_sha256=meta_src.dataset_checksum_sha256 if meta_src else None,
+            timeframe=meta_src.timeframe if meta_src else None,
             random_seed=random_seed,
             config_json={"analysis_type": "MONTE_CARLO", "resample_mode": clean_mode},
             assumptions_json=assumptions,
@@ -874,6 +1231,7 @@ class RobustnessAnalysisService:
         *,
         name: str,
         backtest_run_id: uuid.UUID | None = None,
+        source_experiment_id: uuid.UUID | None = None,
         trade_pnls: Sequence[Decimal] | None = None,
         bar_returns: Sequence[Decimal] | None = None,
         resamples: int = 1000,
@@ -911,8 +1269,11 @@ class RobustnessAnalysisService:
             raise DomainValidationError("confidence_level must be in (0.50, 1.00).")
 
         loaded_run: BacktestRunModel | None = None
+        src_exp: ResearchExperimentModel | None = None
         if backtest_run_id is not None:
             loaded_run, pnls, rets = self._load_backtest_series(session, backtest_run_id)
+        elif source_experiment_id is not None:
+            src_exp, pnls, rets, _ = self._load_wf_oos_series(session, source_experiment_id)
         else:
             pnls = [float(x) for x in (trade_pnls or ())]
             rets = [float(x) for x in (bar_returns or ())]
@@ -1107,18 +1468,22 @@ class RobustnessAnalysisService:
             ),
         }
         now_utc = datetime.now(UTC)
+        meta_src = loaded_run or src_exp
         exp = ResearchExperimentModel(
             experiment_type="ROBUSTNESS",
             name=name.strip(),
             status="COMPLETED",
-            strategy_id=loaded_run.strategy_id if loaded_run else None,
-            strategy_version=loaded_run.strategy_version if loaded_run else None,
-            dataset_id=loaded_run.dataset_id if loaded_run else None,
-            dataset_version=loaded_run.dataset_version if loaded_run else None,
-            dataset_checksum_sha256=loaded_run.dataset_checksum_sha256 if loaded_run else None,
-            timeframe=loaded_run.timeframe if loaded_run else None,
+            strategy_id=meta_src.strategy_id if meta_src else None,
+            strategy_version=meta_src.strategy_version if meta_src else None,
+            dataset_id=meta_src.dataset_id if meta_src else None,
+            dataset_version=meta_src.dataset_version if meta_src else None,
+            dataset_checksum_sha256=meta_src.dataset_checksum_sha256 if meta_src else None,
+            timeframe=meta_src.timeframe if meta_src else None,
             random_seed=random_seed,
-            config_json={"analysis_type": "BOOTSTRAP"},
+            config_json={
+                "analysis_type": "BOOTSTRAP",
+                "source_experiment_id": str(src_exp.id) if src_exp else None,
+            },
             assumptions_json=assumptions,
             summary_json={"confidence_intervals": intervals},
             warnings_json=warnings,
@@ -1155,7 +1520,11 @@ class RobustnessAnalysisService:
         base_params: dict[str, object],
         parameter_name: str,
         candidate_values: Sequence[int | Decimal | str],
+        secondary_parameter_name: str | None = None,
+        secondary_candidate_values: Sequence[int | Decimal | str] | None = None,
         objective: str = "NET_RETURN_PCT",
+        evaluation_scope: str = "FULL_DATASET",
+        train_val_ratio: Decimal = Decimal("0.75"),
         initial_capital: Decimal = Decimal("100000.00"),
         slippage_bps: Decimal = Decimal("5"),
         gap_policy: str = "REJECT_INCOMPLETE",
@@ -1163,8 +1532,9 @@ class RobustnessAnalysisService:
         corporate_actions: Sequence[CorporateActionSpec] = (),
         risk_config: BacktestRiskConfig | None = None,
         request_id: str = "sensitivity",
+        _internal_substep: bool = False,
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
-        """Evaluate local parameter sensitivity and flag fragile parameter regions."""
+        """Evaluate 1D or 2D parameter sensitivity, neighbor retention, plateaus, and peaks."""
         if (
             not candidate_values
             or len(candidate_values) > self._settings.MAX_OPTIMIZATION_TRIALS_CAP
@@ -1173,6 +1543,36 @@ class RobustnessAnalysisService:
                 f"candidate_values length must be in "
                 f"[1, {self._settings.MAX_OPTIMIZATION_TRIALS_CAP}]."
             )
+        clean_scope = evaluation_scope.strip().upper()
+        if clean_scope not in {"FULL_DATASET", "TRAIN_VAL_ONLY"}:
+            raise DomainValidationError(
+                "evaluation_scope must be 'FULL_DATASET' or 'TRAIN_VAL_ONLY'."
+            )
+        if train_val_ratio <= Decimal("0.10") or train_val_ratio > Decimal("1.00"):
+            raise DomainValidationError("train_val_ratio must be in (0.10, 1.00].")
+
+        sec_vals: list[int | Decimal | str] | None = None
+        if secondary_parameter_name is not None:
+            if secondary_parameter_name == parameter_name:
+                raise DomainValidationError(
+                    "secondary_parameter_name must differ from parameter_name."
+                )
+            if not secondary_candidate_values:
+                raise DomainValidationError(
+                    "secondary_candidate_values is required when secondary_parameter_name is set."
+                )
+            sec_vals = list(secondary_candidate_values)
+            total_cells = len(candidate_values) * len(sec_vals)
+            if total_cells > self._settings.MAX_OPTIMIZATION_TRIALS_CAP:
+                raise DomainValidationError(
+                    f"2D sensitivity grid ({total_cells} cells) exceeds cap "
+                    f"({self._settings.MAX_OPTIMIZATION_TRIALS_CAP})."
+                )
+        elif secondary_candidate_values:
+            raise DomainValidationError(
+                "secondary_parameter_name is required when secondary_candidate_values is supplied."
+            )
+
         clean_obj = objective.strip().upper()
         if clean_obj not in OBJECTIVE_METRICS:
             raise DomainValidationError(f"Unsupported objective '{objective}'.")
@@ -1190,66 +1590,98 @@ class RobustnessAnalysisService:
             raise DomainValidationError(
                 f"Parameter '{parameter_name}' is invalid for strategy '{strategy_id}'."
             )
+        if secondary_parameter_name is not None and secondary_parameter_name not in spec_names:
+            raise DomainValidationError(
+                f"Parameter '{secondary_parameter_name}' is invalid for strategy '{strategy_id}'."
+            )
 
         base_strat = StrategyRegistry.create(strategy_id, params=dict(base_params))
         base_strat.validate_compatibility(ctx.spec, ctx.dataset.timeframe)
         base_hash = canonical_params_hash(base_strat.params)
 
+        bars_eval = ctx.bars
+        if clean_scope == "TRAIN_VAL_ONLY":
+            cutoff = max(10, int(len(ctx.bars) * float(train_val_ratio)))
+            bars_eval = ctx.bars[:cutoff]
+
         points: list[dict[str, object]] = []
         valid_scores: list[Decimal] = []
         baseline_score: Decimal | None = None
+        baseline_coords: tuple[int, int] | None = None
+        grid_scores: dict[tuple[int, int], Decimal | None] = {}
+        grid_points: dict[tuple[int, int], dict[str, object]] = {}
 
-        with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
-            for val in candidate_values:
-                cand_params = dict(base_strat.params)
-                cand_params[parameter_name] = val
-                try:
-                    inst = StrategyRegistry.create(strategy_id, params=cand_params)
-                except DomainValidationError as exc:
-                    points.append(
-                        {
-                            "parameter_value": str(val),
+        y_vals_loop: list[int | Decimal | str | None] = (
+            list(sec_vals) if sec_vals is not None else [None]
+        )
+
+        with ResearchConcurrencyGuard(
+            self._settings.MAX_CONCURRENT_RESEARCH_JOBS,
+            bypass=_internal_substep,
+        ):
+            for x_idx, val_x in enumerate(candidate_values):
+                for y_idx, val_y in enumerate(y_vals_loop):
+                    cand_params = dict(base_strat.params)
+                    cand_params[parameter_name] = val_x
+                    if secondary_parameter_name is not None and val_y is not None:
+                        cand_params[secondary_parameter_name] = val_y
+                    try:
+                        inst = StrategyRegistry.create(strategy_id, params=cand_params)
+                    except DomainValidationError as exc:
+                        pt_err: dict[str, object] = {
+                            "parameter_value": str(val_x),
+                            "grid_index": [x_idx, y_idx],
                             "status": "INVALID_CONSTRAINT",
                             "reason": str(exc),
                             "score": None,
                         }
-                    )
-                    continue
+                        if secondary_parameter_name is not None and val_y is not None:
+                            pt_err["secondary_value"] = str(val_y)
+                        points.append(pt_err)
+                        grid_scores[(x_idx, y_idx)] = None
+                        grid_points[(x_idx, y_idx)] = pt_err
+                        continue
 
-                sim = self._engine.simulate_in_memory(
-                    spec=ctx.spec,
-                    timeframe=ctx.dataset.timeframe,
-                    bars=ctx.bars,
-                    fee_schedule=ctx.fee_schedule,
-                    session_minutes=ctx.session_minutes,
-                    strategy_id=strategy_id,
-                    strategy_params=inst.params,
-                    initial_capital=initial_capital,
-                    slippage_bps=slippage_bps,
-                    risk_config=risk_config,
-                    gap_policy=ctx.gap_policy,
-                    corporate_actions=ctx.corporate_actions,
-                    dataset_checksum_sha256=ctx.dataset.checksum_sha256,
-                    dataset_status=ctx.dataset.status,
-                )
-                score = extract_objective_score(sim.metrics, clean_obj)
-                if score is not None:
-                    valid_scores.append(score)
-                is_base = canonical_params_hash(inst.params) == base_hash
-                if is_base:
-                    baseline_score = score
-                points.append(
-                    {
+                    sim = self._engine.simulate_in_memory(
+                        spec=ctx.spec,
+                        timeframe=ctx.dataset.timeframe,
+                        bars=bars_eval,
+                        fee_schedule=ctx.fee_schedule,
+                        session_minutes=ctx.session_minutes,
+                        strategy_id=strategy_id,
+                        strategy_params=inst.params,
+                        initial_capital=initial_capital,
+                        slippage_bps=slippage_bps,
+                        risk_config=risk_config,
+                        gap_policy=ctx.gap_policy,
+                        corporate_actions=ctx.corporate_actions,
+                        dataset_checksum_sha256=ctx.dataset.checksum_sha256,
+                        dataset_status=ctx.dataset.status,
+                    )
+                    score = extract_objective_score(sim.metrics, clean_obj)
+                    if score is not None:
+                        valid_scores.append(score)
+                    is_base = canonical_params_hash(inst.params) == base_hash
+                    if is_base:
+                        baseline_score = score
+                        baseline_coords = (x_idx, y_idx)
+                    ser_m = serialize_metrics(sim.metrics)
+                    pt_ok: dict[str, object] = {
                         "parameter_value": str(inst.params[parameter_name]),
+                        "grid_index": [x_idx, y_idx],
                         "is_baseline": is_base,
                         "status": "COMPLETED",
                         "score": format_decimal(score) if score is not None else "Unavailable",
-                        "total_return_pct": serialize_metrics(sim.metrics).get("total_return_pct"),
-                        "sharpe_ratio": serialize_metrics(sim.metrics).get("sharpe_ratio"),
-                        "max_drawdown_pct": serialize_metrics(sim.metrics).get("max_drawdown_pct"),
+                        "total_return_pct": ser_m.get("total_return_pct"),
+                        "sharpe_ratio": ser_m.get("sharpe_ratio"),
+                        "max_drawdown_pct": ser_m.get("max_drawdown_pct"),
                         "trades_count": len(sim.trades),
                     }
-                )
+                    if secondary_parameter_name is not None and val_y is not None:
+                        pt_ok["secondary_value"] = str(inst.params[secondary_parameter_name])
+                    points.append(pt_ok)
+                    grid_scores[(x_idx, y_idx)] = score
+                    grid_points[(x_idx, y_idx)] = pt_ok
 
         if not valid_scores:
             raise DomainValidationError(
@@ -1262,7 +1694,132 @@ class RobustnessAnalysisService:
         positive_frac = Decimal(sum(1 for s in valid_scores if s > ZERO)) / Decimal(
             len(valid_scores)
         )
-        # Fragility detection: baseline outperforms neighbor mean by >2x or majority are <= 0
+
+        # True adjacent-neighbor comparison and isolated peak vs plateau classification
+        nx = len(candidate_values)
+        ny = len(y_vals_loop)
+        best_coord = max(
+            (c for c, s in grid_scores.items() if s is not None),
+            key=lambda c: grid_scores[c] or Decimal("-999999"),
+        )
+        best_score_val = grid_scores[best_coord] or ZERO
+        target_coord = baseline_coords if baseline_coords is not None else best_coord
+        target_score = grid_scores.get(target_coord)
+
+        def _adj_neighbor_scores(cx: int, cy: int) -> list[Decimal]:
+            out_n: list[Decimal] = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nb = (cx + dx, cy + dy)
+                    if 0 <= nb[0] < nx and 0 <= nb[1] < ny:
+                        sv = grid_scores.get(nb)
+                        if sv is not None:
+                            out_n.append(sv)
+            return out_n
+
+        plateau_threshold = max(ZERO, best_score_val * Decimal("0.70"))
+        plateau_coords: set[tuple[int, int]] = set()
+        for cx in range(nx):
+            for cy in range(ny):
+                sc = grid_scores.get((cx, cy))
+                pt_ref = grid_points[(cx, cy)]
+                nbs = _adj_neighbor_scores(cx, cy)
+                if sc is not None and nbs:
+                    nb_mean = round_money(sum(nbs, ZERO) / Decimal(len(nbs)))
+                    nb_min = min(nbs)
+                    pt_ref["neighbor_mean_score"] = format_decimal(nb_mean)
+                    pt_ref["neighbor_min_score"] = format_decimal(nb_min)
+                    if abs(sc) > ZERO:
+                        pt_ref["local_retention_ratio"] = format_decimal(
+                            round_money(nb_mean / abs(sc) if sc > ZERO else ZERO)
+                        )
+                        pt_ref["cliff_drop_pct"] = format_decimal(
+                            round_money(max(ZERO, ((sc - nb_min) / abs(sc)) * Decimal("100")))
+                        )
+                in_plateau = sc is not None and sc > ZERO and sc >= plateau_threshold
+                pt_ref["in_stable_plateau"] = in_plateau
+                if in_plateau:
+                    plateau_coords.add((cx, cy))
+
+        # Inspect connected plateau clusters (BFS) and immediate neighbor retention at best/base
+        visited: set[tuple[int, int]] = set()
+        stable_regions: list[dict[str, object]] = []
+        for coord in sorted(plateau_coords):
+            if coord in visited:
+                continue
+            comp: list[tuple[int, int]] = []
+            queue = [coord]
+            visited.add(coord)
+            while queue:
+                cur = queue.pop(0)
+                comp.append(cur)
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nxt = (cur[0] + dx, cur[1] + dy)
+                    if nxt in plateau_coords and nxt not in visited:
+                        visited.add(nxt)
+                        queue.append(nxt)
+            comp_scores: list[Decimal] = [
+                sc_v for c in comp if (sc_v := grid_scores.get(c)) is not None
+            ]
+            stable_regions.append(
+                {
+                    "cells_count": len(comp),
+                    "x_range": [
+                        str(candidate_values[min(c[0] for c in comp)]),
+                        str(candidate_values[max(c[0] for c in comp)]),
+                    ],
+                    "y_range": (
+                        [
+                            str(y_vals_loop[min(c[1] for c in comp)]),
+                            str(y_vals_loop[max(c[1] for c in comp)]),
+                        ]
+                        if secondary_parameter_name is not None
+                        else None
+                    ),
+                    "mean_score": format_decimal(
+                        round_money(sum(comp_scores, ZERO) / Decimal(len(comp_scores)))
+                    )
+                    if comp_scores
+                    else "Unavailable",
+                }
+            )
+
+        plateau_fraction = round_money(
+            Decimal(len(plateau_coords)) / Decimal(max(1, len(valid_scores)))
+        )
+        best_nbs = _adj_neighbor_scores(best_coord[0], best_coord[1])
+        best_nb_mean = (
+            round_money(sum(best_nbs, ZERO) / Decimal(len(best_nbs))) if best_nbs else None
+        )
+        best_local_retention = (
+            round_money(best_nb_mean / best_score_val)
+            if best_nb_mean is not None and best_score_val > ZERO
+            else None
+        )
+
+        target_nbs = _adj_neighbor_scores(target_coord[0], target_coord[1])
+        target_nb_mean = (
+            round_money(sum(target_nbs, ZERO) / Decimal(len(target_nbs))) if target_nbs else None
+        )
+
+        isolated_peak_detected = False
+        if best_score_val > ZERO and best_local_retention is not None:
+            if best_local_retention < Decimal("0.50"):
+                isolated_peak_detected = True
+        if (
+            target_score is not None
+            and target_nb_mean is not None
+            and target_score > ZERO
+            and (
+                (target_nb_mean > ZERO and target_score > target_nb_mean * Decimal("2"))
+                or target_nb_mean <= ZERO
+            )
+        ):
+            isolated_peak_detected = True
+
+        # Fragility detection: backward compatible + neighbor isolation
         fragile = False
         fragility_reasons: list[str] = []
         if positive_frac < Decimal("0.50"):
@@ -1279,30 +1836,107 @@ class RobustnessAnalysisService:
             fragility_reasons.append(
                 "Baseline score exceeds neighborhood mean by >2x (sharp peak fragility)."
             )
+        if isolated_peak_detected:
+            fragile = True
+            fragility_reasons.append(
+                "Isolated optimization peak detected: immediate parameter neighbors drop sharply."
+            )
         if baseline_score is not None and min_score < ZERO < baseline_score:
             fragility_reasons.append(
                 "At least one valid neighboring setting produced negative performance."
             )
 
+        if isolated_peak_detected:
+            plateau_classification = "ISOLATED_PEAK"
+        elif fragile:
+            plateau_classification = "FRAGILE_SLOPE"
+        elif plateau_fraction >= Decimal("0.50"):
+            plateau_classification = "BROAD_PLATEAU"
+        else:
+            plateau_classification = "MODERATE_REGION"
+
+        # Heatmap-ready 2D matrix representation (works for both 1D [ny=1] and 2D grids)
+        score_matrix: list[list[str | None]] = []
+        return_matrix: list[list[object]] = []
+        sharpe_matrix: list[list[object]] = []
+        drawdown_matrix: list[list[object]] = []
+        trades_matrix: list[list[int | None]] = []
+        plateau_mask: list[list[bool]] = []
+        for y_i in range(ny):
+            s_row: list[str | None] = []
+            r_row: list[object] = []
+            sh_row: list[object] = []
+            d_row: list[object] = []
+            t_row: list[int | None] = []
+            p_row: list[bool] = []
+            for x_i in range(nx):
+                pt_c = grid_points[(x_i, y_i)]
+                cell_score = pt_c.get("score")
+                s_row.append(str(cell_score) if cell_score is not None else None)
+                r_row.append(pt_c.get("total_return_pct"))
+                sh_row.append(pt_c.get("sharpe_ratio"))
+                d_row.append(pt_c.get("max_drawdown_pct"))
+                tr_c = pt_c.get("trades_count")
+                t_row.append(int(tr_c) if isinstance(tr_c, int) else None)
+                p_row.append(bool(pt_c.get("in_stable_plateau", False)))
+            score_matrix.append(s_row)
+            return_matrix.append(r_row)
+            sharpe_matrix.append(sh_row)
+            drawdown_matrix.append(d_row)
+            trades_matrix.append(t_row)
+            plateau_mask.append(p_row)
+
+        heatmap_payload = {
+            "x_param": parameter_name,
+            "y_param": secondary_parameter_name or "__single_axis__",
+            "x_values": [str(v) for v in candidate_values],
+            "y_values": [str(v) for v in y_vals_loop]
+            if secondary_parameter_name is not None
+            else [parameter_name],
+            "score_matrix": score_matrix,
+            "return_matrix": return_matrix,
+            "sharpe_matrix": sharpe_matrix,
+            "max_drawdown_matrix": drawdown_matrix,
+            "trades_matrix": trades_matrix,
+            "plateau_mask": plateau_mask,
+            "best_cell": [best_coord[0], best_coord[1]],
+        }
+
         assumptions = {
             "parameter_name": parameter_name,
+            "secondary_parameter_name": secondary_parameter_name,
             "objective": clean_obj,
+            "evaluation_scope": clean_scope,
+            "bars_evaluated": len(bars_eval),
             "gap_policy": ctx.gap_policy,
             "slippage_bps": format_decimal(slippage_bps),
             "fee_schedule_id": ctx.fee_schedule.schedule_id,
         }
         summary = {
             "baseline_params": serialize_json_value(base_strat.params),
+            "is_2d_grid": secondary_parameter_name is not None,
             "valid_points_count": len(valid_scores),
             "baseline_score": format_decimal(baseline_score)
             if baseline_score is not None
+            else "Unavailable",
+            "best_score": format_decimal(best_score_val),
+            "best_neighbor_mean_score": format_decimal(best_nb_mean)
+            if best_nb_mean is not None
+            else "Unavailable",
+            "best_local_retention_ratio": format_decimal(best_local_retention)
+            if best_local_retention is not None
             else "Unavailable",
             "neighborhood_mean_score": format_decimal(mean_score),
             "neighborhood_min_score": format_decimal(min_score),
             "neighborhood_max_score": format_decimal(max_score),
             "positive_fraction": format_decimal(round_money(positive_frac)),
+            "plateau_fraction": format_decimal(plateau_fraction),
+            "plateau_classification": plateau_classification,
+            "isolated_peak_detected": isolated_peak_detected,
+            "stable_regions": stable_regions,
             "fragile": fragile,
             "fragility_reasons": fragility_reasons,
+            "heatmap": heatmap_payload,
             "points": points,
         }
         now_utc = datetime.now(UTC)
@@ -1316,7 +1950,12 @@ class RobustnessAnalysisService:
             dataset_version=ctx.dataset.version,
             dataset_checksum_sha256=ctx.dataset.checksum_sha256,
             timeframe=ctx.dataset.timeframe,
-            config_json={"analysis_type": "SENSITIVITY", "parameter_name": parameter_name},
+            config_json={
+                "analysis_type": "SENSITIVITY",
+                "parameter_name": parameter_name,
+                "secondary_parameter_name": secondary_parameter_name,
+                "evaluation_scope": clean_scope,
+            },
             assumptions_json=assumptions,
             summary_json=summary,
             warnings_json=fragility_reasons,
@@ -1353,9 +1992,11 @@ class RobustnessAnalysisService:
         out_of_sample_return_pct: Decimal | None = None,
         trial_return_matrix: Sequence[Sequence[Decimal]] | None = None,
         cscv_partitions: int | None = None,
+        trade_pnls: Sequence[Decimal] | None = None,
+        strategy_params_count: int | None = None,
         request_id: str = "overfitting-diagnostics",
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
-        """Compute IS/OOS performance decay, parameter instability, DSR, and CSCV PBO."""
+        """Compute IS/OOS decay, profit concentration, multiple-testing, DSR, and CSCV PBO."""
         is_ret = in_sample_return_pct
         oos_ret = out_of_sample_return_pct
         param_stability: Decimal | None = None
@@ -1366,6 +2007,13 @@ class RobustnessAnalysisService:
         warnings: list[str] = []
 
         trials_sharpes: list[float] = []
+        is_sharpe_dec: Decimal | None = None
+        oos_sharpe_dec: Decimal | None = None
+        is_dd_dec: Decimal | None = None
+        oos_dd_dec: Decimal | None = None
+        selection_bias_pct: Decimal | None = None
+        wf_oos_pnls: list[float] = []
+        wf_oos_rets: list[float] = []
         periods_per_year: float | None = 252.0
         annualization_basis = "daily_equivalent_default"
         pbo_matrix: np.ndarray | None = None
@@ -1413,14 +2061,47 @@ class RobustnessAnalysisService:
                     Decimal(str(w.val_metrics_json["total_return_pct"]))
                     for w in windows
                     if w.val_metrics_json.get("total_return_pct") is not None
+                    and str(w.val_metrics_json.get("total_return_pct")) != "Unavailable"
                 ]
                 oos_rets = [
                     w.oos_net_return_pct for w in windows if w.oos_net_return_pct is not None
+                ]
+                val_shs = [
+                    Decimal(str(w.val_metrics_json["sharpe_ratio"]))
+                    for w in windows
+                    if w.val_metrics_json.get("sharpe_ratio") is not None
+                    and str(w.val_metrics_json.get("sharpe_ratio")) != "Unavailable"
+                ]
+                oos_shs = [
+                    Decimal(str(w.oos_metrics_json["sharpe_ratio"]))
+                    for w in windows
+                    if w.oos_metrics_json.get("sharpe_ratio") is not None
+                    and str(w.oos_metrics_json.get("sharpe_ratio")) != "Unavailable"
+                ]
+                val_dds = [
+                    Decimal(str(w.val_metrics_json["max_drawdown_pct"]))
+                    for w in windows
+                    if w.val_metrics_json.get("max_drawdown_pct") is not None
+                    and str(w.val_metrics_json.get("max_drawdown_pct")) != "Unavailable"
+                ]
+                oos_dds = [
+                    Decimal(str(w.oos_metrics_json["max_drawdown_pct"]))
+                    for w in windows
+                    if w.oos_metrics_json.get("max_drawdown_pct") is not None
+                    and str(w.oos_metrics_json.get("max_drawdown_pct")) != "Unavailable"
                 ]
                 if val_rets:
                     is_ret = round_money(sum(val_rets, ZERO) / Decimal(len(val_rets)))
                 if oos_rets:
                     oos_ret = round_money(sum(oos_rets, ZERO) / Decimal(len(oos_rets)))
+                if val_shs:
+                    is_sharpe_dec = round_money(sum(val_shs, ZERO) / Decimal(len(val_shs)))
+                if oos_shs:
+                    oos_sharpe_dec = round_money(sum(oos_shs, ZERO) / Decimal(len(oos_shs)))
+                if val_dds:
+                    is_dd_dec = round_money(sum(val_dds, ZERO) / Decimal(len(val_dds)))
+                if oos_dds:
+                    oos_dd_dec = round_money(sum(oos_dds, ZERO) / Decimal(len(oos_dds)))
                 hashes = {canonical_params_hash(w.selected_params_json) for w in windows}
                 if len(windows) > 1:
                     param_stability = round_money(
@@ -1431,6 +2112,13 @@ class RobustnessAnalysisService:
                 cand_cnt = src_exp.config_json.get("candidate_count")
                 if isinstance(cand_cnt, int) and cand_cnt > effective_trials:
                     effective_trials = cand_cnt
+                src_sum = dict(src_exp.summary_json or {})
+                raw_st_pnls = src_sum.get("oos_stitched_trade_pnls")
+                if isinstance(raw_st_pnls, list):
+                    wf_oos_pnls = [float(str(x)) for x in raw_st_pnls]
+                raw_st_rets = src_sum.get("oos_stitched_bar_returns")
+                if isinstance(raw_st_rets, list):
+                    wf_oos_rets = [float(str(x)) for x in raw_st_rets]
             elif src_exp.experiment_type == "OPTIMIZATION":
                 trials = list(
                     session.execute(
@@ -1442,16 +2130,28 @@ class RobustnessAnalysisService:
                     .all()
                 )
                 effective_trials = max(effective_trials, len(trials))
+                trial_val_rets: list[Decimal] = []
                 for t in trials:
                     if t.val_metrics_json:
                         raw_sr = t.val_metrics_json.get("sharpe_ratio")
                         if raw_sr is not None and str(raw_sr).strip() != "Unavailable":
                             trials_sharpes.append(float(str(raw_sr)))
+                        raw_tr = t.val_metrics_json.get("total_return_pct")
+                        if raw_tr is not None and str(raw_tr).strip() != "Unavailable":
+                            trial_val_rets.append(Decimal(str(raw_tr)))
                 sel = next((t for t in trials if t.is_selected), None)
                 if sel and sel.val_metrics_json:
                     raw_val_ret = sel.val_metrics_json.get("total_return_pct")
                     if raw_val_ret is not None and str(raw_val_ret).strip() != "Unavailable":
                         is_ret = Decimal(str(raw_val_ret))
+                        if trial_val_rets:
+                            med_ret = Decimal(
+                                str(float(np.median([float(r) for r in trial_val_rets])))
+                            )
+                            selection_bias_pct = round_money(is_ret - med_ret)
+                    raw_vsh = sel.val_metrics_json.get("sharpe_ratio")
+                    if raw_vsh is not None and str(raw_vsh).strip() != "Unavailable":
+                        is_sharpe_dec = Decimal(str(raw_vsh))
                 final_oos = (src_exp.summary_json or {}).get("final_oos_evaluation")
                 if isinstance(final_oos, dict):
                     oos_m = final_oos.get("metrics")
@@ -1459,6 +2159,9 @@ class RobustnessAnalysisService:
                         raw_oos_ret = oos_m.get("total_return_pct")
                         if raw_oos_ret is not None and str(raw_oos_ret).strip() != "Unavailable":
                             oos_ret = Decimal(str(raw_oos_ret))
+                        raw_osh = oos_m.get("sharpe_ratio")
+                        if raw_osh is not None and str(raw_osh).strip() != "Unavailable":
+                            oos_sharpe_dec = Decimal(str(raw_osh))
                 if pbo_matrix is None and src_exp.dataset_id is not None and src_exp.strategy_id:
                     completed_trials = [t for t in trials if t.status == "COMPLETED"]
                     cfg = src_exp.config_json or {}
@@ -1596,6 +2299,9 @@ class RobustnessAnalysisService:
         src_dataset_ver: int | None = None
         src_dataset_checksum: str | None = None
         src_timeframe: str | None = None
+        conc_trade_pnls: list[float] = [float(x) for x in trade_pnls] if trade_pnls else []
+        conc_trade_ts: list[datetime] | None = None
+        conc_cap = 100_000.0
         if source_experiment_id is not None:
             src_exp_meta = session.get(ResearchExperimentModel, source_experiment_id)
             if src_exp_meta is not None:
@@ -1604,8 +2310,21 @@ class RobustnessAnalysisService:
                 src_dataset_checksum = src_exp_meta.dataset_checksum_sha256
                 src_timeframe = src_exp_meta.timeframe
         if backtest_run_id is not None:
-            loaded_run, _, bar_rets = self._load_backtest_series(session, backtest_run_id)
+            loaded_run, bt_pnls, bar_rets = self._load_backtest_series(session, backtest_run_id)
             returns_arr = np.asarray(bar_rets, dtype=float)
+            if not conc_trade_pnls:
+                conc_trade_pnls = bt_pnls
+                conc_cap = float(loaded_run.initial_capital)
+                bt_trades = list(
+                    session.execute(
+                        select(BacktestTradeModel)
+                        .where(BacktestTradeModel.backtest_run_id == loaded_run.id)
+                        .order_by(BacktestTradeModel.exit_bar_index.asc())
+                    )
+                    .scalars()
+                    .all()
+                )
+                conc_trade_ts = [t.exit_timestamp for t in bt_trades]
             src_strategy = src_strategy or loaded_run.strategy_id
             src_strategy_ver = src_strategy_ver or loaded_run.strategy_version
             src_dataset = src_dataset or loaded_run.dataset_id
@@ -1624,6 +2343,21 @@ class RobustnessAnalysisService:
             else:
                 periods_per_year = None
                 annualization_basis = "UNAVAILABLE"
+        elif wf_oos_rets:
+            returns_arr = np.asarray(wf_oos_rets, dtype=float)
+            if not conc_trade_pnls and wf_oos_pnls:
+                conc_trade_pnls = wf_oos_pnls
+
+        free_params_cnt = strategy_params_count
+        if free_params_cnt is None and src_strategy is not None:
+            try:
+                free_params_cnt = max(
+                    1, len(StrategyRegistry.get_metadata(src_strategy).parameters)
+                )
+            except Exception:
+                free_params_cnt = 1
+        if free_params_cnt is None:
+            free_params_cnt = 1
 
         decay_pct: str = "Unavailable"
         overfitting_risk_flag = False
@@ -1642,6 +2376,26 @@ class RobustnessAnalysisService:
                 warnings.append(
                     f"Non-positive IS return ({format_decimal(round_money(is_ret))}%) deteriorated "
                     f"further out-of-sample ({format_decimal(round_money(oos_ret))}%)."
+                )
+
+        sharpe_decay_pct: str = "Unavailable"
+        if is_sharpe_dec is not None and oos_sharpe_dec is not None and is_sharpe_dec > ZERO:
+            sharpe_decay_val = round_money(
+                ((is_sharpe_dec - oos_sharpe_dec) / abs(is_sharpe_dec)) * Decimal("100")
+            )
+            sharpe_decay_pct = format_decimal(sharpe_decay_val)
+            if sharpe_decay_val > Decimal("50"):
+                overfitting_risk_flag = True
+                warnings.append(f"Sharpe ratio decayed by {sharpe_decay_pct}% out-of-sample.")
+
+        dd_expansion_ratio: str = "Unavailable"
+        if is_dd_dec is not None and oos_dd_dec is not None and is_dd_dec > ZERO:
+            dd_exp_val = round_money(oos_dd_dec / is_dd_dec)
+            dd_expansion_ratio = format_decimal(dd_exp_val)
+            if dd_exp_val > Decimal("2.0"):
+                overfitting_risk_flag = True
+                warnings.append(
+                    f"Out-of-sample drawdown expanded by {dd_expansion_ratio}x vs validation."
                 )
 
         if periods_per_year is None:
@@ -1710,6 +2464,47 @@ class RobustnessAnalysisService:
                 ),
             }
 
+        profit_conc = _compute_profit_concentration(
+            conc_trade_pnls,
+            trade_timestamps=conc_trade_ts,
+            initial_capital=conc_cap,
+        )
+        if profit_conc.get("profit_concentration_warning") is True:
+            overfitting_risk_flag = True
+            warnings.append(
+                "Profit concentration risk: performance depends heavily on top outlier trade(s)."
+            )
+
+        multi_test_rf = float(loaded_run.risk_free_rate) if loaded_run is not None else 0.0
+        multiple_testing = _compute_multiple_testing_diagnostics(
+            returns_arr,
+            num_trials=effective_trials,
+            periods_per_year=periods_per_year,
+            risk_free_rate=multi_test_rf,
+            trial_matrix=pbo_matrix,
+        )
+        if (
+            multiple_testing.get("status") == "COMPUTED"
+            and effective_trials > 1
+            and multiple_testing.get("passes_multiple_testing_5pct") is False
+        ):
+            warnings.append(
+                f"Observed Sharpe does not clear Bonferroni 5% multiple-testing cutoff "
+                f"(N_eff={multiple_testing.get('effective_independent_trials')})."
+            )
+
+        sample_diag = _compute_sample_size_diagnostics(
+            bars_count=len(returns_arr),
+            trades_count=len(conc_trade_pnls),
+            free_params_count=free_params_cnt,
+            effective_trials=effective_trials,
+        )
+        raw_sample_warnings = sample_diag.get("warnings")
+        if isinstance(raw_sample_warnings, list):
+            for sw in raw_sample_warnings:
+                if isinstance(sw, str):
+                    warnings.append(sw)
+
         sufficient = (
             dsr_report.get("status") == "COMPUTED"
             or pbo_report.get("status") == "COMPUTED"
@@ -1723,12 +2518,26 @@ class RobustnessAnalysisService:
             if oos_ret is not None
             else "Unavailable",
             "is_vs_oos_decay_pct": decay_pct,
+            "is_sharpe_ratio": format_decimal(round_money(is_sharpe_dec))
+            if is_sharpe_dec is not None
+            else "Unavailable",
+            "oos_sharpe_ratio": format_decimal(round_money(oos_sharpe_dec))
+            if oos_sharpe_dec is not None
+            else "Unavailable",
+            "sharpe_degradation_pct": sharpe_decay_pct,
+            "drawdown_expansion_ratio": dd_expansion_ratio,
+            "selection_bias_estimate_pct": format_decimal(selection_bias_pct)
+            if selection_bias_pct is not None
+            else "Unavailable",
             "parameter_stability_ratio": format_decimal(param_stability)
             if param_stability is not None
             else "Unavailable",
             "effective_trials_tested": effective_trials,
             "deflated_sharpe_analysis": dsr_report,
             "pbo_analysis": pbo_report,
+            "profit_concentration": profit_conc,
+            "multiple_testing_diagnostics": multiple_testing,
+            "sample_size_diagnostics": sample_diag,
             "overfitting_warning_triggered": overfitting_risk_flag,
         }
         assumptions: dict[str, object] = {

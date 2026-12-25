@@ -10,7 +10,9 @@ from backend.api.deps import AppSettings, DbSession, DbSessionFactory, RequestId
 from backend.api.v1.schemas import BacktestRiskConfigRequest, CorporateActionRequest
 from backend.api.v1.schemas_phase5 import (
     BootstrapRequest,
+    EvaluationComparisonRequest,
     ExecutionAnalysisRequest,
+    MarketRegimeRequest,
     MonteCarloRequest,
     MultiComparisonRequest,
     MultiComparisonResponse,
@@ -23,6 +25,9 @@ from backend.api.v1.schemas_phase5 import (
     ResearchExperimentResponse,
     RobustnessResponse,
     SensitivityRequest,
+    StrategyEvaluationReportPayload,
+    StrategyEvaluationRequest,
+    StrategyEvaluationResponse,
     WalkForwardRequest,
     WalkForwardRunResponse,
     WalkForwardWindowResponse,
@@ -31,9 +36,11 @@ from backend.backtesting.engine import BacktestingEngine, BacktestRiskConfig, Co
 from backend.core.exceptions import ResourceNotFoundError
 from backend.core.responses import ApiResponse, build_success_response
 from backend.research.comparison import MultiCriteriaComparisonService
+from backend.research.evaluation import StrategyEvaluationService
 from backend.research.execution_analysis import ExecutionAnalysisService
 from backend.research.optimizer import ParameterAxisSpec, StrategyOptimizationService
 from backend.research.portfolio_research import PortfolioResearchService, PortfolioSleeveSpec
+from backend.research.regime import MarketRegimeService
 from backend.research.robustness import RobustnessAnalysisService
 from backend.research.walk_forward import WalkForwardService
 from backend.storage.models.phase5_research import (
@@ -42,6 +49,7 @@ from backend.storage.models.phase5_research import (
     ResearchExperimentModel,
     RobustnessResultModel,
     StrategyComparisonRunModel,
+    StrategyEvaluationReportModel,
     WalkForwardWindowModel,
 )
 
@@ -116,6 +124,16 @@ def run_walk_forward(
         backtesting_engine=BacktestingEngine(settings=settings),
         settings=settings,
     )
+    wf_axes = [
+        ParameterAxisSpec(
+            name=a.name,
+            values=tuple(a.values),
+            min_value=a.min_value,
+            max_value=a.max_value,
+            step=a.step,
+        )
+        for a in body.axes
+    ]
     exp, windows = svc.run_walk_forward(
         db,
         name=body.name,
@@ -132,6 +150,9 @@ def run_walk_forward(
         initial_capital=body.initial_capital,
         base_params=body.base_params,
         candidate_params_list=body.candidate_params_list,
+        axes=wf_axes if wf_axes else None,
+        search_method=body.search_method,
+        max_trials=body.max_trials,
         selection_objective=body.selection_objective,
         slippage_bps=body.slippage_bps,
         volume_impact_bps=body.volume_impact_bps,
@@ -358,6 +379,11 @@ def get_research_experiment_detail(
         .scalars()
         .all()
     )
+    eval_rep = db.execute(
+        select(StrategyEvaluationReportModel).where(
+            StrategyEvaluationReportModel.experiment_id == exp.id
+        )
+    ).scalar_one_or_none()
 
     detail: dict[str, object] = {
         "experiment": _serialize_experiment(exp).model_dump(mode="json"),
@@ -424,6 +450,9 @@ def get_research_experiment_detail(
             }
             for c in comparisons
         ],
+        "evaluation_report": _serialize_evaluation_report(eval_rep).model_dump(mode="json")
+        if eval_rep is not None
+        else None,
     }
     return build_success_response(
         data=detail,
@@ -495,12 +524,14 @@ def run_monte_carlo(
         db,
         name=body.name,
         backtest_run_id=body.backtest_run_id,
+        source_experiment_id=body.source_experiment_id,
         trade_pnls=body.trade_pnls,
         bar_returns=body.bar_returns,
         initial_capital=body.initial_capital,
         simulations=body.simulations,
         random_seed=body.random_seed,
         ruin_drawdown_threshold_pct=body.ruin_drawdown_threshold_pct,
+        drawdown_limit_pct=body.drawdown_limit_pct,
         resample_mode=body.resample_mode,
         block_size=body.block_size,
         idempotency_key=body.idempotency_key,
@@ -535,12 +566,14 @@ def run_bootstrap(
         db,
         name=body.name,
         backtest_run_id=body.backtest_run_id,
+        source_experiment_id=body.source_experiment_id,
         trade_pnls=body.trade_pnls,
         bar_returns=body.bar_returns,
         resamples=body.resamples,
         confidence_level=body.confidence_level,
         block_size=body.block_size,
         random_seed=body.random_seed,
+        idempotency_key=body.idempotency_key,
         request_id=request_id,
     )
     db.commit()
@@ -579,7 +612,11 @@ def run_sensitivity(
         base_params=body.base_params,
         parameter_name=body.parameter_name,
         candidate_values=body.candidate_values,
+        secondary_parameter_name=body.secondary_parameter_name,
+        secondary_candidate_values=body.secondary_candidate_values,
         objective=body.objective,
+        evaluation_scope=body.evaluation_scope,
+        train_val_ratio=body.train_val_ratio,
         initial_capital=body.initial_capital,
         slippage_bps=body.slippage_bps,
         gap_policy=body.gap_policy,
@@ -623,6 +660,8 @@ def run_overfitting(
         out_of_sample_return_pct=body.out_of_sample_return_pct,
         trial_return_matrix=body.trial_return_matrix,
         cscv_partitions=body.cscv_partitions,
+        trade_pnls=body.trade_pnls,
+        strategy_params_count=body.strategy_params_count,
         request_id=request_id,
     )
     db.commit()
@@ -738,6 +777,253 @@ def run_execution_analysis(
     db.commit()
     return build_success_response(
         data=_serialize_experiment(exp),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+def _serialize_evaluation_report(
+    rep: StrategyEvaluationReportModel,
+) -> StrategyEvaluationReportPayload:
+    return StrategyEvaluationReportPayload(
+        id=rep.id,
+        experiment_id=rep.experiment_id,
+        baseline_backtest_run_id=rep.baseline_backtest_run_id,
+        walk_forward_experiment_id=rep.walk_forward_experiment_id,
+        monte_carlo_experiment_id=rep.monte_carlo_experiment_id,
+        bootstrap_experiment_id=rep.bootstrap_experiment_id,
+        sensitivity_experiment_id=rep.sensitivity_experiment_id,
+        overfitting_experiment_id=rep.overfitting_experiment_id,
+        regime_experiment_id=rep.regime_experiment_id,
+        execution_experiment_id=rep.execution_experiment_id,
+        strategy_id=rep.strategy_id,
+        strategy_version=rep.strategy_version,
+        dataset_id=rep.dataset_id,
+        dataset_version=rep.dataset_version,
+        dataset_checksum_sha256=rep.dataset_checksum_sha256,
+        timeframe=rep.timeframe,
+        random_seed=rep.random_seed,
+        start_timestamp=rep.start_timestamp,
+        end_timestamp=rep.end_timestamp,
+        robustness_classification=rep.robustness_classification,
+        reproducibility_hash_sha256=rep.reproducibility_hash_sha256,
+        report=dict(rep.report_json or {}),
+        assumptions=dict(rep.assumptions_json or {}),
+        warnings=list(rep.warnings_json or []),
+        created_at=rep.created_at,
+    )
+
+
+@router.post("/regime-analysis", response_model=ApiResponse[RobustnessResponse])
+def run_regime_analysis(
+    body: MarketRegimeRequest,
+    db: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[RobustnessResponse]:
+    """Run causal market regime attribution (Trending, Sideways, High/Low Volatility)."""
+    svc = MarketRegimeService(
+        backtesting_engine=BacktestingEngine(settings=settings),
+        settings=settings,
+    )
+    exp, rob = svc.analyze_regimes(
+        db,
+        name=body.name,
+        backtest_run_id=body.backtest_run_id,
+        dataset_id=body.dataset_id,
+        strategy_id=body.strategy_id,
+        strategy_params=body.strategy_params,
+        trend_window=body.trend_window,
+        vol_window=body.vol_window,
+        vol_lookback=body.vol_lookback,
+        adx_threshold=body.adx_threshold,
+        efficiency_threshold=body.efficiency_threshold,
+        initial_capital=body.initial_capital,
+        slippage_bps=body.slippage_bps,
+        gap_policy=body.gap_policy,
+        fee_schedule_code=body.fee_schedule_code,
+        corporate_actions=_to_corporate_actions(body.corporate_actions),
+        risk_config=_to_risk_config(body.risk_config),
+        request_id=request_id,
+    )
+    db.commit()
+    return build_success_response(
+        data=RobustnessResponse(
+            experiment=_serialize_experiment(exp),
+            robustness_id=rob.id,
+            analysis_type=rob.analysis_type,
+            sample_size=rob.sample_size,
+            sufficient_sample=rob.sufficient_sample,
+            assumptions=dict(rob.assumptions_json),
+            results=dict(rob.results_json),
+        ),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post("/evaluations", response_model=ApiResponse[StrategyEvaluationResponse])
+def run_strategy_evaluation(
+    body: StrategyEvaluationRequest,
+    response: Response,
+    db: DbSession,
+    session_factory: DbSessionFactory,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[StrategyEvaluationResponse]:
+    """Run unified Phase 7 strategy evaluation combining all research modules."""
+    svc = StrategyEvaluationService(
+        backtesting_engine=BacktestingEngine(settings=settings),
+        settings=settings,
+    )
+    axes = [
+        ParameterAxisSpec(
+            name=a.name,
+            values=tuple(a.values),
+            min_value=a.min_value,
+            max_value=a.max_value,
+            step=a.step,
+        )
+        for a in body.candidate_axes
+    ]
+    exp, rep = svc.run_evaluation(
+        db,
+        name=body.name,
+        dataset_id=body.dataset_id,
+        strategy_id=body.strategy_id,
+        strategy_params=body.strategy_params,
+        candidate_axes=axes,
+        candidate_params_list=body.candidate_params_list,
+        initial_capital=body.initial_capital,
+        slippage_bps=body.slippage_bps,
+        volume_impact_bps=body.volume_impact_bps,
+        spread_bps=body.spread_bps,
+        execution_delay_bars=body.execution_delay_bars,
+        max_participation_rate=body.max_participation_rate,
+        risk_config=_to_risk_config(body.risk_config),
+        gap_policy=body.gap_policy,
+        fee_schedule_code=body.fee_schedule_code,
+        corporate_actions=_to_corporate_actions(body.corporate_actions),
+        start_timestamp=body.start_timestamp,
+        end_timestamp=body.end_timestamp,
+        wf_window_mode=body.wf_window_mode,
+        wf_train_bars=body.wf_train_bars,
+        wf_val_bars=body.wf_val_bars,
+        wf_test_bars=body.wf_test_bars,
+        wf_step_bars=body.wf_step_bars,
+        wf_purge_bars=body.wf_purge_bars,
+        wf_embargo_bars=body.wf_embargo_bars,
+        wf_warmup_bars=body.wf_warmup_bars,
+        selection_objective=body.selection_objective,
+        mc_simulations=body.mc_simulations,
+        bootstrap_resamples=body.bootstrap_resamples,
+        block_size=body.block_size,
+        drawdown_limit_pct=body.drawdown_limit_pct,
+        ruin_drawdown_threshold_pct=body.ruin_drawdown_threshold_pct,
+        sensitivity_param=body.sensitivity_param,
+        sensitivity_values=body.sensitivity_values,
+        sensitivity_secondary_param=body.sensitivity_secondary_param,
+        sensitivity_secondary_values=body.sensitivity_secondary_values,
+        execution_slippage_grid=body.execution_slippage_grid,
+        execution_fee_multipliers=body.execution_fee_multipliers,
+        trend_window=body.trend_window,
+        vol_window=body.vol_window,
+        vol_lookback=body.vol_lookback,
+        random_seed=body.random_seed,
+        execution_mode=body.execution_mode,
+        session_factory=session_factory,
+        idempotency_key=body.idempotency_key,
+        request_id=request_id,
+    )
+    if exp.status == "PENDING" or body.execution_mode == "ASYNC":
+        response.status_code = 202
+    return build_success_response(
+        data=StrategyEvaluationResponse(
+            experiment=_serialize_experiment(exp),
+            evaluation=_serialize_evaluation_report(rep) if rep is not None else None,
+        ),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get(
+    "/evaluations",
+    response_model=ApiResponse[list[StrategyEvaluationReportPayload]],
+)
+def list_strategy_evaluations(
+    db: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    strategy_id: str | None = None,
+    classification: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ApiResponse[list[StrategyEvaluationReportPayload]]:
+    """List persisted unified Phase 7 strategy evaluation reports."""
+    stmt = select(StrategyEvaluationReportModel)
+    if strategy_id:
+        stmt = stmt.where(StrategyEvaluationReportModel.strategy_id == strategy_id.strip())
+    if classification:
+        stmt = stmt.where(
+            StrategyEvaluationReportModel.robustness_classification
+            == classification.strip().upper()
+        )
+    stmt = (
+        stmt.order_by(StrategyEvaluationReportModel.created_at.desc()).limit(limit).offset(offset)
+    )
+    rows = list(db.execute(stmt).scalars().all())
+    return build_success_response(
+        data=[_serialize_evaluation_report(r) for r in rows],
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get(
+    "/evaluations/{evaluation_id}",
+    response_model=ApiResponse[StrategyEvaluationResponse],
+)
+def get_strategy_evaluation_detail(
+    evaluation_id: uuid.UUID,
+    db: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[StrategyEvaluationResponse]:
+    """Fetch a persisted unified strategy evaluation report by report ID or experiment ID."""
+    rep = db.execute(
+        select(StrategyEvaluationReportModel).where(
+            (StrategyEvaluationReportModel.id == evaluation_id)
+            | (StrategyEvaluationReportModel.experiment_id == evaluation_id)
+        )
+    ).scalar_one_or_none()
+    if rep is None:
+        raise ResourceNotFoundError(f"Strategy evaluation '{evaluation_id}' not found.")
+    exp = db.get(ResearchExperimentModel, rep.experiment_id)
+    if exp is None:
+        raise ResourceNotFoundError(f"Experiment '{rep.experiment_id}' not found.")
+    return build_success_response(
+        data=StrategyEvaluationResponse(
+            experiment=_serialize_experiment(exp),
+            evaluation=_serialize_evaluation_report(rep),
+        ),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post("/evaluations/compare", response_model=ApiResponse[dict[str, object]])
+def compare_strategy_evaluations(
+    body: EvaluationComparisonRequest,
+    db: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[dict[str, object]]:
+    """Compare 2 to 10 unified strategy evaluation reports across assumptions and evidence."""
+    svc = StrategyEvaluationService(settings=settings)
+    result = svc.compare_evaluations(db, evaluation_ids=body.evaluation_ids)
+    return build_success_response(
+        data=result,
         request_id=request_id,
         version=settings.APP_VERSION,
     )

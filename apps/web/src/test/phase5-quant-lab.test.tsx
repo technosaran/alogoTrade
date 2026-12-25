@@ -44,8 +44,10 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
       );
 
     const createdExperiments: unknown[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const createdEvaluations: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
       if (url.includes("/report")) {
         return jsonOk({
           dataset: sampleDataset,
@@ -136,6 +138,139 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
           ],
         });
       }
+      if (url.includes("/research/regime-analysis")) {
+        return jsonOk({
+          experiment: {
+            id: "55555555-5555-5555-5555-555555555555",
+            experiment_type: "MARKET_REGIME",
+            name: "REGIME-RUN",
+            status: "COMPLETED",
+            strategy_id: "sma_crossover",
+            strategy_version: "1.0.0",
+            dataset_id: sampleDataset.id,
+            dataset_version: 1,
+            dataset_checksum_sha256: "abc123",
+            timeframe: "1d",
+            random_seed: null,
+            config: {},
+            assumptions: {},
+            summary: {},
+            warnings: [],
+            error_message: null,
+            cancel_requested: false,
+            progress_completed: 90,
+            progress_total: 90,
+            started_at: "2026-12-25T00:00:00Z",
+            completed_at: "2026-12-25T00:00:01Z",
+            created_at: "2026-12-25T00:00:00Z",
+          },
+          robustness_id: "66666666-6666-6666-6666-666666666666",
+          analysis_type: "MARKET_REGIME",
+          sample_size: 90,
+          sufficient_sample: true,
+          assumptions: {},
+          results: {
+            timestamp_safe_causal: true,
+            single_regime_dependency_warning: false,
+            dominant_profit_regime: null,
+            trend_regimes: {
+              TRENDING: {
+                regime: "TRENDING",
+                bars_count: 50,
+                time_share_pct: "55.56",
+                cumulative_return_pct: "6.40",
+                sharpe_ratio: "1.45",
+                max_drawdown_pct: "3.10",
+                trades_count: 5,
+                win_rate_pct: "60.00",
+                sufficient_sample: true,
+              },
+            },
+            volatility_regimes: {
+              LOW_VOLATILITY: {
+                regime: "LOW_VOLATILITY",
+                bars_count: 45,
+                time_share_pct: "50.00",
+                cumulative_return_pct: "4.10",
+                sharpe_ratio: "1.10",
+                max_drawdown_pct: "2.20",
+                trades_count: 4,
+                win_rate_pct: "75.00",
+                sufficient_sample: true,
+              },
+            },
+          },
+        });
+      }
+      if (url.endsWith("/research/evaluations") && method === "GET") {
+        return jsonOk(createdEvaluations);
+      }
+      if (url.endsWith("/research/evaluations") && method === "POST") {
+        const evPayload = {
+          experiment: {
+            id: "77777777-7777-7777-7777-777777777777",
+            experiment_type: "STRATEGY_EVALUATION",
+            name: "EVAL-sma_crossover",
+            status: "COMPLETED",
+            strategy_id: "sma_crossover",
+            strategy_version: "1.0.0",
+            dataset_id: sampleDataset.id,
+            dataset_version: 1,
+            dataset_checksum_sha256: "abc123",
+            timeframe: "1d",
+            random_seed: 42,
+            config: {},
+            assumptions: {},
+            summary: {},
+            warnings: [],
+            error_message: null,
+            cancel_requested: false,
+            progress_completed: 7,
+            progress_total: 7,
+            started_at: "2026-12-25T00:00:00Z",
+            completed_at: "2026-12-25T00:00:02Z",
+            created_at: "2026-12-25T00:00:00Z",
+          },
+          evaluation: {
+            id: "88888888-8888-8888-8888-888888888888",
+            experiment_id: "77777777-7777-7777-7777-777777777777",
+            baseline_backtest_run_id: "99999999-9999-9999-9999-999999999999",
+            walk_forward_experiment_id: null,
+            monte_carlo_experiment_id: null,
+            bootstrap_experiment_id: null,
+            sensitivity_experiment_id: null,
+            overfitting_experiment_id: null,
+            regime_experiment_id: null,
+            execution_experiment_id: null,
+            strategy_id: "sma_crossover",
+            strategy_version: "1.0.0",
+            dataset_id: sampleDataset.id,
+            dataset_version: 1,
+            dataset_checksum_sha256: "abc123",
+            timeframe: "1d",
+            random_seed: 42,
+            start_timestamp: "2026-01-02T09:15:00Z",
+            end_timestamp: "2026-05-15T09:15:00Z",
+            robustness_classification: "MODERATE_CAUTION",
+            reproducibility_hash_sha256: "deadbeef1234567890",
+            report: {
+              assessment_criteria: [
+                {
+                  criterion: "sample_sufficiency",
+                  status: "WARNING",
+                  observed: "trades=12, bars=90",
+                  basis: "Minimum 30 closed trades recommended.",
+                },
+              ],
+            },
+            assumptions: {},
+            warnings: ["Low closed trade count (12 < 30)."],
+            created_at: "2026-12-25T00:00:02Z",
+          },
+        };
+        createdEvaluations.push(evPayload.evaluation);
+        return jsonOk(evPayload);
+      }
       return jsonOk([]);
     });
 
@@ -157,6 +292,20 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
         screen.getByLabelText("Walk-Forward Validation vs Out-of-Sample Returns"),
       ).toBeInTheDocument();
       expect(screen.getByText(/4\.25%/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Market Regimes/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Run Market Regime Analysis/i }));
+    await waitFor(() => {
+      expect(screen.getByText("TRENDING")).toBeInTheDocument();
+      expect(screen.getByText("LOW_VOLATILITY")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Strategy Evaluation \(0\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Run Full Strategy Evaluation/i }));
+    await waitFor(() => {
+      expect(screen.getByText("sample_sufficiency")).toBeInTheDocument();
+      expect(screen.getByText(/Unified evaluation completed: MODERATE_CAUTION/)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("button", { name: /Experiments \(1\)/i }));

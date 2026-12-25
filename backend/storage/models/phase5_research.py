@@ -28,7 +28,8 @@ class ResearchExperimentModel(Base):
     __table_args__ = (
         CheckConstraint(
             "experiment_type IN ('WALK_FORWARD', 'OPTIMIZATION', 'ROBUSTNESS', "
-            "'EXECUTION_SENSITIVITY', 'PORTFOLIO_RESEARCH', 'MULTI_COMPARISON')",
+            "'EXECUTION_SENSITIVITY', 'PORTFOLIO_RESEARCH', 'MULTI_COMPARISON', "
+            "'MARKET_REGIME', 'STRATEGY_EVALUATION')",
             name="research_experiment_type_valid",
         ),
         CheckConstraint(
@@ -190,7 +191,8 @@ class RobustnessResultModel(Base):
     __tablename__ = "robustness_results"
     __table_args__ = (
         CheckConstraint(
-            "analysis_type IN ('MONTE_CARLO', 'BOOTSTRAP', 'SENSITIVITY', 'OVERFITTING')",
+            "analysis_type IN ('MONTE_CARLO', 'BOOTSTRAP', 'SENSITIVITY', 'OVERFITTING', "
+            "'MARKET_REGIME')",
             name="robustness_analysis_type_valid",
         ),
         CheckConstraint("sample_size >= 0", name="robustness_sample_size_non_negative"),
@@ -295,6 +297,107 @@ class StrategyComparisonRunModel(Base):
     warnings_json: Mapped[list[str]] = mapped_column(
         JSON_VARIANT_TYPE, nullable=False, default=list
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class StrategyEvaluationReportModel(Base):
+    """Consolidated Phase 7 unified strategy evaluation research report."""
+
+    __tablename__ = "strategy_evaluation_reports"
+    __table_args__ = (
+        CheckConstraint(
+            "robustness_classification IN ('ROBUST_EVIDENCE', 'MODERATE_CAUTION', "
+            "'FRAGILE_OVERFIT_RISK', 'INSUFFICIENT_EVIDENCE')",
+            name="strategy_evaluation_classification_valid",
+        ),
+        Index(
+            "ix_strategy_eval_reports_strategy_dataset",
+            "strategy_id",
+            "dataset_id",
+            "created_at",
+        ),
+        Index(
+            "ix_strategy_eval_reports_classification",
+            "robustness_classification",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    experiment_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    baseline_backtest_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("backtest_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    walk_forward_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    monte_carlo_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    bootstrap_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    sensitivity_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    overfitting_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    regime_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    execution_experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("research_experiments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    strategy_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    strategy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("historical_datasets.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    dataset_version: Mapped[int] = mapped_column(Integer(), nullable=False)
+    dataset_checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(16), nullable=False)
+    random_seed: Mapped[int] = mapped_column(Integer(), nullable=False)
+    start_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    end_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    robustness_classification: Mapped[str] = mapped_column(String(32), nullable=False)
+    report_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    assumptions_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    warnings_json: Mapped[list[str]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=list
+    )
+    reproducibility_hash_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

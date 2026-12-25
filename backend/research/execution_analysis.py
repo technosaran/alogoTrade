@@ -86,6 +86,7 @@ class ExecutionAnalysisService:
         corporate_actions: Sequence[CorporateActionSpec] = (),
         risk_config: BacktestRiskConfig | None = None,
         request_id: str = "execution-analysis",
+        _internal_substep: bool = False,
     ) -> ResearchExperimentModel:
         """Sweep execution friction assumptions and separate observed data from estimated costs."""
         total_scenarios = (
@@ -120,7 +121,10 @@ class ExecutionAnalysisService:
         gross_baseline_ret: Decimal | None = None
         baseline_by_delay: dict[int, Decimal | None] = {}
 
-        with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
+        with ResearchConcurrencyGuard(
+            self._settings.MAX_CONCURRENT_RESEARCH_JOBS,
+            bypass=_internal_substep,
+        ):
             # Compute explicit zero-friction reference per execution_delay_bars so friction cost
             # drag never silently conflates signal-timing delay return shifts with cost drag.
             zero_cost_fee = _scale_fee_schedule(ctx.fee_schedule, ZERO)

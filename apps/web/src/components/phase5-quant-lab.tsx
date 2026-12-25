@@ -22,12 +22,16 @@ import {
 } from "@/components/ui/card";
 import {
   CorrelationHeatmap,
+  MonteCarloFanChart,
+  ParameterSensitivityHeatmap,
   SensitivityBarChart,
   WalkForwardWindowChart,
 } from "@/components/research-charts";
 import {
   cancelResearchExperiment,
+  compareStrategyEvaluations,
   fetchResearchExperiments,
+  fetchStrategyEvaluations,
   recoverResearchExperiments,
   runBootstrapAnalysis,
   runExecutionSensitivity,
@@ -37,8 +41,11 @@ import {
   runParameterOptimization,
   runParameterSensitivity,
   runPortfolioResearch,
+  runRegimeAnalysis,
+  runStrategyEvaluation,
   runWalkForward,
   type BacktestRunItem,
+  type EvaluationComparisonResult,
   type HistoricalDatasetItem,
   type MultiComparisonResult,
   type OptimizationRunResult,
@@ -46,10 +53,18 @@ import {
   type ResearchExperimentItem,
   type RobustnessResultPayload,
   type StrategyDefinitionItem,
+  type StrategyEvaluationReportItem,
   type WalkForwardRunResult,
 } from "@/lib/research-api";
 
-type QuantLabTab = "walkforward" | "optimize" | "robustness" | "portfolio" | "experiments";
+type QuantLabTab =
+  | "walkforward"
+  | "optimize"
+  | "robustness"
+  | "regimes"
+  | "evaluation"
+  | "portfolio"
+  | "experiments";
 
 const JOB_STATUS_LABELS: Record<string, string> = {
   PENDING: "Accepted",
@@ -146,6 +161,9 @@ export function Phase5QuantLab({
   } | null>(null);
   const [sensParam, setSensParam] = React.useState("");
   const [sensValues, setSensValues] = React.useState("2,3,4,5,6");
+  const [sensParam2, setSensParam2] = React.useState("");
+  const [sensValues2, setSensValues2] = React.useState("");
+  const [ddLimitPct, setDdLimitPct] = React.useState("25");
   const [sensResultState, setSensResultState] = React.useState<{
     scope: string;
     data: RobustnessResultPayload;
@@ -154,6 +172,18 @@ export function Phase5QuantLab({
     scope: string;
     data: RobustnessResultPayload;
   } | null>(null);
+
+  // Market Regime & Unified Strategy Evaluation state (Phase 7)
+  const [regimeResultState, setRegimeResultState] = React.useState<{
+    scope: string;
+    data: RobustnessResultPayload;
+  } | null>(null);
+  const [evaluations, setEvaluations] = React.useState<StrategyEvaluationReportItem[]>([]);
+  const [selectedEvaluation, setSelectedEvaluation] =
+    React.useState<StrategyEvaluationReportItem | null>(null);
+  const [evalCompareIds, setEvalCompareIds] = React.useState<string[]>([]);
+  const [evalComparison, setEvalComparison] =
+    React.useState<EvaluationComparisonResult | null>(null);
 
   // Portfolio & Execution & Multi-Criteria state
   const [portMethod, setPortMethod] = React.useState<
@@ -189,6 +219,7 @@ export function Phase5QuantLab({
   const mcResult = mcResultState?.scope === runScopeKey ? mcResultState.data : null;
   const bootResult = bootResultState?.scope === runScopeKey ? bootResultState.data : null;
   const overfitResult = overfitResultState?.scope === overfitScopeKey ? overfitResultState.data : null;
+  const regimeResult = regimeResultState?.scope === `${runScopeKey}::${datasetScopeKey}` ? regimeResultState.data : null;
   const portResult = portResultState?.scope === `${compareScopeKey}::${portMethod}` ? portResultState.data : null;
   const multiCompResult = multiCompResultState?.scope === compareScopeKey ? multiCompResultState.data : null;
 
@@ -199,18 +230,30 @@ export function Phase5QuantLab({
   const effectiveSensParam = sensParam.trim() || defaultNumericParam;
 
   const refreshExperiments = React.useCallback(async () => {
-    const res = await fetchResearchExperiments();
-    if (res.ok && res.payload?.data) {
-      setExperiments(res.payload.data);
+    const [expRes, evalRes] = await Promise.all([
+      fetchResearchExperiments(),
+      fetchStrategyEvaluations(),
+    ]);
+    if (expRes.ok && expRes.payload?.data) {
+      setExperiments(expRes.payload.data);
+    }
+    if (evalRes.ok && evalRes.payload?.data) {
+      setEvaluations(evalRes.payload.data);
     }
   }, []);
 
   React.useEffect(() => {
     let active = true;
     void (async () => {
-      const res = await fetchResearchExperiments();
-      if (active && res.ok && res.payload?.data) {
-        setExperiments(res.payload.data);
+      const [expRes, evalRes] = await Promise.all([
+        fetchResearchExperiments(),
+        fetchStrategyEvaluations(),
+      ]);
+      if (active && expRes.ok && expRes.payload?.data) {
+        setExperiments(expRes.payload.data);
+      }
+      if (active && evalRes.ok && evalRes.payload?.data) {
+        setEvaluations(evalRes.payload.data);
       }
     })();
     return () => {
@@ -351,6 +394,7 @@ export function Phase5QuantLab({
       backtest_run_id: selectedRun.id,
       simulations: simsVal,
       random_seed: seedVal,
+      drawdown_limit_pct: ddLimitPct.trim() || "25",
       resample_mode: "BOTH",
     });
     if (res.ok && res.payload?.data) {
@@ -403,6 +447,11 @@ export function Phase5QuantLab({
       .map((s) => s.trim())
       .filter(Boolean)
       .map((v) => (/^-?\d+$/.test(v) ? Number.parseInt(v, 10) : v));
+    const vals2 = sensValues2
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((v) => (/^-?\d+$/.test(v) ? Number.parseInt(v, 10) : v));
     const res = await runParameterSensitivity({
       name: `SENS-${selectedStrategyId}-${effectiveSensParam}`,
       dataset_id: selectedDatasetId,
@@ -410,6 +459,8 @@ export function Phase5QuantLab({
       base_params: parsedParams(),
       parameter_name: effectiveSensParam,
       candidate_values: vals,
+      secondary_parameter_name: sensParam2.trim() || undefined,
+      secondary_candidate_values: sensParam2.trim() && vals2.length > 0 ? vals2 : undefined,
       gap_policy: gapPolicy,
     });
     if (res.ok && res.payload?.data) {
@@ -524,6 +575,96 @@ export function Phase5QuantLab({
     setBusy(false);
   }
 
+  async function handleRunRegimeAnalysis() {
+    if (!selectedRun && (!selectedDatasetId || !selectedStrategyId)) {
+      setLabError("Select a backtest run or dataset + strategy first.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const res = await runRegimeAnalysis({
+      name: `REGIME-${selectedStrategyId || "RUN"}`,
+      backtest_run_id: selectedRun?.id,
+      dataset_id: selectedRun ? undefined : selectedDatasetId,
+      strategy_id: selectedRun ? undefined : selectedStrategyId,
+      strategy_params: selectedRun ? undefined : parsedParams(),
+      gap_policy: gapPolicy,
+    });
+    if (res.ok && res.payload?.data) {
+      setRegimeResultState({ scope: `${runScopeKey}::${datasetScopeKey}`, data: res.payload.data });
+      setLabMessage("Causal market regime analysis completed.");
+      await refreshExperiments();
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Regime analysis failed.");
+    }
+    setBusy(false);
+  }
+
+  async function handleRunUnifiedEvaluation() {
+    if (!selectedDatasetId || !selectedStrategyId) {
+      setLabError("Select a historical dataset and strategy first.");
+      return;
+    }
+    const simsVal = parseIntStrict(mcSimulations, 500);
+    const seedVal = parseIntStrict(mcSeed, 42);
+    const vals = sensValues
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((v) => (/^-?\d+$/.test(v) ? Number.parseInt(v, 10) : v));
+    setBusy(true);
+    setLabError(null);
+    setLabMessage(null);
+    const res = await runStrategyEvaluation({
+      name: `EVAL-${selectedStrategyId}`,
+      dataset_id: selectedDatasetId,
+      strategy_id: selectedStrategyId,
+      strategy_params: parsedParams(),
+      wf_window_mode: wfMode,
+      mc_simulations: simsVal,
+      drawdown_limit_pct: ddLimitPct.trim() || "25",
+      sensitivity_param: effectiveSensParam,
+      sensitivity_values: vals.length > 0 ? vals : undefined,
+      random_seed: seedVal,
+      gap_policy: gapPolicy,
+      execution_mode: executionMode,
+    });
+    if (res.ok && res.payload?.data) {
+      if (res.payload.data.evaluation) {
+        setSelectedEvaluation(res.payload.data.evaluation);
+        setLabMessage(
+          `Unified evaluation completed: ${res.payload.data.evaluation.robustness_classification}`,
+        );
+      } else {
+        setLabMessage(
+          `Unified evaluation accepted (${formatJobStatus(res.payload.data.experiment.status)}).`,
+        );
+      }
+      await refreshExperiments();
+    } else {
+      setLabError(
+        res.payload?.error?.message ?? res.networkError ?? "Unified evaluation failed.",
+      );
+    }
+    setBusy(false);
+  }
+
+  async function handleCompareEvaluations() {
+    if (evalCompareIds.length < 2) {
+      setLabError("Select at least 2 strategy evaluation reports to compare.");
+      return;
+    }
+    setBusy(true);
+    setLabError(null);
+    const res = await compareStrategyEvaluations({ evaluation_ids: evalCompareIds });
+    if (res.ok && res.payload?.data) {
+      setEvalComparison(res.payload.data);
+    } else {
+      setLabError(res.payload?.error?.message ?? res.networkError ?? "Evaluation comparison failed.");
+    }
+    setBusy(false);
+  }
+
   async function handleRecoverExperiments() {
     setBusy(true);
     const res = await recoverResearchExperiments();
@@ -569,6 +710,8 @@ export function Phase5QuantLab({
                 ["walkforward", "Walk-Forward"],
                 ["optimize", "Optimization"],
                 ["robustness", "Robustness & Overfitting"],
+                ["regimes", "Market Regimes"],
+                ["evaluation", `Strategy Evaluation (${evaluations.length})`],
                 ["portfolio", "Portfolio, Costs & Ranking"],
                 ["experiments", `Experiments (${experiments.length})`],
               ] as Array<[QuantLabTab, string]>
@@ -881,24 +1024,30 @@ export function Phase5QuantLab({
           <div className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-4">
               <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">MC Simulations / Seed</span>
+                <span className="text-muted-foreground">MC Sims / Seed / DD Limit %</span>
                 <div className="flex gap-1">
                   <input
                     aria-label="Monte Carlo Simulations"
                     value={mcSimulations}
                     onChange={(e) => setMcSimulations(e.target.value)}
-                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
                   />
                   <input
                     aria-label="Monte Carlo Seed"
                     value={mcSeed}
                     onChange={(e) => setMcSeed(e.target.value)}
-                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Drawdown Limit %"
+                    value={ddLimitPct}
+                    onChange={(e) => setDdLimitPct(e.target.value)}
+                    className="w-1/3 rounded-md border border-border bg-background px-2 py-1 text-xs"
                   />
                 </div>
               </label>
               <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">Sensitivity Parameter &amp; Grid</span>
+                <span className="text-muted-foreground">Sensitivity Axis 1 &amp; Grid</span>
                 <div className="flex gap-1">
                   <input
                     aria-label="Sensitivity Parameter"
@@ -911,6 +1060,25 @@ export function Phase5QuantLab({
                     aria-label="Sensitivity Values"
                     value={sensValues}
                     onChange={(e) => setSensValues(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                </div>
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Optional 2D Axis 2 &amp; Values</span>
+                <div className="flex gap-1">
+                  <input
+                    aria-label="Secondary Sensitivity Parameter"
+                    placeholder="Optional 2D param"
+                    value={sensParam2}
+                    onChange={(e) => setSensParam2(e.target.value)}
+                    className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    aria-label="Secondary Sensitivity Values"
+                    placeholder="Optional values"
+                    value={sensValues2}
+                    onChange={(e) => setSensValues2(e.target.value)}
                     className="w-1/2 rounded-md border border-border bg-background px-2 py-1 text-xs"
                   />
                 </div>
@@ -946,10 +1114,28 @@ export function Phase5QuantLab({
             </div>
 
             {mcResult ? (
-              <div className="rounded-md border border-border p-3 text-xs">
+              <div className="space-y-2 rounded-md border border-border p-3 text-xs">
                 <p className="font-semibold">
                   Monte Carlo ({mcResult.sufficient_sample ? "Sufficient Sample" : "Insufficient Sample"})
                 </p>
+                {((mcResult.results.return_simulation as Record<string, unknown> | undefined)
+                  ?.equity_fan_series as
+                  | Array<{ step: number; p05: string; p25: string; p50: string; p75: string; p95: string }>
+                  | undefined) ? (
+                  <MonteCarloFanChart
+                    fan={
+                      (mcResult.results.return_simulation as Record<string, unknown>)
+                        .equity_fan_series as Array<{
+                        step: number;
+                        p05: string;
+                        p25: string;
+                        p50: string;
+                        p75: string;
+                        p95: string;
+                      }>
+                    }
+                  />
+                ) : null}
                 <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-muted-foreground">
                   {JSON.stringify(mcResult.results, null, 2)}
                 </pre>
@@ -969,8 +1155,24 @@ export function Phase5QuantLab({
               <div className="space-y-2 rounded-md border border-border p-3 text-xs">
                 <p className="flex items-center gap-1.5 font-semibold">
                   <Activity className="h-3.5 w-3.5" />
-                  Sensitivity Sweep | Fragile: {String(sensResult.results.fragile)}
+                  Sensitivity Sweep | Plateau:{" "}
+                  {String(sensResult.results.plateau_classification ?? "Unavailable")} | Isolated
+                  Peak: {String(sensResult.results.isolated_peak_detected ?? false)} | Fragile:{" "}
+                  {String(sensResult.results.fragile)}
                 </p>
+                <ParameterSensitivityHeatmap
+                  heatmap={
+                    (sensResult.results.heatmap as {
+                      x_param: string;
+                      y_param: string;
+                      x_values: string[];
+                      y_values: string[];
+                      score_matrix: Array<Array<string | null>>;
+                      plateau_mask?: boolean[][];
+                      best_cell?: [number, number];
+                    } | null) ?? null
+                  }
+                />
                 <SensitivityBarChart
                   parameterName={effectiveSensParam}
                   points={(
@@ -992,11 +1194,301 @@ export function Phase5QuantLab({
               <div className="rounded-md border border-border p-3 text-xs">
                 <p className="flex items-center gap-1.5 font-semibold">
                   <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
-                  Overfitting &amp; Deflated Sharpe Diagnostics
+                  Overfitting, Profit Concentration &amp; Multiple-Testing Diagnostics
                 </p>
                 <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-muted-foreground">
                   {JSON.stringify(overfitResult.results, null, 2)}
                 </pre>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* MARKET REGIMES TAB */}
+        {activeTab === "regimes" ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-muted-foreground">
+                Strictly causal market regime attribution (Trending vs Sideways, High vs Low
+                Volatility) using bars [0..t] only.
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy}
+                onClick={() => void handleRunRegimeAnalysis()}
+              >
+                Run Market Regime Analysis
+              </Button>
+            </div>
+            {regimeResult ? (
+              <div className="space-y-3">
+                <div className="rounded-md border border-border bg-muted/20 p-3 text-xs">
+                  Single-Regime Dependency Warning:{" "}
+                  <span className="font-mono font-semibold">
+                    {String(regimeResult.results.single_regime_dependency_warning ?? false)}
+                  </span>{" "}
+                  | Dominant Profit Regime:{" "}
+                  <span className="font-mono">
+                    {String(regimeResult.results.dominant_profit_regime ?? "None")}
+                  </span>{" "}
+                  | Timestamp-Safe Causal:{" "}
+                  <span className="font-mono">
+                    {String(regimeResult.results.timestamp_safe_causal ?? true)}
+                  </span>
+                </div>
+                {(
+                  [
+                    ["Trend Regimes", regimeResult.results.trend_regimes],
+                    ["Volatility Regimes", regimeResult.results.volatility_regimes],
+                  ] as Array<[string, Record<string, Record<string, unknown>> | undefined]>
+                ).map(([secTitle, secMap]) =>
+                  secMap ? (
+                    <div key={secTitle} className="overflow-x-auto">
+                      <p className="mb-1 text-xs font-semibold">{secTitle}</p>
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-border text-muted-foreground">
+                          <tr>
+                            <th className="py-1.5 pr-3">Regime</th>
+                            <th className="py-1.5 pr-3">Bars (%)</th>
+                            <th className="py-1.5 pr-3">Return %</th>
+                            <th className="py-1.5 pr-3">Sharpe</th>
+                            <th className="py-1.5 pr-3">Max DD %</th>
+                            <th className="py-1.5 pr-3">Trades / Win %</th>
+                            <th className="py-1.5">Sample</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.values(secMap).map((row) => (
+                            <tr
+                              key={String(row.regime)}
+                              className="border-b border-border/40 font-mono"
+                            >
+                              <td className="py-1.5 pr-3">{String(row.regime)}</td>
+                              <td className="py-1.5 pr-3">
+                                {String(row.bars_count)} ({String(row.time_share_pct)}%)
+                              </td>
+                              <td className="py-1.5 pr-3">
+                                {String(row.cumulative_return_pct)}
+                              </td>
+                              <td className="py-1.5 pr-3">{String(row.sharpe_ratio)}</td>
+                              <td className="py-1.5 pr-3">{String(row.max_drawdown_pct)}</td>
+                              <td className="py-1.5 pr-3">
+                                {String(row.trades_count)} / {String(row.win_rate_pct)}%
+                              </td>
+                              <td className="py-1.5">
+                                {row.sufficient_sample ? "Sufficient" : "Insufficient"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : null,
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Run causal market regime analysis against the selected backtest run or dataset to
+                inspect Trending vs Sideways and Volatility splits.
+              </p>
+            )}
+          </div>
+        ) : null}
+
+        {/* UNIFIED STRATEGY EVALUATION TAB */}
+        {activeTab === "evaluation" ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 p-3 text-xs">
+              <div>
+                <p className="font-semibold">
+                  Unified Strategy Evaluation Workflow (Research-Only, Non-Auto-Promoting)
+                </p>
+                <p className="text-muted-foreground">
+                  Executes deterministic backtest, walk-forward OOS, Monte Carlo tail risk,
+                  bootstrap CIs, parameter sensitivity, overfitting diagnostics, market regimes, and
+                  execution friction stress into one reproducible report.
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy || datasets.length === 0}
+                onClick={() => void handleRunUnifiedEvaluation()}
+              >
+                Run Full Strategy Evaluation
+              </Button>
+            </div>
+
+            {selectedEvaluation ? (
+              <div className="space-y-3 rounded-md border border-border p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold">
+                    Report: {selectedEvaluation.strategy_id} v{selectedEvaluation.strategy_version}{" "}
+                    | Classification:{" "}
+                    <span className="font-mono text-primary">
+                      {selectedEvaluation.robustness_classification}
+                    </span>
+                  </p>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    Hash: {selectedEvaluation.reproducibility_hash_sha256.slice(0, 16)}… | Seed:{" "}
+                    {selectedEvaluation.random_seed}
+                  </span>
+                </div>
+
+                {selectedEvaluation.warnings.length > 0 ? (
+                  <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[11px]">
+                    <p className="font-semibold">Warnings &amp; Limitations:</p>
+                    <ul className="list-disc pl-4">
+                      {selectedEvaluation.warnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+
+                {Array.isArray(selectedEvaluation.report.assessment_criteria) ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-border text-muted-foreground">
+                        <tr>
+                          <th className="py-1.5 pr-3">Criterion</th>
+                          <th className="py-1.5 pr-3">Status</th>
+                          <th className="py-1.5 pr-3">Observed Evidence</th>
+                          <th className="py-1.5">Documented Basis</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(
+                          selectedEvaluation.report.assessment_criteria as Array<{
+                            criterion: string;
+                            status: string;
+                            observed: string;
+                            basis: string;
+                          }>
+                        ).map((c) => (
+                          <tr key={c.criterion} className="border-b border-border/40">
+                            <td className="py-1.5 pr-3 font-mono">{c.criterion}</td>
+                            <td className="py-1.5 pr-3 font-mono font-semibold">{c.status}</td>
+                            <td className="py-1.5 pr-3 font-mono">{c.observed}</td>
+                            <td className="py-1.5 text-muted-foreground">{c.basis}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {evaluations.length > 0 ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold">Persisted Strategy Evaluations</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || evalCompareIds.length < 2}
+                    onClick={() => void handleCompareEvaluations()}
+                  >
+                    Compare Selected ({evalCompareIds.length})
+                  </Button>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border text-muted-foreground">
+                      <tr>
+                        <th className="py-1.5 pr-2">Cmp</th>
+                        <th className="py-1.5 pr-3">Strategy</th>
+                        <th className="py-1.5 pr-3">Classification</th>
+                        <th className="py-1.5 pr-3">Baseline Ret %</th>
+                        <th className="py-1.5 pr-3">WF OOS Ret %</th>
+                        <th className="py-1.5 pr-3">Hash</th>
+                        <th className="py-1.5">View</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {evaluations.map((ev) => {
+                        const checked = evalCompareIds.includes(ev.id);
+                        const repObj = ev.report as Record<string, Record<string, Record<string, unknown>>>;
+                        const btRet = repObj.baseline_backtest?.metrics?.total_return_pct ?? "—";
+                        const wfRet = repObj.walk_forward?.summary?.oos_compounded_return_pct ?? "—";
+                        return (
+                          <tr key={ev.id} className="border-b border-border/40 font-mono">
+                            <td className="py-1.5 pr-2">
+                              <input
+                                type="checkbox"
+                                aria-label={`Compare evaluation ${ev.id}`}
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setEvalCompareIds((prev) => [...prev, ev.id]);
+                                  } else {
+                                    setEvalCompareIds((prev) => prev.filter((x) => x !== ev.id));
+                                  }
+                                }}
+                              />
+                            </td>
+                            <td className="py-1.5 pr-3">
+                              {ev.strategy_id} v{ev.strategy_version}
+                            </td>
+                            <td className="py-1.5 pr-3">{ev.robustness_classification}</td>
+                            <td className="py-1.5 pr-3">{String(btRet)}</td>
+                            <td className="py-1.5 pr-3">{String(wfRet)}</td>
+                            <td className="py-1.5 pr-3">{ev.reproducibility_hash_sha256.slice(0, 10)}</td>
+                            <td className="py-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() => setSelectedEvaluation(ev)}
+                              >
+                                Inspect
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
+
+            {evalComparison ? (
+              <div className="space-y-2 rounded-md border border-border p-3 text-xs">
+                <p className="font-semibold">
+                  Evaluation Comparison (Assumptions Matched: {String(evalComparison.assumptions_matched)})
+                </p>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border text-muted-foreground">
+                      <tr>
+                        <th className="py-1 pr-3">Strategy</th>
+                        <th className="py-1 pr-3">Classification</th>
+                        <th className="py-1 pr-3">Base Ret %</th>
+                        <th className="py-1 pr-3">WF OOS %</th>
+                        <th className="py-1 pr-3">Plateau</th>
+                        <th className="py-1 pr-3">MC ES95 %</th>
+                        <th className="py-1">Regime Dep</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {evalComparison.evaluations.map((row) => (
+                        <tr key={row.evaluation_id} className="border-b border-border/40 font-mono">
+                          <td className="py-1 pr-3">{row.strategy_id}</td>
+                          <td className="py-1 pr-3">{row.robustness_classification}</td>
+                          <td className="py-1 pr-3">{row.baseline_return_pct}</td>
+                          <td className="py-1 pr-3">{row.wf_oos_return_pct}</td>
+                          <td className="py-1 pr-3">{row.plateau_classification}</td>
+                          <td className="py-1 pr-3">{row.mc_es95_return_pct}</td>
+                          <td className="py-1">{String(row.single_regime_dependency)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ) : null}
           </div>

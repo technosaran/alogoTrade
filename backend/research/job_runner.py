@@ -140,6 +140,7 @@ def create_or_get_pending_experiment(
     idempotency_key: str | None,
     request_id: str,
     audit_service: AuditService,
+    enforce_concurrency_limit: bool = True,
 ) -> tuple[uuid.UUID, bool]:
     """Durably commit an Accepted (PENDING) experiment atomically under a DB admission lock."""
     now_utc = datetime.now(UTC)
@@ -169,20 +170,24 @@ def create_or_get_pending_experiment(
                     )
                 return existing.id, True
 
-        active_count = int(
-            sess.execute(
-                select(func.count())
-                .select_from(ResearchExperimentModel)
-                .where(
-                    ResearchExperimentModel.status.in_(("PENDING", "RUNNING", "CANCEL_REQUESTED"))
-                )
-            ).scalar_one()
-        )
-        if active_count >= max_concurrent_jobs:
-            raise ConflictError(
-                f"Maximum concurrent research jobs ({max_concurrent_jobs}) active in storage. "
-                "Wait for an active run to finish, cancel one, or recover abandoned runs."
+        if enforce_concurrency_limit:
+            active_count = int(
+                sess.execute(
+                    select(func.count())
+                    .select_from(ResearchExperimentModel)
+                    .where(
+                        ResearchExperimentModel.status.in_(
+                            ("PENDING", "RUNNING", "CANCEL_REQUESTED")
+                        )
+                    )
+                ).scalar_one()
             )
+            if active_count >= max_concurrent_jobs:
+                raise ConflictError(
+                    f"Maximum concurrent research jobs ({max_concurrent_jobs}) active in "
+                    "storage. Wait for an active run to finish, cancel one, or recover "
+                    "abandoned runs."
+                )
 
         exp = ResearchExperimentModel(
             experiment_type=experiment_type,

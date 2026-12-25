@@ -40,6 +40,7 @@ from backend.research.job_runner import (
     transition_pending_to_running,
     unregister_active_worker,
 )
+from backend.research.optimizer import ParameterAxisSpec, generate_candidate_trials
 from backend.storage.models.phase5_research import ResearchExperimentModel, WalkForwardWindowModel
 from backend.strategies.registry import StrategyRegistry
 
@@ -165,6 +166,9 @@ class WalkForwardService:
         initial_capital: Decimal = Decimal("100000.00"),
         base_params: dict[str, object] | None = None,
         candidate_params_list: Sequence[dict[str, object]] | None = None,
+        axes: Sequence[ParameterAxisSpec] | None = None,
+        search_method: str = "GRID",
+        max_trials: int = 50,
         selection_objective: str = "BALANCED_SCORE",
         slippage_bps: Decimal = Decimal("5"),
         volume_impact_bps: Decimal = ZERO,
@@ -183,6 +187,7 @@ class WalkForwardService:
         session_factory: sessionmaker[Session] | None = None,
         idempotency_key: str | None = None,
         request_id: str = "walk-forward",
+        _internal_substep: bool = False,
     ) -> tuple[ResearchExperimentModel, list[WalkForwardWindowModel]]:
         """Run strict zero-leakage walk-forward validation with durable persistence."""
         clean_exec_mode = execution_mode.strip().upper()
@@ -208,8 +213,29 @@ class WalkForwardService:
             corporate_actions=corporate_actions,
         )
         strategy_meta = StrategyRegistry.get_metadata(strategy_id)
+        if candidate_params_list and axes:
+            raise DomainValidationError(
+                "Specify either candidate_params_list or axes for walk-forward, not both."
+            )
         candidates: list[dict[str, object]]
-        if candidate_params_list:
+        space_total = 0
+        pruned_candidates = 0
+        if axes:
+            eff_seed = random_seed if random_seed is not None else 42
+            candidates, space_total, pruned_candidates = generate_candidate_trials(
+                strategy_id=strategy_id,
+                axes=axes,
+                fixed_params=base_params,
+                search_method=search_method,
+                max_trials=max_trials,
+                system_trials_cap=self._settings.MAX_OPTIMIZATION_TRIALS_CAP,
+                random_seed=eff_seed,
+            )
+            for cand in candidates:
+                StrategyRegistry.create(strategy_id, params=cand).validate_compatibility(
+                    ctx.spec, ctx.timeframe
+                )
+        elif candidate_params_list:
             if len(candidate_params_list) > self._settings.MAX_OPTIMIZATION_TRIALS_CAP:
                 raise DomainValidationError(
                     f"candidate_params_list length ({len(candidate_params_list)}) exceeds "
@@ -220,12 +246,14 @@ class WalkForwardService:
                 inst = StrategyRegistry.create(strategy_id, params=dict(cand))
                 inst.validate_compatibility(ctx.spec, ctx.timeframe)
                 candidates.append(dict(inst.params))
+            space_total = len(candidates)
         else:
             inst = StrategyRegistry.create(
                 strategy_id, params=dict(base_params) if base_params else None
             )
             inst.validate_compatibility(ctx.spec, ctx.timeframe)
             candidates = [dict(inst.params)]
+            space_total = 1
 
         slices = build_walk_forward_slices(
             total_bars=len(ctx.bars),
@@ -305,6 +333,9 @@ class WalkForwardService:
             "name": name,
             "execution_mode": clean_exec_mode,
             "candidate_count": len(candidates),
+            "parameter_space_size": space_total,
+            "pruned_invalid_candidates": pruned_candidates,
+            "search_method": search_method.strip().upper() if axes else "EXPLICIT_CANDIDATES",
             "candidates": serialize_json_value(candidates),
             "initial_capital": format_decimal(initial_capital),
             "risk_config": (risk_config or BacktestRiskConfig()).to_json_dict(
@@ -332,6 +363,7 @@ class WalkForwardService:
             idempotency_key=idempotency_key,
             request_id=request_id,
             audit_service=self._audit,
+            enforce_concurrency_limit=not _internal_substep,
         )
 
         if already_existed:
@@ -358,10 +390,17 @@ class WalkForwardService:
             oos_compounded_equity = round_money(initial_capital)
             total_oos_trades = 0
             chosen_hashes: list[str] = []
+            train_returns: list[Decimal] = []
+            train_sharpes: list[Decimal] = []
             val_sharpes: list[Decimal] = []
             oos_sharpes: list[Decimal] = []
             val_returns: list[Decimal] = []
             oos_returns: list[Decimal] = []
+            oos_stitched_bar_returns: list[str] = []
+            oos_stitched_trade_pnls: list[str] = []
+            oos_stitched_equity_curve: list[dict[str, object]] = []
+            param_drift_events = 0
+            prev_cand_hash: str | None = None
             last_agg_oos_end: int | None = None
             excluded_overlap_bars = 0
             excluded_gap_bars = 0
@@ -371,7 +410,10 @@ class WalkForwardService:
             windows_persisted = 0
 
             try:
-                with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
+                with ResearchConcurrencyGuard(
+                    self._settings.MAX_CONCURRENT_RESEARCH_JOBS,
+                    bypass=_internal_substep,
+                ):
                     started = transition_pending_to_running(
                         factory=factory,
                         fallback_session=session,
@@ -537,6 +579,31 @@ class WalkForwardService:
 
                         if agg_sim is not None:
                             last_agg_oos_end = sl.oos_end
+                            seg_base_eq = oos_compounded_equity
+                            seg_pts = agg_sim.equity_points
+                            for pt_i in range(1, len(seg_pts)):
+                                prev_eq_f = float(seg_pts[pt_i - 1].equity)
+                                cur_eq_f = float(seg_pts[pt_i].equity)
+                                if prev_eq_f > 0.0:
+                                    b_ret = (cur_eq_f - prev_eq_f) / prev_eq_f
+                                    oos_stitched_bar_returns.append(f"{b_ret:.8f}")
+                                if len(oos_stitched_equity_curve) < 1000:
+                                    scaled_eq = round_money(
+                                        seg_base_eq * (seg_pts[pt_i].equity / initial_capital)
+                                    )
+                                    oos_stitched_equity_curve.append(
+                                        {
+                                            "timestamp": seg_pts[pt_i].bar_timestamp.isoformat(),
+                                            "equity": format_decimal(scaled_eq),
+                                            "window_index": sl.window_index,
+                                        }
+                                    )
+                            for tr in agg_sim.trades:
+                                scaled_pnl = round_money(
+                                    tr.net_pnl * (seg_base_eq / initial_capital)
+                                )
+                                oos_stitched_trade_pnls.append(format_decimal(scaled_pnl))
+
                             agg_ret_raw = agg_sim.metrics.get("total_return_pct")
                             if agg_ret_raw is not None:
                                 agg_ret_dec = Decimal(str(agg_ret_raw))
@@ -562,13 +629,23 @@ class WalkForwardService:
                                 }
                             )
 
+                        tr_ret_raw = best_train_metrics.get("total_return_pct")
+                        if tr_ret_raw is not None and str(tr_ret_raw) != "Unavailable":
+                            train_returns.append(Decimal(str(tr_ret_raw)))
+                        tr_sh_raw = best_train_metrics.get("sharpe_ratio")
+                        if tr_sh_raw is not None and str(tr_sh_raw) != "Unavailable":
+                            train_sharpes.append(Decimal(str(tr_sh_raw)))
                         val_ret_raw = best_val_metrics.get("total_return_pct")
-                        if val_ret_raw is not None:
+                        if val_ret_raw is not None and str(val_ret_raw) != "Unavailable":
                             val_returns.append(Decimal(str(val_ret_raw)))
                         val_sh_raw = best_val_metrics.get("sharpe_ratio")
-                        if val_sh_raw is not None:
+                        if val_sh_raw is not None and str(val_sh_raw) != "Unavailable":
                             val_sharpes.append(Decimal(str(val_sh_raw)))
-                        chosen_hashes.append(canonical_params_hash(best_cand))
+                        cur_hash = canonical_params_hash(best_cand)
+                        if prev_cand_hash is not None and cur_hash != prev_cand_hash:
+                            param_drift_events += 1
+                        prev_cand_hash = cur_hash
+                        chosen_hashes.append(cur_hash)
 
                         insufficient = (
                             len(oos_sim.trades) == 0 and oos_sim.metrics.get("sharpe_ratio") is None
@@ -613,6 +690,11 @@ class WalkForwardService:
                         ((oos_compounded_equity - initial_capital) / initial_capital)
                         * Decimal("100")
                     )
+                    mean_train_ret = (
+                        round_money(sum(train_returns, ZERO) / Decimal(len(train_returns)))
+                        if train_returns
+                        else None
+                    )
                     mean_val_ret = (
                         round_money(sum(val_returns, ZERO) / Decimal(len(val_returns)))
                         if val_returns
@@ -623,6 +705,11 @@ class WalkForwardService:
                         if oos_returns
                         else None
                     )
+                    mean_train_sh = (
+                        round_money(sum(train_sharpes, ZERO) / Decimal(len(train_sharpes)))
+                        if train_sharpes
+                        else None
+                    )
                     mean_val_sh = (
                         round_money(sum(val_sharpes, ZERO) / Decimal(len(val_sharpes)))
                         if val_sharpes
@@ -631,6 +718,33 @@ class WalkForwardService:
                     mean_oos_sh = (
                         round_money(sum(oos_sharpes, ZERO) / Decimal(len(oos_sharpes)))
                         if oos_sharpes
+                        else None
+                    )
+                    val_vs_oos_decay = (
+                        round_money(
+                            ((mean_val_ret - mean_oos_ret) / abs(mean_val_ret)) * Decimal("100")
+                        )
+                        if mean_val_ret is not None
+                        and mean_oos_ret is not None
+                        and mean_val_ret > ZERO
+                        else None
+                    )
+                    train_vs_oos_decay = (
+                        round_money(
+                            ((mean_train_ret - mean_oos_ret) / abs(mean_train_ret)) * Decimal("100")
+                        )
+                        if mean_train_ret is not None
+                        and mean_oos_ret is not None
+                        and mean_train_ret > ZERO
+                        else None
+                    )
+                    sharpe_degradation_pct = (
+                        round_money(
+                            ((mean_val_sh - mean_oos_sh) / abs(mean_val_sh)) * Decimal("100")
+                        )
+                        if mean_val_sh is not None
+                        and mean_oos_sh is not None
+                        and mean_val_sh > ZERO
                         else None
                     )
                     positive_oos_windows = sum(1 for r in oos_returns if r > ZERO)
@@ -658,11 +772,23 @@ class WalkForwardService:
                                 ),
                                 "oos_compounded_return_pct": format_decimal(compounded_ret_pct),
                                 "total_oos_trades": total_oos_trades,
+                                "mean_train_return_pct": format_decimal(mean_train_ret)
+                                if mean_train_ret is not None
+                                else "Unavailable",
                                 "mean_val_return_pct": format_decimal(mean_val_ret)
                                 if mean_val_ret is not None
                                 else "Unavailable",
                                 "mean_oos_return_pct": format_decimal(mean_oos_ret)
                                 if mean_oos_ret is not None
+                                else "Unavailable",
+                                "train_vs_oos_return_decay_pct": format_decimal(train_vs_oos_decay)
+                                if train_vs_oos_decay is not None
+                                else "Unavailable",
+                                "val_vs_oos_return_decay_pct": format_decimal(val_vs_oos_decay)
+                                if val_vs_oos_decay is not None
+                                else "Unavailable",
+                                "mean_train_sharpe": format_decimal(mean_train_sh)
+                                if mean_train_sh is not None
                                 else "Unavailable",
                                 "mean_val_sharpe": format_decimal(mean_val_sh)
                                 if mean_val_sh is not None
@@ -670,7 +796,11 @@ class WalkForwardService:
                                 "mean_oos_sharpe": format_decimal(mean_oos_sh)
                                 if mean_oos_sh is not None
                                 else "Unavailable",
+                                "sharpe_degradation_pct": format_decimal(sharpe_degradation_pct)
+                                if sharpe_degradation_pct is not None
+                                else "Unavailable",
                                 "unique_selected_param_sets": unique_param_sets,
+                                "parameter_drift_events": param_drift_events,
                                 "parameter_stability_ratio": format_decimal(param_stability_ratio),
                                 "step_vs_test_relationship": step_relation,
                                 "overlap_double_counting_prevented": True,
@@ -678,6 +808,9 @@ class WalkForwardService:
                                 "excluded_oos_gap_bars": excluded_gap_bars,
                                 "excluded_single_bar_segments": excluded_single_bar_segments,
                                 "included_oos_periods": included_oos_periods,
+                                "oos_stitched_bar_returns": oos_stitched_bar_returns[:5000],
+                                "oos_stitched_trade_pnls": oos_stitched_trade_pnls[:5000],
+                                "oos_stitched_equity_curve": oos_stitched_equity_curve,
                                 "selection_used_oos": False,
                             }
                             self._audit.record(

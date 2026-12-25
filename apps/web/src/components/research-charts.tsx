@@ -376,3 +376,152 @@ export function CorrelationHeatmap({
     </div>
   );
 }
+
+export function MonteCarloFanChart({
+  fan,
+  title = "Monte Carlo Equity Fan (p05 / p50 / p95)",
+}: {
+  fan: Array<{
+    step: number;
+    p05: string;
+    p25: string;
+    p50: string;
+    p75: string;
+    p95: string;
+  }>;
+  title?: string;
+}) {
+  if (fan.length < 2) {
+    return null;
+  }
+  const allVals = fan.flatMap((pt) => [Number(pt.p05), Number(pt.p50), Number(pt.p95)]);
+  const minVal = Math.min(...allVals);
+  const maxVal = Math.max(...allVals);
+  const p05Line = buildPolylinePath(
+    fan.map((pt) => Number(pt.p05)),
+    640,
+    180,
+    minVal,
+    maxVal,
+  );
+  const p50Line = buildPolylinePath(
+    fan.map((pt) => Number(pt.p50)),
+    640,
+    180,
+    minVal,
+    maxVal,
+  );
+  const p95Line = buildPolylinePath(
+    fan.map((pt) => Number(pt.p95)),
+    640,
+    180,
+    minVal,
+    maxVal,
+  );
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span>{title}</span>
+        <span className="flex items-center gap-3 font-mono text-[11px]">
+          <span className="text-rose-500">p05</span>
+          <span className="text-blue-500">p50</span>
+          <span className="text-emerald-500">p95</span>
+        </span>
+      </div>
+      <svg
+        viewBox="0 0 640 180"
+        role="img"
+        aria-label={title}
+        className="h-44 w-full rounded-md border border-border bg-muted/20"
+      >
+        <polyline fill="none" stroke="#f43f5e" strokeWidth="1.6" strokeDasharray="4,3" points={p05Line} />
+        <polyline fill="none" stroke="#3b82f6" strokeWidth="2.4" points={p50Line} />
+        <polyline fill="none" stroke="#10b981" strokeWidth="1.6" strokeDasharray="4,3" points={p95Line} />
+      </svg>
+    </div>
+  );
+}
+
+export function ParameterSensitivityHeatmap({
+  heatmap,
+}: {
+  heatmap: {
+    x_param: string;
+    y_param: string;
+    x_values: string[];
+    y_values: string[];
+    score_matrix: Array<Array<string | null>>;
+    plateau_mask?: boolean[][];
+    best_cell?: [number, number];
+  } | null;
+}) {
+  if (!heatmap || heatmap.x_values.length === 0 || heatmap.y_values.length === 0) {
+    return null;
+  }
+  const numericVals = heatmap.score_matrix
+    .flat()
+    .map((v) => (v !== null && v !== "Unavailable" ? Number(v) : NaN))
+    .filter((n) => Number.isFinite(n));
+  const maxAbs = Math.max(1, ...numericVals.map((n) => Math.abs(n)));
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full border-collapse text-xs">
+        <thead>
+          <tr>
+            <th className="border border-border p-1.5 text-left text-muted-foreground">
+              {heatmap.y_param === "__single_axis__"
+                ? heatmap.x_param
+                : `${heatmap.y_param} \\ ${heatmap.x_param}`}
+            </th>
+            {heatmap.x_values.map((xv) => (
+              <th key={xv} className="border border-border p-1.5 font-mono text-muted-foreground">
+                {xv}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {heatmap.y_values.map((yv, yi) => (
+            <tr key={yv}>
+              <td className="border border-border p-1.5 font-mono text-muted-foreground">
+                {heatmap.y_param === "__single_axis__" ? "Score" : yv}
+              </td>
+              {heatmap.x_values.map((xv, xi) => {
+                const raw = heatmap.score_matrix[yi]?.[xi] ?? null;
+                const num = raw !== null && raw !== "Unavailable" ? Number(raw) : NaN;
+                const inPlateau = Boolean(heatmap.plateau_mask?.[yi]?.[xi]);
+                const isBest =
+                  heatmap.best_cell?.[0] === xi && heatmap.best_cell?.[1] === yi;
+                const alpha = Number.isFinite(num)
+                  ? Math.min(0.45, (Math.abs(num) / maxAbs) * 0.45)
+                  : 0;
+                const bg = !Number.isFinite(num)
+                  ? "transparent"
+                  : num >= 0
+                    ? `rgba(16, 185, 129, ${alpha.toFixed(2)})`
+                    : `rgba(239, 68, 68, ${alpha.toFixed(2)})`;
+                return (
+                  <td
+                    key={`${xv}-${yv}`}
+                    className={`border p-1.5 text-center font-mono ${
+                      isBest
+                        ? "border-2 border-amber-500 font-bold"
+                        : inPlateau
+                          ? "border-emerald-500/60"
+                          : "border-border"
+                    }`}
+                    style={{ backgroundColor: bg }}
+                  >
+                    {raw ?? "—"}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}

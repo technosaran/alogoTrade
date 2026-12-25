@@ -41,12 +41,15 @@ _ACTIVE_RESEARCH_JOBS = 0
 class ResearchConcurrencyGuard:
     """Process-wide bounded concurrency guard for CPU-heavy Phase 5 research runs."""
 
-    def __init__(self, max_concurrent_jobs: int) -> None:
+    def __init__(self, max_concurrent_jobs: int, *, bypass: bool = False) -> None:
         self._max_concurrent_jobs = max_concurrent_jobs
+        self._bypass = bypass
         self._acquired = False
 
     def __enter__(self) -> "ResearchConcurrencyGuard":
         global _ACTIVE_RESEARCH_JOBS
+        if self._bypass:
+            return self
         with _ACTIVE_JOBS_LOCK:
             if _ACTIVE_RESEARCH_JOBS >= self._max_concurrent_jobs:
                 raise ConflictError(

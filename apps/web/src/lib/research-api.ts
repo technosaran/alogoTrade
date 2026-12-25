@@ -625,11 +625,14 @@ export function cancelResearchExperiment(
 
 export function runMonteCarloAnalysis(body: {
   name: string;
-  backtest_run_id: string;
+  backtest_run_id?: string;
+  source_experiment_id?: string;
   simulations?: number;
   random_seed?: number;
   ruin_drawdown_threshold_pct?: string;
+  drawdown_limit_pct?: string;
   resample_mode?: "TRADES" | "RETURNS" | "BOTH";
+  block_size?: number;
 }): Promise<BackendCheckResult<RobustnessResultPayload>> {
   return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/monte-carlo", {
     method: "POST",
@@ -639,9 +642,11 @@ export function runMonteCarloAnalysis(body: {
 
 export function runBootstrapAnalysis(body: {
   name: string;
-  backtest_run_id: string;
+  backtest_run_id?: string;
+  source_experiment_id?: string;
   resamples?: number;
   confidence_level?: string;
+  block_size?: number;
   random_seed?: number;
 }): Promise<BackendCheckResult<RobustnessResultPayload>> {
   return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/bootstrap", {
@@ -657,7 +662,10 @@ export function runParameterSensitivity(body: {
   base_params: Record<string, unknown>;
   parameter_name: string;
   candidate_values: Array<number | string>;
+  secondary_parameter_name?: string;
+  secondary_candidate_values?: Array<number | string>;
   objective?: string;
+  evaluation_scope?: "FULL_DATASET" | "TRAIN_VAL_ONLY";
   gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
 }): Promise<BackendCheckResult<RobustnessResultPayload>> {
   return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/sensitivity", {
@@ -673,6 +681,121 @@ export function runOverfittingDiagnostics(body: {
   num_trials_tested?: number;
 }): Promise<BackendCheckResult<RobustnessResultPayload>> {
   return requestEndpoint<RobustnessResultPayload>("/api/v1/research/robustness/overfitting", {
+    method: "POST",
+    body,
+  });
+}
+
+export function runRegimeAnalysis(body: {
+  name: string;
+  backtest_run_id?: string;
+  dataset_id?: string;
+  strategy_id?: string;
+  strategy_params?: Record<string, unknown>;
+  trend_window?: number;
+  vol_window?: number;
+  vol_lookback?: number;
+  gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+}): Promise<BackendCheckResult<RobustnessResultPayload>> {
+  return requestEndpoint<RobustnessResultPayload>("/api/v1/research/regime-analysis", {
+    method: "POST",
+    body,
+  });
+}
+
+export interface StrategyEvaluationReportItem {
+  id: string;
+  experiment_id: string;
+  baseline_backtest_run_id: string;
+  walk_forward_experiment_id: string | null;
+  monte_carlo_experiment_id: string | null;
+  bootstrap_experiment_id: string | null;
+  sensitivity_experiment_id: string | null;
+  overfitting_experiment_id: string | null;
+  regime_experiment_id: string | null;
+  execution_experiment_id: string | null;
+  strategy_id: string;
+  strategy_version: string;
+  dataset_id: string;
+  dataset_version: number;
+  dataset_checksum_sha256: string;
+  timeframe: string;
+  random_seed: number;
+  start_timestamp: string;
+  end_timestamp: string;
+  robustness_classification: string;
+  reproducibility_hash_sha256: string;
+  report: Record<string, unknown>;
+  assumptions: Record<string, unknown>;
+  warnings: string[];
+  created_at: string;
+}
+
+export interface StrategyEvaluationResult {
+  experiment: ResearchExperimentItem;
+  evaluation: StrategyEvaluationReportItem | null;
+}
+
+export interface EvaluationComparisonItem {
+  evaluation_id: string;
+  experiment_id: string;
+  strategy_id: string;
+  strategy_version: string;
+  dataset_id: string;
+  timeframe: string;
+  robustness_classification: string;
+  reproducibility_hash_sha256: string;
+  baseline_return_pct: string;
+  baseline_sharpe: string;
+  baseline_max_drawdown_pct: string;
+  wf_oos_return_pct: string;
+  wf_parameter_stability: string;
+  plateau_classification: string;
+  isolated_peak_detected: boolean;
+  overfitting_warning: boolean;
+  mc_es95_return_pct: string;
+  single_regime_dependency: boolean;
+  created_at: string;
+}
+
+export interface EvaluationComparisonResult {
+  assumptions_matched: boolean;
+  warnings: string[];
+  evaluations: EvaluationComparisonItem[];
+}
+
+export function fetchStrategyEvaluations(): Promise<
+  BackendCheckResult<StrategyEvaluationReportItem[]>
+> {
+  return requestEndpoint<StrategyEvaluationReportItem[]>("/api/v1/research/evaluations");
+}
+
+export function runStrategyEvaluation(body: {
+  name: string;
+  dataset_id: string;
+  strategy_id: string;
+  strategy_params?: Record<string, unknown>;
+  wf_window_mode?: "ROLLING" | "EXPANDING";
+  mc_simulations?: number;
+  drawdown_limit_pct?: string;
+  sensitivity_param?: string;
+  sensitivity_values?: Array<number | string>;
+  sensitivity_secondary_param?: string;
+  sensitivity_secondary_values?: Array<number | string>;
+  random_seed?: number;
+  gap_policy?: "REJECT_INCOMPLETE" | "ALLOW_GAPS_EXPLICIT";
+  execution_mode?: "SYNC" | "ASYNC";
+}): Promise<BackendCheckResult<StrategyEvaluationResult>> {
+  return requestEndpoint<StrategyEvaluationResult>("/api/v1/research/evaluations", {
+    method: "POST",
+    body,
+  });
+}
+
+export function compareStrategyEvaluations(body: {
+  evaluation_ids: string[];
+}): Promise<BackendCheckResult<EvaluationComparisonResult>> {
+  return requestEndpoint<EvaluationComparisonResult>("/api/v1/research/evaluations/compare", {
     method: "POST",
     body,
   });
