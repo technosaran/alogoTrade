@@ -2,14 +2,16 @@
 
 from collections.abc import Callable
 from datetime import date, time
+import re
 import urllib.request
 
 from backend.core.domain import InstrumentSpec, MarketBarMetadata
-from backend.core.exceptions import DependencyUnavailableError
+from backend.core.exceptions import DependencyUnavailableError, DomainValidationError
 from backend.market_data.providers import ProviderIngestionBatch
 from backend.market_data.providers.csv_provider import CsvMarketDataProvider
 
 HttpFetcher = Callable[[str, float], str]
+_STOOQ_SYMBOL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 
 
 def _default_http_get(url: str, timeout_seconds: float) -> str:
@@ -52,6 +54,10 @@ class StooqEodProvider:
     ) -> ProviderIngestionBatch:
         """Fetch free EOD bars from Stooq CSV endpoint and attach explicit delay metadata."""
         clean_sym = stooq_symbol.strip().lower()
+        if not _STOOQ_SYMBOL_RE.fullmatch(clean_sym):
+            raise DomainValidationError(
+                "stooq_symbol may contain only letters, digits, dots, underscores, and hyphens."
+            )
         url = f"https://stooq.com/q/d/l/?s={clean_sym}&i=d"
         if start_date and end_date:
             url += f"&d1={start_date:%Y%m%d}&d2={end_date:%Y%m%d}"

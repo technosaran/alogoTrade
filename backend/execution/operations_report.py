@@ -43,6 +43,7 @@ from backend.storage.models.portfolio import (
     LedgerPostingModel,
     PortfolioAccountModel,
     PortfolioCorporateActionModel,
+    PositionModel,
 )
 
 _CASH_CODES: frozenset[str] = frozenset({"ASSET:CASH", "ASSET:RESERVED_CASH"})
@@ -373,18 +374,24 @@ class PaperOperationsReportService:
             elif ord_row.status == OrderStatus.EXPIRED.value:
                 sb.orders_expired += 1
 
-        # Recompute realized P&L per fill using chronological inventory/split sequence
+        # Recompute realized P&L per fill using chronological inventory/split sequence.
+        # Sort ties at identical timestamps deterministically: BUY fills before SELL fills.
         strat_pos_qty: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
         strat_pos_avg: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
-        inv_events: list[tuple[datetime, int, uuid.UUID, object]] = []
+        inv_events: list[tuple[datetime, int, int, uuid.UUID, object]] = []
         for fill_row in fills:
-            inv_events.append((_ensure_utc(fill_row.filled_at), 0, fill_row.order_id, fill_row))
+            ord_side = order_by_id[fill_row.order_id].side
+            side_rank = 0 if ord_side == OrderSide.BUY.value else 1
+            inv_events.append(
+                (_ensure_utc(fill_row.filled_at), 0, side_rank, fill_row.id, fill_row)
+            )
         for ca in corp_actions:
             if ca.action_type == "SPLIT":
-                inv_events.append((_ensure_utc(ca.effective_at), 1, ca.id, ca))
-        inv_events.sort(key=lambda item: (item[0], item[1], str(item[2])))
+                inv_events.append((_ensure_utc(ca.effective_at), 1, 0, ca.id, ca))
+        inv_events.sort(key=lambda item: (item[0], item[1], item[2], str(item[3])))
 
-        for _, ev_kind, _, ev_obj in inv_events:
+        pos_realized_pnl_total = ZERO
+        for _, ev_kind, _, _, ev_obj in inv_events:
             if ev_kind == 1:
                 ca_row: PortfolioCorporateActionModel = ev_obj  # type: ignore[assignment]
                 inst_meta = instruments.get(ca_row.instrument_id)
@@ -449,6 +456,7 @@ class PaperOperationsReportService:
             else:
                 basis = round_money(fl_ev.fill_quantity * strat_pos_avg[inst_id])
                 net_sell_pnl = round_money(fill_notional - basis - fill_fees)
+                pos_realized_pnl_total = round_money(pos_realized_pnl_total + net_sell_pnl)
                 strat_pos_qty[inst_id] = max(ZERO, strat_pos_qty[inst_id] - fl_ev.fill_quantity)
                 if strat_pos_qty[inst_id] == ZERO:
                     strat_pos_avg[inst_id] = ZERO
@@ -523,21 +531,25 @@ class PaperOperationsReportService:
         # 2. Chronological Equity Curve & Drawdown Reconstruction
         # ------------------------------------------------------------------
         # Merge cash postings, fills, splits, and real bar closes chronologically.
-        # Tie-break order at identical ts: ledger(0) -> split(1) -> fill(2) -> bar(3).
-        timeline_events: list[tuple[datetime, int, str, object]] = []
+        # Tie-break order at identical ts: ledger(0) -> split(1) -> BUY/SELL fill(2) -> bar(3).
+        timeline_events: list[tuple[datetime, int, int, str, object]] = []
         for je in journal_entries:
-            timeline_events.append((_ensure_utc(je.occurred_at), 0, str(je.id), je))
+            timeline_events.append((_ensure_utc(je.occurred_at), 0, 0, str(je.id), je))
         for ca in corp_actions:
             if ca.action_type == "SPLIT":
-                timeline_events.append((_ensure_utc(ca.effective_at), 1, str(ca.id), ca))
+                timeline_events.append((_ensure_utc(ca.effective_at), 1, 0, str(ca.id), ca))
         for fl in fills:
-            timeline_events.append((_ensure_utc(fl.filled_at), 2, str(fl.id), fl))
+            side_rank = 0 if order_by_id[fl.order_id].side == OrderSide.BUY.value else 1
+            timeline_events.append((_ensure_utc(fl.filled_at), 2, side_rank, str(fl.id), fl))
         for inst_id, b_list in bars_by_inst.items():
             for br in b_list:
-                timeline_events.append((_ensure_utc(br.bar_timestamp), 3, f"{inst_id}:{br.id}", br))
-        timeline_events.sort(key=lambda item: (item[0], item[1], item[2]))
+                timeline_events.append(
+                    (_ensure_utc(br.bar_timestamp), 3, 0, f"{inst_id}:{br.id}", br)
+                )
+        timeline_events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
         cur_cash = ZERO
+        cur_reserved = ZERO
         cur_qty: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
         latest_close: dict[uuid.UUID, Decimal] = {}
         peak_equity = ZERO
@@ -549,6 +561,7 @@ class PaperOperationsReportService:
         daily_ending_equity: dict[date, Decimal | None] = {}
         daily_ending_drawdown_pct: dict[date, Decimal | None] = {}
         missing_mtm_timestamps: list[tuple[datetime, uuid.UUID]] = []
+        currency_mismatch_insts: set[str] = set()
 
         idx = 0
         total_events = len(timeline_events)
@@ -557,14 +570,18 @@ class PaperOperationsReportService:
             had_account_change = False
             had_held_bar = False
             while idx < total_events and timeline_events[idx][0] == batch_ts:
-                _, kind, _, payload = timeline_events[idx]
+                _, kind, _, _, payload = timeline_events[idx]
                 if kind == 0:
                     je_row: JournalEntryModel = payload  # type: ignore[assignment]
                     for line in postings_by_entry.get(je_row.id, []):
+                        amt = Decimal(line.amount)
+                        signed_amt = amt if line.side == EntrySide.DEBIT.value else -amt
                         if line.account_code in _CASH_CODES:
-                            amt = Decimal(line.amount)
-                            cur_cash += amt if line.side == EntrySide.DEBIT.value else -amt
+                            cur_cash += signed_amt
+                        if line.account_code == "ASSET:RESERVED_CASH":
+                            cur_reserved += signed_amt
                     cur_cash = round_money(cur_cash)
+                    cur_reserved = round_money(cur_reserved)
                     had_account_change = True
                 elif kind == 1:
                     ca_split: PortfolioCorporateActionModel = payload  # type: ignore[assignment]
@@ -602,6 +619,24 @@ class PaperOperationsReportService:
                 continue
 
             held_ids = [iid for iid, q in cur_qty.items() if q > ZERO]
+            mismatch_id = next(
+                (
+                    iid
+                    for iid in held_ids
+                    if instruments.get(iid) is not None
+                    and instruments[iid].currency != account.base_currency
+                ),
+                None,
+            )
+            if mismatch_id is not None:
+                m_inst = instruments[mismatch_id]
+                currency_mismatch_insts.add(
+                    f"{m_inst.exchange}:{m_inst.symbol} ({m_inst.currency})"
+                )
+                daily_ending_equity[local_dt] = None
+                daily_ending_drawdown_pct[local_dt] = None
+                continue
+
             missing_price_inst = next((iid for iid in held_ids if iid not in latest_close), None)
             if missing_price_inst is not None:
                 missing_mtm_timestamps.append((batch_ts, missing_price_inst))
@@ -638,6 +673,114 @@ class PaperOperationsReportService:
             )
             daily_ending_equity[local_dt] = equity
             daily_ending_drawdown_pct[local_dt] = dd_pct
+
+        # Compute temporally consistent as-of financial state from timeline <= eval_now
+        as_of_cash = cur_cash if journal_entries else ZERO
+        as_of_reserved = cur_reserved if journal_entries else ZERO
+        as_of_available = round_money(as_of_cash - as_of_reserved)
+        held_at_eval = [iid for iid, q in cur_qty.items() if q > ZERO]
+        if any(
+            instruments.get(iid) is not None and instruments[iid].currency != account.base_currency
+            for iid in held_at_eval
+        ):
+            for iid in held_at_eval:
+                mismatch_inst = instruments.get(iid)
+                if mismatch_inst is not None and mismatch_inst.currency != account.base_currency:
+                    currency_mismatch_insts.add(
+                        f"{mismatch_inst.exchange}:{mismatch_inst.symbol} "
+                        f"({mismatch_inst.currency})"
+                    )
+            as_of_unrealized: Decimal | None = None
+            as_of_equity: Decimal | None = None
+            as_of_market_sum: Decimal | None = None
+            as_of_max_pos_val: Decimal | None = None
+            as_of_unvalued = sum(1 for iid in held_at_eval if iid not in latest_close)
+        else:
+            as_of_unvalued = sum(1 for iid in held_at_eval if iid not in latest_close)
+            if as_of_unvalued > 0:
+                as_of_unrealized = None
+                as_of_equity = None
+                as_of_market_sum = None
+                as_of_max_pos_val = None
+            else:
+                as_of_market_sum = round_money(
+                    sum((cur_qty[iid] * latest_close[iid] for iid in held_at_eval), start=ZERO)
+                )
+                as_of_unrealized = round_money(
+                    sum(
+                        (
+                            cur_qty[iid] * (latest_close[iid] - strat_pos_avg[iid])
+                            for iid in held_at_eval
+                        ),
+                        start=ZERO,
+                    )
+                )
+                as_of_equity = round_money(as_of_cash + as_of_market_sum)
+                as_of_max_pos_val = max(
+                    (round_money(cur_qty[iid] * latest_close[iid]) for iid in held_at_eval),
+                    default=ZERO,
+                )
+
+        # Preserve compatibility with direct PositionModel-seeded fixtures
+        # (synthetic missing-bar unit tests where PositionModel exists without prior fills)
+        # AND fail closed if any held/recorded position as of eval_now uses a foreign currency.
+        open_pos_rows = list(
+            session.execute(
+                select(PositionModel).where(
+                    PositionModel.account_id == account_id,
+                    PositionModel.quantity > ZERO,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for pos_row in open_pos_rows:
+            if _ensure_utc(pos_row.updated_at) <= eval_now or as_of_utc is None:
+                p_inst = instruments.get(pos_row.instrument_id)
+                if p_inst is not None and p_inst.currency != account.base_currency:
+                    currency_mismatch_insts.add(
+                        f"{p_inst.exchange}:{p_inst.symbol} ({p_inst.currency})"
+                    )
+        if currency_mismatch_insts:
+            as_of_unrealized = None
+            as_of_equity = None
+            as_of_market_sum = None
+            as_of_max_pos_val = None
+
+        if not fills and any(p.quantity > ZERO for p in snapshot.positions):
+            as_of_cash = snapshot.cash_balance
+            as_of_reserved = snapshot.reserved_cash
+            as_of_available = snapshot.available_cash
+            open_snap_pos = [p for p in snapshot.positions if p.quantity > ZERO]
+            for snap_pos in open_snap_pos:
+                s_inst = instruments.get(snap_pos.instrument_id)
+                if s_inst is not None and s_inst.currency != account.base_currency:
+                    currency_mismatch_insts.add(
+                        f"{s_inst.exchange}:{s_inst.symbol} ({s_inst.currency})"
+                    )
+            if currency_mismatch_insts:
+                as_of_unrealized = None
+                as_of_equity = None
+                as_of_market_sum = None
+                as_of_max_pos_val = None
+                as_of_unvalued = sum(1 for p in open_snap_pos if p.market_value is None)
+            else:
+                as_of_unrealized = snapshot.unrealized_pnl
+                as_of_equity = snapshot.equity_value
+                as_of_unvalued = sum(1 for p in open_snap_pos if p.market_value is None)
+                if as_of_unvalued == 0:
+                    as_of_market_sum = round_money(
+                        sum((p.market_value or ZERO for p in open_snap_pos), start=ZERO)
+                    )
+                    as_of_max_pos_val = max(
+                        (p.market_value or ZERO for p in open_snap_pos), default=ZERO
+                    )
+                else:
+                    as_of_market_sum = None
+                    as_of_max_pos_val = None
+            as_of_realized_pnl = snapshot.realized_pnl
+        else:
+            as_of_realized_pnl = pos_realized_pnl_total
 
         # ------------------------------------------------------------------
         # 3. Daily Paper-Trading Summary (grouped in account reporting_timezone)
@@ -734,27 +877,22 @@ class PaperOperationsReportService:
             day_start_utc=today_start.astimezone(UTC),
             day_end_utc=today_end.astimezone(UTC),
         )
-        open_positions = [p for p in snapshot.positions if p.quantity > ZERO]
-        unvalued_positions_count = sum(1 for p in open_positions if p.market_value is None)
-        valued_market_sum = round_money(
-            sum(
-                (p.market_value for p in open_positions if p.market_value is not None),
-                start=ZERO,
-            )
-        )
-        gross_exposure_amount: Decimal | None = (
-            valued_market_sum if unvalued_positions_count == 0 else None
-        )
-        equity_base = snapshot.equity_value
+        unvalued_positions_count = as_of_unvalued
+        gross_exposure_amount: Decimal | None = as_of_market_sum
+        equity_base = as_of_equity
         gross_exposure_pct = (
             _safe_bps_pct(gross_exposure_amount, equity_base)
             if gross_exposure_amount is not None and equity_base is not None
             else None
         )
         max_position_concentration_pct: Decimal | None = None
-        if unvalued_positions_count == 0 and equity_base is not None and equity_base > ZERO:
-            max_mv = max((p.market_value or ZERO for p in open_positions), default=ZERO)
-            max_position_concentration_pct = _safe_bps_pct(max_mv, equity_base)
+        if (
+            unvalued_positions_count == 0
+            and as_of_max_pos_val is not None
+            and equity_base is not None
+            and equity_base > ZERO
+        ):
+            max_position_concentration_pct = _safe_bps_pct(as_of_max_pos_val, equity_base)
 
         daily_loss_used = round_money(-today_realized_pnl) if today_realized_pnl < ZERO else ZERO
         max_daily_loss_limit = policy.max_daily_loss if policy is not None else None
@@ -848,6 +986,20 @@ class PaperOperationsReportService:
                     "occurred_at": eval_now,
                 }
             )
+        if currency_mismatch_insts:
+            warnings.append(
+                {
+                    "severity": "HIGH",
+                    "category": "CURRENCY_MISMATCH",
+                    "source": "portfolio_valuation",
+                    "message": (
+                        f"Held position(s) {sorted(currency_mismatch_insts)} do not match "
+                        f"account base_currency '{account.base_currency}'; refusing to sum "
+                        "incompatible currencies into equity."
+                    ),
+                    "occurred_at": eval_now,
+                }
+            )
         if unvalued_positions_count > 0:
             warnings.append(
                 {
@@ -880,10 +1032,14 @@ class PaperOperationsReportService:
 
         for se in session_events:
             details = se.details_json or {}
-            if se.event_type in {"BAR_GAP_BLOCKED", "BAR_STALE", "BAR_NO_LIQUIDITY"}:
+            if se.event_type in {"BAR_GAP_BLOCKED", "BAR_STALE", "BAR_DELAYED", "BAR_NO_LIQUIDITY"}:
                 warnings.append(
                     {
-                        "severity": "HIGH" if se.event_type == "BAR_GAP_BLOCKED" else "MEDIUM",
+                        "severity": (
+                            "HIGH"
+                            if se.event_type in {"BAR_GAP_BLOCKED", "BAR_DELAYED"}
+                            else "MEDIUM"
+                        ),
                         "category": se.event_type,
                         "source": f"paper_session:{se.paper_session_id}",
                         "message": se.summary,
@@ -1006,12 +1162,12 @@ class PaperOperationsReportService:
             base_currency=account.base_currency,
             reporting_timezone=tz_name,
             as_of_utc=eval_now,
-            cash_balance=snapshot.cash_balance,
-            reserved_cash=snapshot.reserved_cash,
-            available_cash=snapshot.available_cash,
-            realized_pnl=snapshot.realized_pnl,
-            unrealized_pnl=snapshot.unrealized_pnl,
-            equity_value=snapshot.equity_value,
+            cash_balance=as_of_cash,
+            reserved_cash=as_of_reserved,
+            available_cash=as_of_available,
+            realized_pnl=as_of_realized_pnl,
+            unrealized_pnl=as_of_unrealized,
+            equity_value=as_of_equity,
             max_drawdown_amount=max_drawdown_amount,
             max_drawdown_pct=max_drawdown_pct,
             current_drawdown_pct=current_drawdown_pct,

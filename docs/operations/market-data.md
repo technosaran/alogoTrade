@@ -20,7 +20,13 @@
 
 1. **Future-Dated Bar Rejection:** Bars with `bar_timestamp > evaluation_time_utc` are rejected by both `PreTradeRiskValidator` and `PaperExecutionAdapter`.
 2. **EOD-as-Intraday Protection:** `1d` EOD bars from prior local trading dates are always rejected for fills, and same-day `1d` fills are blocked by default (`PAPER_ALLOW_EOD_FILLS=false`) so delayed EOD closes are never treated as real-time intraday execution prices.
-3. **Intraday Staleness Bound:** Intraday bars (`1m`, `5m`, `15m`, `1h`) must match the current exchange local date and fall within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES` (default `60` minutes).
+3. **Delayed-Data Execution Policy (Phase 6.1):** `validate_execution_bar()` enforces explicit provider, timeframe, and delay guards across both risk evaluation and simulated execution:
+   - Delayed intraday bars (`is_delayed=true` with `delay_minutes > PAPER_MAX_INTRADAY_DELAY_MINUTES`, default `0`) fail closed as `DELAYED_DATA` (`BAR_DELAYED` in `PaperTradingEngine`, rejected by `PreTradeRiskValidator`) unless `PAPER_ALLOW_DELAYED_EXECUTION=true`.
+   - Delayed EOD feeds (`stooq_eod` or `1d` with `delay_minutes > 0`) are rejected (`DELAYED_DATA`) unless **both** `PAPER_ALLOW_EOD_FILLS=true` **and** `PAPER_ALLOW_DELAYED_EXECUTION=true` are enabled; `stooq_eod` also rejects non-`1d` timeframes at ingestion (`POST /api/v1/market-data/ingest`) and execution (`INVALID_DATA`).
+   - Negative `delay_minutes` fails as `INVALID_DATA`.
+   - Historical research (`HistoricalDatasetService` / `BacktestingEngine`) continues operating cleanly on persisted CSV and Stooq datasets regardless of live paper execution delay caps.
+4. **Intraday Staleness Bound:** Intraday bars (`1m`, `5m`, `15m`, `1h`) must match the current exchange local date and fall within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES` (default `60` minutes, evaluated against effective age `now_utc - bar_timestamp + delay_minutes`).
+5. **Read-Only Quality Diagnostics (`GET /api/v1/market-data/quality`):** Inspects `ohlcv_bars` without database writes, surfacing missing intervals, `has_delayed_data`, `max_delay_minutes`, and `execution_ready` / `execution_status`.
 
 ## Phase 2 Historical Dataset Import & Validation (`POST /api/v1/research/datasets/import`)
 

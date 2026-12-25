@@ -368,4 +368,85 @@ describe("PaperTradingWorkspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Data Warnings" }));
     expect(screen.getByText(/DELAYED_MARKET_DATA/)).toBeInTheDocument();
   });
+
+  it("surfaces operations-report errors clearly instead of hiding stale data silently", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/operations-report") || url.includes("/market-data/quality")) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            data: null,
+            error: { code: "INTERNAL_ERROR", message: "Report backend temporary error" },
+            meta: { request_id: "r2", timestamp: "2026-12-22T10:00:00Z", version: "0.1.0" },
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/v1/portfolio/accounts")) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: [
+              {
+                account_id: "aaaa1111-1111-1111-1111-111111111111",
+                name: "Paper Primary INR",
+                environment: "PAPER",
+                base_currency: "INR",
+                cash_balance: "100000.00",
+                reserved_cash: "0.00",
+                available_cash: "100000.00",
+                realized_pnl: "0.00",
+                unrealized_pnl: null,
+                equity_value: null,
+                positions: [],
+              },
+            ],
+            error: null,
+            meta: { request_id: "r1", timestamp: "2026-12-22T10:00:00Z", version: "0.1.0" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/v1/instruments")) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: [
+              {
+                id: "bbbb2222-2222-2222-2222-222222222222",
+                symbol: "INFY",
+                exchange: "NSE",
+                region: "INDIA",
+                asset_class: "EQUITY",
+                currency: "INR",
+                tick_size: "0.05",
+                lot_size: "1",
+                calendar_code: "NSE_CASH",
+                is_active: true,
+              },
+            ],
+            error: null,
+            meta: { request_id: "r1", timestamp: "2026-12-22T10:00:00Z", version: "0.1.0" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: [],
+          error: null,
+          meta: { request_id: "r1", timestamp: "2026-12-22T10:00:00Z", version: "0.1.0" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    render(<PaperTradingWorkspace />);
+    await waitFor(() => {
+      expect(screen.getAllByText(/Report backend temporary error/).length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText(/Market data quality check failed:/)).toBeInTheDocument();
+    });
+  });
 });

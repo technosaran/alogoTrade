@@ -124,7 +124,9 @@ class Settings(BaseSettings):
     )
     PAPER_MAX_BAR_AGE_HOURS: int = Field(default=72, ge=1, le=8760)
     PAPER_MAX_INTRADAY_BAR_AGE_MINUTES: int = Field(default=60, ge=1, le=1440)
+    PAPER_MAX_INTRADAY_DELAY_MINUTES: int = Field(default=0, ge=0, le=60)
     PAPER_ALLOW_EOD_FILLS: bool = False
+    PAPER_ALLOW_DELAYED_EXECUTION: bool = False
     MAX_CONCURRENT_RESEARCH_JOBS: int = Field(default=2, ge=1, le=8)
     MAX_OPTIMIZATION_TRIALS_CAP: int = Field(default=200, ge=1, le=1000)
     PROMOTION_REVIEWER_TOKEN: SecretStr | None = Field(default=None)

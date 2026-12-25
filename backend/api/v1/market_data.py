@@ -16,7 +16,7 @@ from backend.api.v1.schemas import (
 from backend.core.exceptions import DomainValidationError
 from backend.core.responses import ApiResponse, build_success_response
 from backend.market_data.calendars import MarketCalendarService
-from backend.market_data.ingestion import MarketDataIngestionService
+from backend.market_data.ingestion import SUPPORTED_BAR_TIMEFRAMES, MarketDataIngestionService
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers.csv_provider import CsvMarketDataProvider
 from backend.market_data.providers.external_eod import StooqEodProvider
@@ -33,6 +33,10 @@ def ingest_market_data(
     request_id: RequestId,
 ) -> ApiResponse[IngestionSummaryResponse]:
     """Ingest normalized OHLCV bars from offline CSV or optional free Stooq EOD."""
+    clean_tf = body.timeframe.strip()
+    if clean_tf not in SUPPORTED_BAR_TIMEFRAMES:
+        raise DomainValidationError(f"Unsupported timeframe '{body.timeframe}'.")
+
     inst_svc = InstrumentService()
     inst = inst_svc.get_instrument(session, body.instrument_id)
     spec = inst_svc.to_spec(inst)
@@ -44,11 +48,15 @@ def ingest_market_data(
         batch = CsvMarketDataProvider().parse_csv_text(
             body.csv_text,
             spec,
-            timeframe=body.timeframe,
+            timeframe=clean_tf,
             session_close_local=cal.session_close_local,
             is_adjusted=body.is_adjusted,
         )
     else:
+        if clean_tf != "1d":
+            raise DomainValidationError(
+                "stooq_eod provider only supports delayed daily ('1d') bars."
+            )
         if not body.stooq_symbol:
             raise DomainValidationError("stooq_symbol is required when provider='stooq_eod'.")
         batch = StooqEodProvider().fetch_daily_bars(
@@ -123,8 +131,7 @@ def get_market_data_quality(
     timeframe: str = "1d",
     as_of_utc: datetime | None = None,
 ) -> ApiResponse[MarketDataQualityResponse]:
-    """Inspect persisted OHLCV bars for completeness, delay provenance, and execution readiness."""
-    MarketCalendarService().seed_defaults(session)
+    """Inspect persisted OHLCV bars read-only for completeness, delay provenance, and readiness."""
     report = MarketDataIngestionService().assess_bar_stream_quality(
         session,
         instrument_id,

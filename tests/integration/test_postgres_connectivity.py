@@ -2254,7 +2254,10 @@ def _verify_least_privilege_runtime_role_postgres(
             lp_conn.rollback()
 
             # Verify Phase 6 operations report & reconciliation run cleanly as quant_app
+            from backend.core.domain import MarketBar, MarketBarMetadata
             from backend.execution.operations_report import PaperOperationsReportService
+            from backend.market_data.ingestion import validate_execution_bar
+            from backend.market_data.providers import ProviderIngestionBatch
 
             with lp_mgr.get_session_factory()() as lp_ro_sess:
                 lp_rec = ExecutionReconciliationService(settings=lp_settings).reconcile_account(
@@ -2267,6 +2270,56 @@ def _verify_least_privilege_runtime_role_postgres(
                 assert ops_pg.account_id == account_id
                 assert len(ops_pg.daily_summaries) >= 1
                 assert ops_pg.latest_reconciliation["status"] == "BALANCED"
+
+                # Verify delayed intraday & delayed EOD policy fail closed on real PostgreSQL rows
+                inst_pg = InstrumentService().register_instrument(
+                    lp_ro_sess,
+                    symbol=f"DL{uuid.uuid4().hex[:5].upper()}",
+                    exchange="NSE",
+                    region=MarketRegion.INDIA,
+                    asset_class=AssetClass.EQUITY,
+                    currency="INR",
+                    tick_size=Decimal("0.05"),
+                    lot_size=Decimal("1"),
+                    calendar_code="NSE_CASH",
+                )
+                spec_pg = InstrumentService().to_spec(inst_pg)
+                now_pg = datetime.now(UTC)
+                MarketDataIngestionService().ingest_batch(
+                    lp_ro_sess,
+                    inst_pg.id,
+                    ProviderIngestionBatch(
+                        bars=(
+                            MarketBar(
+                                instrument=spec_pg.instrument_id,
+                                timestamp=now_pg,
+                                open=Decimal("100"),
+                                high=Decimal("102"),
+                                low=Decimal("99"),
+                                close=Decimal("101"),
+                                volume=Decimal("1000"),
+                            ),
+                        ),
+                        metadata=MarketBarMetadata(
+                            timeframe="1m",
+                            source="delayed_vendor_pg",
+                            is_delayed=True,
+                            delay_minutes=15,
+                            license_note="PG delayed feed guard test",
+                        ),
+                    ),
+                )
+                bar_pg = MarketDataIngestionService().get_latest_bar(
+                    lp_ro_sess, inst_pg.id, timeframe="1m"
+                )
+                ok_del, code_del, _ = validate_execution_bar(
+                    bar_pg,
+                    instrument_timezone=inst_pg.timezone,
+                    as_of_utc=now_pg,
+                    settings=lp_settings,
+                    expected_timeframe="1m",
+                )
+                assert ok_del is False and code_del == "DELAYED_DATA"
                 lp_ro_sess.commit()
 
             # GUC spoofing attack: setting alogotrade.tx_pae_events manually must NOT authorize

@@ -12,10 +12,15 @@ from sqlalchemy.orm import Session
 from backend.core.config import Settings
 from backend.core.exceptions import DomainValidationError
 from backend.core.money import ZERO
-from backend.market_data.calendars import MarketCalendarService, detect_bar_interval_gap
+from backend.market_data.calendars import (
+    DEFAULT_CALENDARS,
+    MarketCalendarService,
+    detect_bar_interval_gap,
+)
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers import ProviderIngestionBatch
 from backend.market_data.providers.csv_provider import validate_ohlcv_bar
+from backend.storage.models.calendars import TradingCalendarModel
 from backend.storage.models.market_data import IngestionRunModel, OhlcvBarModel
 
 SUPPORTED_BAR_TIMEFRAMES: frozenset[str] = frozenset({"1m", "5m", "15m", "1h", "1d"})
@@ -30,7 +35,7 @@ def validate_execution_bar(
     settings: Settings,
     expected_timeframe: str | None = None,
 ) -> tuple[bool, str, str]:
-    """Validate market bar availability, OHLC integrity, future-date, timeframe, and staleness."""
+    """Validate market bar availability, OHLC integrity, delay policy, future-date & staleness."""
     if bar is None:
         return False, "NO_DATA", "No persisted market bar available; cannot fabricate fill."
 
@@ -45,14 +50,22 @@ def validate_execution_bar(
         )
 
     if (
-        bar.open <= ZERO
+        bar.delay_minutes < 0
+        or bar.open <= ZERO
         or bar.low <= ZERO
         or bar.high < bar.low
         or bar.volume < ZERO
         or bar.high < max(bar.open, bar.close)
         or bar.low > min(bar.open, bar.close)
     ):
-        return False, "INVALID_DATA", "Market bar OHLCV values failed structural validation."
+        return False, "INVALID_DATA", "Market bar OHLCV or delay metadata failed validation."
+
+    if bar.source == "stooq_eod" and bar.timeframe != "1d":
+        return (
+            False,
+            "INVALID_DATA",
+            "Delayed EOD provider 'stooq_eod' cannot serve intraday execution timeframes.",
+        )
 
     now_utc = as_of_utc.astimezone(UTC)
     bar_ts = (
@@ -91,6 +104,15 @@ def validate_execution_bar(
                 "EOD (1d) bars are disallowed for intraday paper fills "
                 "unless PAPER_ALLOW_EOD_FILLS=true.",
             )
+        if bar.is_delayed and bar.delay_minutes > 0 and not settings.PAPER_ALLOW_DELAYED_EXECUTION:
+            return (
+                False,
+                "DELAYED_DATA",
+                (
+                    f"Delayed EOD bar (source={bar.source}, delay={bar.delay_minutes}m) rejected "
+                    "unless PAPER_ALLOW_DELAYED_EXECUTION=true."
+                ),
+            )
         max_age = timedelta(hours=settings.PAPER_MAX_BAR_AGE_HOURS)
         if now_utc - bar_ts > max_age:
             return (
@@ -103,6 +125,23 @@ def validate_execution_bar(
             )
         return True, "OK", "EOD market bar validated."
 
+    # Intraday timeframes: enforce delay guard BEFORE recency check so delayed external feeds
+    # cannot be mistaken for live real-time intraday quotes even with fresh timestamps.
+    if (
+        bar.is_delayed
+        and bar.delay_minutes > settings.PAPER_MAX_INTRADAY_DELAY_MINUTES
+        and not settings.PAPER_ALLOW_DELAYED_EXECUTION
+    ):
+        return (
+            False,
+            "DELAYED_DATA",
+            (
+                f"Delayed intraday ({bar.timeframe}) bar (source={bar.source}, "
+                f"delay={bar.delay_minutes}m > cap={settings.PAPER_MAX_INTRADAY_DELAY_MINUTES}m) "
+                "rejected for paper execution."
+            ),
+        )
+
     if bar_local_date != now_local_date:
         return (
             False,
@@ -113,13 +152,15 @@ def validate_execution_bar(
             ),
         )
 
+    effective_age = now_utc - bar_ts + timedelta(minutes=bar.delay_minutes)
     intraday_max_age = timedelta(minutes=settings.PAPER_MAX_INTRADAY_BAR_AGE_MINUTES)
-    if now_utc - bar_ts > intraday_max_age:
+    if effective_age > intraday_max_age:
         return (
             False,
             "STALE_DATA",
             (
-                f"Latest intraday ({bar.timeframe}) bar ({bar_ts.isoformat()}) exceeds max age "
+                f"Latest intraday ({bar.timeframe}) bar ({bar_ts.isoformat()}, "
+                f"delay={bar.delay_minutes}m) exceeds max effective age "
                 f"({settings.PAPER_MAX_INTRADAY_BAR_AGE_MINUTES}m); cannot fabricate fill."
             ),
         )
@@ -285,9 +326,12 @@ class MarketDataIngestionService:
         limit: int = 500,
     ) -> list[OhlcvBarModel]:
         """Return persisted OHLCV bars sorted chronologically."""
+        clean_tf = timeframe.strip()
+        if clean_tf not in SUPPORTED_BAR_TIMEFRAMES:
+            raise DomainValidationError(f"Unsupported timeframe '{timeframe}'.")
         stmt = select(OhlcvBarModel).where(
             OhlcvBarModel.instrument_id == instrument_id,
-            OhlcvBarModel.timeframe == timeframe,
+            OhlcvBarModel.timeframe == clean_tf,
         )
         if start is not None:
             stmt = stmt.where(OhlcvBarModel.bar_timestamp >= start.astimezone(UTC))
@@ -360,8 +404,29 @@ class MarketDataIngestionService:
             raise DomainValidationError(f"Unsupported timeframe '{timeframe}'.")
 
         instrument = self._instruments.get_instrument(session, instrument_id)
-        cal_service = MarketCalendarService()
-        cal = cal_service.get_calendar(session, instrument.calendar_code)
+        cal = session.get(TradingCalendarModel, instrument.calendar_code)
+        if cal is None:
+            default_spec = next(
+                (spec for spec in DEFAULT_CALENDARS if spec.code == instrument.calendar_code),
+                None,
+            )
+            if default_spec is None:
+                cal = MarketCalendarService().get_calendar(session, instrument.calendar_code)
+            else:
+                cal = TradingCalendarModel(
+                    code=default_spec.code,
+                    exchange=default_spec.exchange,
+                    timezone=default_spec.timezone,
+                    session_open_local=default_spec.session_open_local,
+                    session_close_local=default_spec.session_close_local,
+                    trading_weekdays=list(default_spec.trading_weekdays),
+                    version=default_spec.version,
+                    completeness_status="PARTIAL",
+                    verification_status=default_spec.verification_status,
+                    coverage_start_date=default_spec.coverage_start_date,
+                    coverage_end_date=default_spec.coverage_end_date,
+                    source_name="bundled_sample_default",
+                )
         bars = self.query_bars(session, instrument.id, timeframe=clean_tf, limit=2000)
         eval_now = (
             datetime.now(UTC)

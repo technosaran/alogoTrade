@@ -201,7 +201,7 @@ class PreTradeRiskValidator:
             "No persisted market data bar or limit/stop price available for risk valuation."
         )
 
-        if bar_status in {"FUTURE_DATA", "INVALID_DATA"}:
+        if bar_status in {"FUTURE_DATA", "INVALID_DATA", "DELAYED_DATA"}:
             price_error_detail = bar_reason
         elif order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
             if order.limit_price is not None and order.limit_price > ZERO:
@@ -513,19 +513,36 @@ class PreTradeRiskValidator:
             record_check("market_hours", True, "Market hours check disabled by active policy.")
 
         remaining_qty = order.quantity - order.filled_quantity
+        bar_ok, bar_status, bar_reason = validate_execution_bar(
+            reference_bar,
+            instrument_timezone=instrument.timezone,
+            as_of_utc=now_utc,
+            settings=self._settings,
+        )
         ref_price: Decimal | None = None
-        if order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
+        price_error_detail = (
+            "No valid reference or limit price available to re-validate resting order."
+        )
+        if bar_status in {"FUTURE_DATA", "INVALID_DATA", "DELAYED_DATA"}:
+            price_error_detail = bar_reason
+        elif order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
             ref_price = order.limit_price
-        elif reference_bar is not None and reference_bar.close > ZERO:
+        elif bar_ok and reference_bar is not None and reference_bar.close > ZERO:
             ref_price = reference_bar.close
-        elif order.stop_price is not None and order.stop_price > ZERO:
+        elif (
+            order.order_type == OrderType.STOP.value
+            and order.stop_price is not None
+            and order.stop_price > ZERO
+        ):
             ref_price = order.stop_price
 
         if ref_price is None or ref_price <= ZERO:
             record_check(
                 "price_availability",
                 False,
-                "No valid reference or limit price available to re-validate resting order.",
+                price_error_detail
+                if reference_bar is None or not bar_ok
+                else ("No valid reference or limit price available to re-validate resting order."),
             )
             remaining_notional = ZERO
             required_reserve = ZERO

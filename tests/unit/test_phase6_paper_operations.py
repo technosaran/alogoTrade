@@ -443,3 +443,454 @@ def test_paper_cycle_runner_ingests_files_processes_sessions_and_reconciles(
             assert res["reconciliations"][0]["status"] == "BALANCED"  # type: ignore[index]
     finally:
         engine.dispose()
+
+
+def test_delayed_data_execution_policy_blocks_intraday_and_stooq_by_default() -> None:
+    """Delayed intraday bars and delayed Stooq EOD fail closed unless explicitly permitted."""
+    engine, factory = _make_session()
+    try:
+        from backend.backtesting.engine import BacktestingEngine
+        from backend.core.domain import MarketBar, MarketBarMetadata
+        from backend.market_data.datasets import HistoricalDatasetService
+        from backend.market_data.providers import ProviderIngestionBatch
+
+        strict_settings = Settings(
+            _env_file=None,
+            TRADING_MODE="paper",
+            LIVE_TRADING_ENABLED=False,
+            PAPER_ALLOW_EOD_FILLS=True,  # EOD enabled, delayed still disabled!
+            PAPER_ALLOW_DELAYED_EXECUTION=False,
+            PAPER_MAX_INTRADAY_DELAY_MINUTES=0,
+            PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=60,
+        )
+        with factory() as session:
+            MarketCalendarService().seed_defaults(session)
+            FeeScheduleService().seed_defaults(session)
+            pol = RiskPolicyService().seed_default_policy(session)
+            pol.enforce_market_hours = False
+            acct = PortfolioAccountingService().create_account(
+                session,
+                name="DelayedPolicyAcct",
+                base_currency="INR",
+                initial_cash=Decimal("100000.00"),
+                reporting_timezone="Asia/Kolkata",
+            )
+            inst = InstrumentService().register_instrument(
+                session,
+                symbol="DELTST",
+                exchange="NSE",
+                region=MarketRegion.INDIA,
+                asset_class=AssetClass.EQUITY,
+                currency="INR",
+                tick_size=Decimal("0.05"),
+                lot_size=Decimal("1"),
+                calendar_code="NSE_CASH",
+            )
+            spec = InstrumentService().to_spec(inst)
+            now_utc = datetime(2026, 6, 17, 9, 0, tzinfo=UTC)
+
+            # 1. Delayed intraday bar (delay_minutes=15) MUST NOT execute even at t=now_utc
+            delayed_intraday_batch = ProviderIngestionBatch(
+                bars=(
+                    MarketBar(
+                        instrument=spec.instrument_id,
+                        timestamp=now_utc,
+                        open=Decimal("100"),
+                        high=Decimal("102"),
+                        low=Decimal("99"),
+                        close=Decimal("101"),
+                        volume=Decimal("5000"),
+                    ),
+                ),
+                metadata=MarketBarMetadata(
+                    timeframe="1m",
+                    source="delayed_vendor_feed",
+                    is_delayed=True,
+                    delay_minutes=15,
+                    license_note="Delayed 15m test feed",
+                ),
+            )
+            MarketDataIngestionService().ingest_batch(session, inst.id, delayed_intraday_batch)
+
+            oms = OrderManagementService(settings=strict_settings)
+            rej_intra = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="delay-intra-rej",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                quantity=Decimal("10"),
+                reference_timeframe="1m",
+                as_of_utc=now_utc,
+                simulate_fill=True,
+            )
+            assert rej_intra.order.status == "RISK_REJECTED"
+            assert "delayed" in (rej_intra.order.rejection_reason or "").lower()
+
+            # PaperTradingEngine blocks delayed bar cleanly as DELAYED_DATA -> BAR_DELAYED
+            sess = PaperTradingEngine(settings=strict_settings).create_session(
+                session,
+                name="DelayedCheckSess",
+                account_id=acct.id,
+                instrument_id=inst.id,
+                strategy_id="manual-paper",
+                timeframe="1m",
+            )
+            PaperTradingEngine(settings=strict_settings).start_session(session, sess.id)
+            bars_1m = MarketDataIngestionService().query_bars(session, inst.id, timeframe="1m")
+            bar_res = PaperTradingEngine(settings=strict_settings).process_market_bar_event(
+                session,
+                paper_session_id=sess.id,
+                bar_id=bars_1m[0].id,
+                as_of_utc=now_utc,
+            )
+            assert bar_res.status == "DELAYED_DATA"
+            assert bar_res.execution_decision == "BLOCKED_DELAYED"
+            assert bar_res.orders_filled == 0
+
+            # 2. Delayed Stooq EOD bar (delay_minutes=1440) is blocked by default even when EOD=True
+            stooq = StooqEodProvider(
+                fetcher=lambda _u, _t: (
+                    "Date,Open,High,Low,Close,Volume\n2026-06-17,100,102,99,101,10000\n"
+                )
+            )
+            MarketDataIngestionService().ingest_batch(
+                session,
+                inst.id,
+                stooq.fetch_daily_bars(spec, "deltst.ns"),
+            )
+            rej_stooq = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="delay-stooq-rej",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                quantity=Decimal("10"),
+                reference_timeframe="1d",
+                as_of_utc=datetime(2026, 6, 17, 11, 0, tzinfo=UTC),
+                simulate_fill=True,
+            )
+            assert rej_stooq.order.status == "RISK_REJECTED"
+            assert "delayed" in (rej_stooq.order.rejection_reason or "").lower()
+
+            # 3. Historical research backtest continues cleanly using CSV/EOD datasets
+            weekdays = [
+                (datetime(2026, 6, 1) + timedelta(days=i)).strftime("%Y-%m-%d")
+                for i in range(25)
+                if (datetime(2026, 6, 1) + timedelta(days=i)).weekday() < 5
+            ][:15]
+            csv_hist = "\n".join(
+                ["timestamp,open,high,low,close,volume"]
+                + [f"{day},100,102,99,{100 + idx % 3},5000" for idx, day in enumerate(weekdays)]
+            )
+            ds = HistoricalDatasetService().import_csv_dataset(
+                session,
+                instrument_id=inst.id,
+                timeframe="1d",
+                csv_text=csv_hist,
+                source="stooq_eod",
+                license_note="Historical research check",
+            )
+            bt = BacktestingEngine().run_backtest(
+                session,
+                dataset_id=ds.dataset.id,
+                strategy_id="sma_crossover",
+                strategy_params={"fast_period": 2, "slow_period": 5},
+                initial_capital=Decimal("50000.00"),
+            )
+            assert bt.status == "SUCCEEDED"
+    finally:
+        engine.dispose()
+
+
+def test_cycle_runner_isolates_failures_preserves_reconciliation_and_is_idempotent(
+    tmp_path: object,
+) -> None:
+    """Failed session does not roll back healthy session or silence errors; reconciliation runs."""
+    from pathlib import Path
+
+    from scripts.run_paper_cycle import execute_isolated_cycle
+
+    engine, factory = _make_session()
+    try:
+        settings = Settings(
+            _env_file=None,
+            TRADING_MODE="paper",
+            LIVE_TRADING_ENABLED=False,
+            PAPER_ALLOW_EOD_FILLS=True,
+            PAPER_MAX_BAR_AGE_HOURS=8760,
+            PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=1440,
+        )
+        now_utc = datetime.now(UTC).replace(second=0, microsecond=0)
+        b0 = now_utc - timedelta(minutes=2)
+        b1 = now_utc - timedelta(minutes=1)
+        csv_good = Path(str(tmp_path)) / "good.csv"
+        csv_good.write_text(
+            f"timestamp,open,high,low,close,volume\n{b0.isoformat()},100,101,99,100,1000\n",
+            encoding="utf-8",
+        )
+        csv_bad = Path(str(tmp_path)) / "bad.csv"
+        csv_bad.write_text(
+            "timestamp,open,high,low,close,volume\nbad-date,1,2,1,1,1\n", encoding="utf-8"
+        )
+
+        with factory() as s:
+            MarketCalendarService().seed_defaults(s)
+            FeeScheduleService().seed_defaults(s)
+            pol = RiskPolicyService().seed_default_policy(s)
+            pol.enforce_market_hours = False
+            acct = PortfolioAccountingService().create_account(
+                s,
+                name="CycleIsoAcct",
+                base_currency="INR",
+                initial_cash=Decimal("100000.00"),
+                reporting_timezone="Asia/Kolkata",
+            )
+            inst_ok = InstrumentService().register_instrument(
+                s,
+                symbol="OKSYM",
+                exchange="NSE",
+                region=MarketRegion.INDIA,
+                asset_class=AssetClass.EQUITY,
+                currency="INR",
+                tick_size=Decimal("0.05"),
+                lot_size=Decimal("1"),
+                calendar_code="NSE_CASH",
+            )
+            inst_bad = InstrumentService().register_instrument(
+                s,
+                symbol="CORRSYM",
+                exchange="NSE",
+                region=MarketRegion.INDIA,
+                asset_class=AssetClass.EQUITY,
+                currency="INR",
+                tick_size=Decimal("0.05"),
+                lot_size=Decimal("1"),
+                calendar_code="NSE_CASH",
+            )
+            sess_ok = PaperTradingEngine(settings=settings).create_session(
+                s,
+                name="HealthySess",
+                account_id=acct.id,
+                instrument_id=inst_ok.id,
+                strategy_id="manual-paper",
+                timeframe="1m",
+            )
+            PaperTradingEngine(settings=settings).start_session(s, sess_ok.id)
+            sess_corrupt = PaperTradingEngine(settings=settings).create_session(
+                s,
+                name="BrokenStratSess",
+                account_id=acct.id,
+                instrument_id=inst_bad.id,
+                strategy_id="sma_crossover",
+                timeframe="1m",
+            )
+            PaperTradingEngine(settings=settings).start_session(s, sess_corrupt.id)
+            sess_corrupt.strategy_id = "unknown_strategy_fails"
+            s.flush()
+            MarketDataIngestionService().ingest_batch(
+                s,
+                inst_bad.id,
+                CsvMarketDataProvider().parse_csv_text(
+                    f"timestamp,open,high,low,close,volume\n{b1.isoformat()},50,51,49,50,1000\n",
+                    InstrumentService().to_spec(inst_bad),
+                    timeframe="1m",
+                ),
+            )
+            s.commit()
+
+        out = execute_isolated_cycle(
+            factory,
+            settings,
+            csv_imports=[("NSE:OKSYM", "1m", csv_good), ("NSE:CORRSYM", "1m", csv_bad)],
+            process_all_running=True,
+            reconcile_accounts=True,
+            as_of_utc=now_utc,
+        )
+        # Failed session & CSV stay in errors while healthy imports, session & recon commit.
+        assert out["errors_total"] == 2
+        assert len(out["ingested"]) == 1  # type: ignore[arg-type]
+        ing_list = out["ingested"]
+        assert isinstance(ing_list, list) and ing_list[0]["bars_inserted"] == 1
+        sess_raw = out["sessions"]
+        assert isinstance(sess_raw, list)
+        sess_map = {item["name"]: item for item in sess_raw if isinstance(item, dict)}
+        assert sess_map["HealthySess"]["status"] == "OK"
+        assert sess_map["HealthySess"]["bars_evaluated"] == 1
+        assert sess_map["BrokenStratSess"]["status"] == "FAILED"
+        assert out["reconciliations"][0]["status"] == "BALANCED"  # type: ignore[index]
+        assert out["discrepancies_total"] == 0
+
+        # Re-run with valid CSV only -> idempotent skip and healthy progress
+        out2 = execute_isolated_cycle(
+            factory,
+            settings,
+            csv_imports=[("NSE:OKSYM", "1m", csv_good)],
+            process_all_running=True,
+            reconcile_accounts=True,
+            as_of_utc=now_utc,
+        )
+        assert out2["ingested"][0]["bars_skipped"] == 1  # type: ignore[index]
+        assert out2["reconciliations"][0]["status"] == "BALANCED"  # type: ignore[index]
+    finally:
+        engine.dispose()
+
+
+def test_operations_report_temporal_as_of_splits_timezone_and_currency_mismatch() -> None:
+    """Operations report enforces as_of_utc, IST boundaries, splits, and currency checks."""
+    engine, factory = _make_session()
+    try:
+        settings = Settings(
+            _env_file=None,
+            TRADING_MODE="paper",
+            LIVE_TRADING_ENABLED=False,
+            PAPER_ALLOW_EOD_FILLS=True,
+            PAPER_MAX_BAR_AGE_HOURS=8760,
+            PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=1440,
+            PAPER_SLIPPAGE_BPS=Decimal("0"),
+            PAPER_MAX_PARTICIPATION_RATE=Decimal("1"),
+        )
+        with factory() as session:
+            MarketCalendarService().seed_defaults(session)
+            FeeScheduleService().seed_defaults(session)
+            pol = RiskPolicyService().seed_default_policy(session)
+            pol.enforce_market_hours = False
+            acct = PortfolioAccountingService().create_account(
+                session,
+                name="TemporalReportAcct",
+                base_currency="INR",
+                initial_cash=Decimal("100000.00"),
+                reporting_timezone="Asia/Kolkata",
+            )
+            inst = InstrumentService().register_instrument(
+                session,
+                symbol="HCLTECH",
+                exchange="NSE",
+                region=MarketRegion.INDIA,
+                asset_class=AssetClass.EQUITY,
+                currency="INR",
+                tick_size=Decimal("0.05"),
+                lot_size=Decimal("1"),
+                calendar_code="NSE_CASH",
+            )
+            spec = InstrumentService().to_spec(inst)
+            base = acct.created_at.replace(microsecond=0)
+            # t1 = 18:15 UTC (23:45 IST same local day); t2 = 18:45 UTC (00:15 IST next local day!)
+            t_day1 = (base + timedelta(days=1)).replace(hour=18, minute=15, second=0)
+            t_day2 = t_day1 + timedelta(minutes=30)
+            MarketDataIngestionService().ingest_batch(
+                session,
+                inst.id,
+                CsvMarketDataProvider().parse_csv_text(
+                    "timestamp,open,high,low,close,volume\n"
+                    f"{t_day1.isoformat()},100,101,99,100,5000\n",
+                    spec,
+                    timeframe="1m",
+                ),
+            )
+            oms = OrderManagementService(settings=settings)
+            b1 = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="tr-buy",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                quantity=Decimal("10"),
+                reference_timeframe="1m",
+                as_of_utc=t_day1,
+                simulate_fill=True,
+            )
+            assert b1.order.status == "FILLED"
+            # Apply 2-for-1 split cleanly before ingesting day-2 bar and selling on day 2
+            PortfolioAccountingService().apply_corporate_action(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                action_type="SPLIT",
+                ex_date=t_day2.date(),
+                effective_at=t_day1 + timedelta(minutes=10),
+                ratio=Decimal("2"),
+                idempotency_key="split-2-1",
+            )
+            MarketDataIngestionService().ingest_batch(
+                session,
+                inst.id,
+                CsvMarketDataProvider().parse_csv_text(
+                    "timestamp,open,high,low,close,volume\n"
+                    f"{t_day2.isoformat()},200,202,198,200,5000\n",
+                    spec,
+                    timeframe="1m",
+                ),
+            )
+            s1 = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="tr-sell",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                quantity=Decimal("20"),
+                reference_timeframe="1m",
+                as_of_utc=t_day2,
+                simulate_fill=True,
+            )
+            assert s1.order.status == "FILLED"
+
+            # Historical as_of_utc=t_day1 shows open holding (~99000 cash), not t_day2 exit!
+            rep_t1 = PaperOperationsReportService(settings=settings).build_account_report(
+                session, account_id=acct.id, as_of_utc=t_day1
+            )
+            assert rep_t1.cash_balance < Decimal("99100")
+            assert rep_t1.equity_value is not None
+            assert len(rep_t1.risk_status) > 0
+            assert rep_t1.execution_quality["total_orders"] == 1
+
+            # Full report at t_day2 reflects IST day rollover & profit
+            rep_t2 = PaperOperationsReportService(settings=settings).build_account_report(
+                session, account_id=acct.id, as_of_utc=t_day2 + timedelta(minutes=1)
+            )
+            assert rep_t2.execution_quality["total_orders"] == 2
+            assert rep_t2.realized_pnl > Decimal("2900")
+            assert len(rep_t2.daily_summaries) >= 2
+
+            # Multi-currency mismatch safety check (USD position on INR account fails closed)
+            usd_inst = InstrumentService().register_instrument(
+                session,
+                symbol="AAPL",
+                exchange="NASDAQ",
+                region=MarketRegion.GLOBAL,
+                asset_class=AssetClass.EQUITY,
+                currency="USD",
+                tick_size=Decimal("0.01"),
+                lot_size=Decimal("1"),
+                calendar_code="NYSE_CASH",
+            )
+            from backend.storage.models.portfolio import PositionModel
+
+            session.add(
+                PositionModel(
+                    account_id=acct.id,
+                    instrument_id=usd_inst.id,
+                    quantity=Decimal("2"),
+                    avg_entry_price=Decimal("150"),
+                    realized_pnl=Decimal("0"),
+                )
+            )
+            session.flush()
+            rep_fx = PaperOperationsReportService(settings=settings).build_account_report(
+                session, account_id=acct.id, as_of_utc=t_day2 + timedelta(minutes=1)
+            )
+            assert rep_fx.equity_value is None
+            assert any(
+                w["category"] == "CURRENCY_MISMATCH" and w["severity"] == "HIGH"
+                for w in rep_fx.data_quality_warnings
+            )
+    finally:
+        engine.dispose()

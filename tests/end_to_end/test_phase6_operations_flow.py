@@ -5,12 +5,21 @@ from decimal import Decimal
 import uuid
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.api.main import create_app
 from backend.core.config import Settings
 from backend.storage.base import Base
+from backend.storage.models.calendars import TradingCalendarModel
+from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+from backend.storage.models.paper_trading import PaperSessionEventModel
+from backend.storage.models.portfolio import (
+    JournalEntryModel,
+    LedgerPostingModel,
+    PortfolioAccountModel,
+    PositionModel,
+)
 
 
 def test_phase6_paper_operations_end_to_end(tmp_path: object) -> None:
@@ -191,9 +200,32 @@ def test_phase6_paper_operations_end_to_end(tmp_path: object) -> None:
             assert recov.json()["data"]["status"] in {"BALANCED", "RECOVERED"}
             assert recov.json()["data"]["discrepancy_count"] == 0
 
-            # Consolidated Phase 6 operations report check
+            # Consolidated Phase 6 operations report check + strict read-only invariance check
+            def _snapshot_counts() -> tuple[int, ...]:
+                with app.state.db_manager.get_session_factory()() as chk_s:
+                    return tuple(
+                        int(chk_s.execute(select(func.count()).select_from(mdl)).scalar_one())
+                        for mdl in (
+                            TradingCalendarModel,
+                            PortfolioAccountModel,
+                            PositionModel,
+                            JournalEntryModel,
+                            LedgerPostingModel,
+                            OrderModel,
+                            OrderFillModel,
+                            PaperSessionEventModel,
+                        )
+                    )
+
+            before_counts = _snapshot_counts()
             ops_res = client.get(f"/api/v1/paper-trading/accounts/{account_id}/operations-report")
             assert ops_res.status_code == 200
+            mq_ro_res = client.get(
+                f"/api/v1/market-data/quality?instrument_id={inst_id}&timeframe=1m"
+            )
+            assert mq_ro_res.status_code == 200
+            assert _snapshot_counts() == before_counts
+
             ops = ops_res.json()["data"]
             assert ops["reporting_timezone"] == "Asia/Kolkata"
             assert isinstance(ops["cash_balance"], str)
@@ -206,6 +238,28 @@ def test_phase6_paper_operations_end_to_end(tmp_path: object) -> None:
             assert len(ops["daily_summaries"]) >= 1
             assert ops["strategy_performance"][0]["strategy_id"] == "ema_crossover"
             assert ops["latest_reconciliation"]["discrepancy_count"] == 0
+
+            # Request validation checks (bad stooq timeframe & unsafe symbol rejected)
+            bad_stooq_tf = client.post(
+                "/api/v1/market-data/ingest",
+                json={
+                    "instrument_id": inst_id,
+                    "provider": "stooq_eod",
+                    "timeframe": "1m",
+                    "stooq_symbol": "reliance.ns",
+                },
+            )
+            assert bad_stooq_tf.status_code == 422
+            bad_stooq_sym = client.post(
+                "/api/v1/market-data/ingest",
+                json={
+                    "instrument_id": inst_id,
+                    "provider": "stooq_eod",
+                    "timeframe": "1d",
+                    "stooq_symbol": "bad&inject=1",
+                },
+            )
+            assert bad_stooq_sym.status_code == 422
     finally:
         if sqlite_engine is not None:
             sqlite_engine.dispose()

@@ -135,7 +135,9 @@ export function PaperTradingWorkspace() {
   const [reconciliationRuns, setReconciliationRuns] = React.useState<ReconciliationRunItem[]>([]);
   const [auditEvents, setAuditEvents] = React.useState<AuditEventItem[]>([]);
   const [opsReport, setOpsReport] = React.useState<PaperOperationsReportItem | null>(null);
+  const [opsReportError, setOpsReportError] = React.useState<string | null>(null);
   const [marketQuality, setMarketQuality] = React.useState<MarketDataQualityItem | null>(null);
+  const [marketQualityError, setMarketQualityError] = React.useState<string | null>(null);
   const [reportTab, setReportTab] = React.useState<
     "daily" | "strategy" | "execution" | "risk" | "warnings"
   >("daily");
@@ -284,8 +286,13 @@ export function PaperTradingWorkspace() {
       const d = repRes.payload?.data;
       if (repRes.ok && d && !Array.isArray(d)) {
         setOpsReport(d);
+        setOpsReportError(null);
       } else {
-        setOpsReport(null);
+        setOpsReportError(
+          repRes.payload?.error?.message ??
+            repRes.networkError ??
+            "Failed to load operations report; displayed report data may be stale.",
+        );
       }
     })();
     return () => {
@@ -304,8 +311,14 @@ export function PaperTradingWorkspace() {
       const d = mqRes.payload?.data;
       if (mqRes.ok && d && !Array.isArray(d)) {
         setMarketQuality(d);
+        setMarketQualityError(null);
       } else {
         setMarketQuality(null);
+        setMarketQualityError(
+          mqRes.payload?.error?.message ??
+            mqRes.networkError ??
+            "Unable to inspect market-data quality.",
+        );
       }
     })();
     return () => {
@@ -397,6 +410,13 @@ export function PaperTradingWorkspace() {
         const repData = repRes.payload?.data;
         if (repRes.ok && repData && !Array.isArray(repData)) {
           setOpsReport(repData);
+          setOpsReportError(null);
+        } else {
+          setOpsReportError(
+            repRes.payload?.error?.message ??
+              repRes.networkError ??
+              "Failed to refresh operations report; displayed data may be stale.",
+          );
         }
       }
       if (mdInstrumentId) {
@@ -404,6 +424,14 @@ export function PaperTradingWorkspace() {
         const mqData = mqRes.payload?.data;
         if (mqRes.ok && mqData && !Array.isArray(mqData)) {
           setMarketQuality(mqData);
+          setMarketQualityError(null);
+        } else {
+          setMarketQuality(null);
+          setMarketQualityError(
+            mqRes.payload?.error?.message ??
+              mqRes.networkError ??
+              "Failed to refresh market-data quality.",
+          );
         }
       }
     } finally {
@@ -1021,6 +1049,14 @@ export function PaperTradingWorkspace() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2 text-xs">
+            {marketQualityError && (
+              <div
+                role="alert"
+                className="rounded border border-destructive/40 bg-destructive/10 p-2 text-destructive"
+              >
+                Market data quality check failed: {marketQualityError}
+              </div>
+            )}
             {!marketQuality ? (
               <p className="text-muted-foreground">
                 Select a registered instrument to inspect persisted bar quality.
@@ -1877,7 +1913,8 @@ export function PaperTradingWorkspace() {
                 </CardTitle>
                 <CardDescription>
                   Daily summaries, strategy breakdown, execution quality &amp; slippage, risk
-                  breaches, and data-quality warnings from persisted PostgreSQL records.
+                  breaches, and data-quality warnings from persisted PostgreSQL records
+                  {opsReport ? ` (As of ${opsReport.as_of_utc})` : ""}.
                 </CardDescription>
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -1904,6 +1941,14 @@ export function PaperTradingWorkspace() {
             </div>
           </CardHeader>
           <CardContent className="text-xs">
+            {opsReportError && (
+              <div
+                role="alert"
+                className="mb-3 rounded border border-destructive/40 bg-destructive/10 p-2 text-destructive"
+              >
+                {opsReportError}
+              </div>
+            )}
             {!opsReport ? (
               <p className="text-muted-foreground">
                 Select or create a paper trading account to inspect Phase 6 operational reports.

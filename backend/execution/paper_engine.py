@@ -784,12 +784,17 @@ class PaperTradingEngine:
         if bar_status in {"FUTURE_DATA", "INVALID_DATA"}:
             raise DomainValidationError(bar_reason)
         if not bar_ok:
+            evt_type = "BAR_DELAYED" if bar_status == "DELAYED_DATA" else "BAR_STALE"
+            exec_dec = "BLOCKED_DELAYED" if bar_status == "DELAYED_DATA" else "BLOCKED_STALE"
+            key_prefix = "DELAYED" if bar_status == "DELAYED_DATA" else "STALE"
             stale_evt = PaperSessionEventModel(
                 paper_session_id=paper_sess.id,
-                event_type="BAR_STALE",
+                event_type=evt_type,
                 bar_id=bar.id,
                 bar_timestamp=bar_ts,
-                idempotency_key=f"STALE:{bar.id}:{bar_ts.isoformat()}:{eval_now.isoformat()}",
+                idempotency_key=(
+                    f"{key_prefix}:{bar.id}:{bar_ts.isoformat()}:{eval_now.isoformat()}"
+                ),
                 orders_evaluated=0,
                 orders_filled=0,
                 orders_expired=0,
@@ -813,7 +818,7 @@ class PaperTradingEngine:
                 summary=bar_reason,
                 order_outcomes=[],
                 gap_policy=paper_sess.gap_policy,
-                execution_decision="BLOCKED_STALE",
+                execution_decision=exec_dec,
             )
 
         gap_detected, gap_detail, gap_metadata = self._detect_interval_gap(
