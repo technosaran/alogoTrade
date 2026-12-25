@@ -1955,13 +1955,15 @@ def _verify_least_privilege_runtime_role_postgres(
             adm.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
         adm.execute(text("SELECT grant_quant_runtime_privileges(:r)"), {"r": lp_role})
 
+    from pydantic import SecretStr as _LpSecret
+
     parsed = urlsplit(settings.DATABASE_URL.get_secret_value())
     host_part = parsed.hostname or "127.0.0.1"
     port_part = f":{parsed.port}" if parsed.port else ""
     lp_url = urlunsplit(
         (parsed.scheme, f"{lp_role}:{lp_pwd}@{host_part}{port_part}", parsed.path, parsed.query, "")
     )
-    lp_settings = settings.model_copy(update={"DATABASE_URL": lp_url})
+    lp_settings = settings.model_copy(update={"DATABASE_URL": _LpSecret(lp_url)})
     lp_mgr = _LpMgr(lp_settings)
     try:
         lp_priv = _chk_priv(lp_settings)
