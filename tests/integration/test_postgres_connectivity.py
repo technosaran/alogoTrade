@@ -2152,10 +2152,10 @@ def _verify_least_privilege_runtime_role_postgres(
                 lp_conn.execute(
                     text(
                         "UPDATE validation_runs SET validation_status = 'PASSED', "
-                        "total_check_count = 1, results_summary_json = '{\"checks\":[]}'::jsonb "
+                        "total_check_count = 1, results_summary_json = CAST(:sum_json AS jsonb) "
                         "WHERE id = :vid"
                     ),
-                    {"vid": forged_vr_id},
+                    {"vid": forged_vr_id, "sum_json": '{"checks":[]}'},
                 )
                 lp_conn.commit()
             lp_conn.rollback()
@@ -2175,14 +2175,19 @@ def _verify_least_privilege_runtime_role_postgres(
                         "approved_at, created_at, updated_at"
                         ") SELECT :sid, 99, :svid, :pid, account_id, instrument_id, "
                         "instrument_universe_json, parameters_json, "
-                        '\'{"allow_short_selling":true,"leverage":"1.0"}\'::jsonb, '
+                        "CAST(:rc_json AS jsonb), "
                         "starting_paper_capital, calendar_code, calendar_verification_status, "
                         "fee_schedule_code, execution_assumptions_json, dataset_id, "
                         "dataset_version, dataset_checksum_sha256, session_config_json, "
                         "snapshot_checksum_sha256, 'ACTIVE', 'pg-pm', now(), now(), now() "
                         "FROM paper_deployment_snapshots WHERE promotion_id = :pid LIMIT 1"
                     ),
-                    {"sid": str(uuid.uuid4()), "svid": str(sv_lp.id), "pid": str(p_lp.id)},
+                    {
+                        "sid": str(uuid.uuid4()),
+                        "svid": str(sv_lp.id),
+                        "pid": str(p_lp.id),
+                        "rc_json": '{"allow_short_selling":true,"leverage":"1.0"}',
+                    },
                 )
                 lp_conn.commit()
             lp_conn.rollback()
