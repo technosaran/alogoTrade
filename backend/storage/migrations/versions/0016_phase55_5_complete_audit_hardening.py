@@ -820,7 +820,7 @@ def upgrade() -> None:
 
                 IF NEW.approved_risk_config_json IS NULL
                     OR pg_catalog.jsonb_typeof(NEW.approved_risk_config_json) <> 'object'
-                    OR pg_catalog.COALESCE(
+                    OR COALESCE(
                         NEW.approved_risk_config_json->'allow_short_selling',
                         'false'::jsonb
                     ) NOT IN ('false'::jsonb, '"false"'::jsonb, '"False"'::jsonb)
