@@ -1,6 +1,7 @@
 """PostgreSQL connection management and SQLAlchemy session lifecycle."""
 
 from collections.abc import Generator
+from dataclasses import dataclass
 import logging
 
 from sqlalchemy import Engine, create_engine, text
@@ -83,6 +84,69 @@ def check_database_connection(settings: Settings | None = None) -> bool:
     manager = DatabaseManager(resolved_settings)
     try:
         return manager.check_connectivity()
+    finally:
+        manager.dispose()
+
+
+@dataclass(frozen=True, slots=True)
+class DatabasePrivilegeStatus:
+    """Least-privilege posture report for the configured PostgreSQL runtime role."""
+
+    current_user: str
+    is_superuser: bool
+    owns_governance_tables: bool
+    governance_table_exists: bool
+    least_privilege_compliant: bool
+
+
+def check_database_privileges(settings: Settings | None = None) -> DatabasePrivilegeStatus | None:
+    """Inspect whether DATABASE_URL runs as a non-superuser, non-table-owner role."""
+    resolved_settings = settings or get_settings()
+    manager = DatabaseManager(resolved_settings)
+    try:
+        engine = manager.get_engine()
+        if engine.dialect.name != "postgresql":
+            return None
+        with engine.connect() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT current_user AS usr, "
+                    "r.rolsuper AS is_super, "
+                    "EXISTS ("
+                    "    SELECT 1 FROM pg_class c "
+                    "    JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "    WHERE n.nspname = 'public' "
+                    "      AND c.relname IN ("
+                    "        'strategy_promotions', 'strategy_versions', "
+                    "        'validation_runs', 'paper_deployment_snapshots', "
+                    "        'promotion_audit_events', 'audit_events'"
+                    "      )"
+                    ") AS gov_exists, "
+                    "EXISTS ("
+                    "    SELECT 1 FROM pg_class c "
+                    "    JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "    WHERE n.nspname = 'public' "
+                    "      AND c.relname IN ("
+                    "        'strategy_promotions', 'strategy_versions', "
+                    "        'validation_runs', 'paper_deployment_snapshots', "
+                    "        'promotion_audit_events', 'audit_events'"
+                    "      ) "
+                    "      AND pg_get_userbyid(c.relowner) = current_user"
+                    ") AS owns_gov "
+                    "FROM pg_roles r WHERE r.rolname = current_user"
+                )
+            ).one()
+        usr = str(row[0])
+        is_super = bool(row[1])
+        gov_exists = bool(row[2])
+        owns_gov = bool(row[3])
+        return DatabasePrivilegeStatus(
+            current_user=usr,
+            is_superuser=is_super,
+            owns_governance_tables=owns_gov,
+            governance_table_exists=gov_exists,
+            least_privilege_compliant=bool((not is_super) and (not owns_gov)),
+        )
     finally:
         manager.dispose()
 

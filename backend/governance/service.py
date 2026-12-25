@@ -750,6 +750,10 @@ class PromotionGovernanceService:
             )
         self._verify_strategy_version_hash(sv)
 
+        if promo.approval_decision == "REVOKED":
+            raise ConflictError(
+                "Cannot re-evaluate a revoked promotion; create a new strategy version instead."
+            )
         if promo.current_state in {
             "APPROVED_FOR_PAPER",
             "PAPER_ACTIVE",
@@ -806,6 +810,9 @@ class PromotionGovernanceService:
         promo.approval_timestamp = None
         promo.reviewer_id = None
         promo.reviewer_role = None
+        promo.approval_notes = None
+        promo.rejection_reason = None
+        promo.approved_risk_config_json = None
 
         target_state = "RESEARCH_REJECTED" if overall == "BLOCKED" else "ELIGIBLE_FOR_REVIEW"
         self._record_transition(
@@ -856,10 +863,13 @@ class PromotionGovernanceService:
             raise ResourceNotFoundError(
                 f"Strategy version '{promo.strategy_version_id}' not found."
             )
-        if promo.current_state not in {"APPROVED_FOR_PAPER", "PAPER_PAUSED"}:
+        if (
+            promo.current_state not in {"APPROVED_FOR_PAPER", "PAPER_PAUSED"}
+            or promo.approval_decision != "APPROVED"
+        ):
             raise ConflictError(
-                "Can only revoke promotions in 'APPROVED_FOR_PAPER' or 'PAPER_PAUSED' state "
-                f"(current: '{promo.current_state}')."
+                "Can only revoke approved promotions in 'APPROVED_FOR_PAPER' or 'PAPER_PAUSED' "
+                f"state (current: '{promo.current_state}', decision: '{promo.approval_decision}')."
             )
 
         snaps = list(
@@ -988,6 +998,8 @@ class PromotionGovernanceService:
             )
         self._verify_strategy_version_hash(sv)
 
+        if promo.approval_decision == "REVOKED":
+            raise ConflictError("Revoked promotions cannot be reviewed or restored.")
         if promo.current_state != "ELIGIBLE_FOR_REVIEW":
             raise ConflictError(
                 "Human review requires state ELIGIBLE_FOR_REVIEW "
@@ -1275,6 +1287,14 @@ class PromotionGovernanceService:
             created_at=now_utc,
             updated_at=now_utc,
         )
+        try:
+            session.add(snap)
+            session.flush()
+        except IntegrityError as exc:
+            raise ConflictError(
+                "Duplicate active deployment snapshot for strategy version."
+            ) from exc
+
         promo.reviewer_id = clean_reviewer
         promo.reviewer_role = clean_role
         promo.approval_timestamp = now_utc
@@ -1291,14 +1311,6 @@ class PromotionGovernanceService:
             "total_check_count": latest_val.total_check_count,
             "validation_timestamp": latest_val.validation_timestamp.isoformat(),
         }
-
-        try:
-            session.add(snap)
-            session.flush()
-        except IntegrityError as exc:
-            raise ConflictError(
-                "Duplicate active deployment snapshot for strategy version."
-            ) from exc
 
         self._record_transition(
             session,
@@ -2040,6 +2052,22 @@ class PromotionGovernanceService:
                     occurred_at=now_utc,
                 )
             )
+            self._audit.record(
+                session,
+                request_id=request_id,
+                event_type="PROMOTION_SNAPSHOT_REVISED",
+                entity_type="strategy_promotion",
+                entity_id=str(promo.id),
+                actor=clean_reviewer,
+                payload={
+                    "strategy_version_id": str(sv.id),
+                    "from_state": from_state,
+                    "to_state": "APPROVED_FOR_PAPER",
+                    "old_snapshot_id": str(old_snap.id),
+                    "new_snapshot_id": str(new_snap.id),
+                },
+                occurred_at=now_utc,
+            )
         else:
             session.add(
                 PromotionAuditEventModel(
@@ -2059,6 +2087,22 @@ class PromotionGovernanceService:
                     },
                     occurred_at=now_utc,
                 )
+            )
+            self._audit.record(
+                session,
+                request_id=request_id,
+                event_type="PROMOTION_SNAPSHOT_REVISED",
+                entity_type="strategy_promotion",
+                entity_id=str(promo.id),
+                actor=clean_reviewer,
+                payload={
+                    "strategy_version_id": str(sv.id),
+                    "from_state": promo.current_state,
+                    "to_state": promo.current_state,
+                    "old_snapshot_id": str(old_snap.id),
+                    "new_snapshot_id": str(new_snap.id),
+                },
+                occurred_at=now_utc,
             )
         session.flush()
         return new_snap

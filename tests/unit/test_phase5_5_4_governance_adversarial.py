@@ -615,3 +615,224 @@ def test_phase554_db_triggers_and_api_no_secret_leak(
             assert tok not in dump
             assert tok not in r_self.text
             assert tok not in r_rev.text
+
+
+def test_phase554_1_metadata_triggers_audit_rollback_and_all_auth_endpoints(
+    adv_db: tuple[sessionmaker[Session], Session, object],
+) -> None:
+    """Verify metadata triggers, revoked-restore lock, audit rollback, & full HTTP auth."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    from alembic import command as alembic_cmd
+    from alembic.config import Config as AlembicConfig
+
+    factory, sess, engine = adv_db
+    settings, owner_tok, pm_tok, _ = _make_settings()
+    _, bt, _ = _seed_clean_backtest(sess, settings, symbol="ADV_5541")
+    acct = PortfolioAccountingService().create_account(
+        sess, name="Adv5541Acct", base_currency="INR", initial_cash=Decimal("200000.00")
+    )
+    sess.commit()
+
+    gov = PromotionGovernanceService(settings=settings)
+    _, promo = _prepare_eligible_version(sess, gov, bt=bt, owner_tok=owner_tok)
+    promo, snap = gov.review_promotion(
+        sess,
+        promo.id,
+        decision="APPROVED",
+        provided_token=pm_tok,
+        account_id=acct.id,
+        starting_paper_capital=Decimal("40000.00"),
+        approval_notes="Baseline approval for 554.1 SQLite trigger test",
+        override_warnings=True,
+    )
+    assert snap is not None
+    sess.commit()
+
+    pid_hex = promo.id.hex
+    for stmt_sql in (
+        "UPDATE strategy_promotions SET reviewer_id = 'forged' WHERE id = :pid",
+        "UPDATE strategy_promotions SET reviewer_role = 'RESEARCH_OWNER' WHERE id = :pid",
+        "UPDATE strategy_promotions SET approval_decision = 'REJECTED' WHERE id = :pid",
+        "UPDATE strategy_promotions SET approval_timestamp = '2026-01-01T00:00:00+00:00' "
+        "WHERE id = :pid",
+        "UPDATE strategy_promotions SET approval_notes = 'tampered' WHERE id = :pid",
+        "UPDATE strategy_promotions SET rejection_reason = 'injected' WHERE id = :pid",
+        "UPDATE strategy_promotions SET validation_evidence_json = '{}' WHERE id = :pid",
+        "UPDATE strategy_promotions SET approved_risk_config_json = '{}' WHERE id = :pid",
+    ):
+        with pytest.raises(DatabaseError):
+            sess.execute(text(stmt_sql), {"pid": pid_hex})
+        sess.rollback()
+
+    # Revoke, archive, and verify restoration / history edits / re-evaluation stay blocked
+    gov.revoke_promotion(sess, promo.id, reason="Revoke 5541", provided_token=pm_tok)
+    gov.archive_paper_deployment(sess, promo.id, provided_token=pm_tok, reason="Archive revoked")
+    sess.commit()
+
+    with pytest.raises(ConflictError):
+        gov.evaluate_eligibility(
+            sess,
+            promo.id,
+            policy=EligibilityPolicyConfig(
+                require_walk_forward=False,
+                require_verified_calendar=False,
+                min_sample_bars=50,
+                min_trades_count=1,
+            ),
+            provided_token=owner_tok,
+        )
+    sess.rollback()
+
+    with pytest.raises(DatabaseError):
+        sess.execute(
+            text(
+                "UPDATE strategy_promotions SET current_state = 'APPROVED_FOR_PAPER', "
+                "approval_decision = 'APPROVED' WHERE id = :pid"
+            ),
+            {"pid": pid_hex},
+        )
+    sess.rollback()
+
+    # Audit insertion failure rolls back promotion state & snapshot cleanly
+    _, promo_rb = _prepare_eligible_version(sess, gov, bt=bt, owner_tok=owner_tok)
+    sess.commit()
+    rb_id = promo_rb.id
+
+    from unittest.mock import patch
+
+    with (
+        patch.object(
+            gov._audit,
+            "record",
+            side_effect=RuntimeError("Simulated audit write failure"),
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        gov.review_promotion(
+            sess,
+            rb_id,
+            decision="APPROVED",
+            provided_token=pm_tok,
+            account_id=acct.id,
+            starting_paper_capital=Decimal("30000.00"),
+            approval_notes="Should rollback",
+            override_warnings=True,
+        )
+    sess.rollback()
+    reloaded = sess.get(StrategyPromotionModel, rb_id)
+    assert reloaded is not None and reloaded.current_state == "ELIGIBLE_FOR_REVIEW"
+    assert (
+        sess.execute(
+            select(PaperDeploymentSnapshotModel).where(
+                PaperDeploymentSnapshotModel.promotion_id == rb_id
+            )
+        ).scalar_one_or_none()
+        is None
+    )
+
+    # Every state-changing governance endpoint rejects missing X-Reviewer-Token with 403
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        app.state.db_manager.get_engine = lambda: engine
+        app.state.db_manager.get_session_factory = lambda: factory
+        dummy_id = str(rb_id)
+        for path, payload in (
+            ("/api/v1/governance/versions", {"backtest_run_id": str(bt.id)}),
+            (f"/api/v1/governance/promotions/{dummy_id}/evaluate", {}),
+            (
+                f"/api/v1/governance/promotions/{dummy_id}/review",
+                {"decision": "REJECTED", "rejection_reason": "no auth"},
+            ),
+            (f"/api/v1/governance/versions/{dummy_id}/validate", {}),
+            (f"/api/v1/governance/validations/{dummy_id}/invalidate", {"reason": "no auth"}),
+            (f"/api/v1/governance/promotions/{dummy_id}/revoke", {"reason": "no auth"}),
+            (f"/api/v1/governance/promotions/{dummy_id}/archive", {"reason": "no auth"}),
+            (f"/api/v1/governance/deployments/{dummy_id}/activate", {}),
+            (f"/api/v1/governance/deployments/{dummy_id}/pause", {"reason": "no auth"}),
+            (f"/api/v1/governance/deployments/{dummy_id}/resume", {"reason": "no auth"}),
+            (
+                f"/api/v1/governance/deployments/{dummy_id}/revise",
+                {"starting_paper_capital": "10000.00", "reason": "no auth"},
+            ),
+        ):
+            assert client.post(path, json=payload).status_code == 403, f"Unauthenticated {path}"
+
+    # Verify offline Alembic upgrade & downgrade SQL includes Phase 5.5.4.1 PG triggers
+    sql_buf = StringIO()
+    cfg = AlembicConfig("alembic.ini", stdout=sql_buf)
+    cfg.set_main_option(
+        "sqlalchemy.url",
+        "postgresql+psycopg://quant_user:placeholder@127.0.0.1:5432/quant_trading",
+    )
+    with redirect_stdout(sql_buf):
+        alembic_cmd.upgrade(
+            cfg, "0014_phase55_4_db_hardening:0015_phase55_4_1_meta_guard", sql=True
+        )
+    up_sql = sql_buf.getvalue()
+    assert "trg_strategy_promotions_commit_coherence" in up_sql
+    assert "verify_strategy_promotion_commit_coherence" in up_sql
+    assert "guard_promotion_audit_event_insert" in up_sql
+    assert "grant_quant_runtime_privileges" in up_sql
+
+    down_buf = StringIO()
+    cfg_down = AlembicConfig("alembic.ini", stdout=down_buf)
+    cfg_down.set_main_option(
+        "sqlalchemy.url",
+        "postgresql+psycopg://quant_user:placeholder@127.0.0.1:5432/quant_trading",
+    )
+    with redirect_stdout(down_buf):
+        alembic_cmd.downgrade(
+            cfg_down, "0015_phase55_4_1_meta_guard:0014_phase55_4_db_hardening", sql=True
+        )
+    assert (
+        "DROP FUNCTION IF EXISTS verify_strategy_promotion_commit_coherence()"
+        in down_buf.getvalue()
+    )
+
+    # Verify least-privilege role helpers and check_db.py --require-least-privilege gate
+    import scripts.check_db as check_db_script
+    from scripts.provision_app_role import validate_role_name
+
+    from backend.storage.database import DatabasePrivilegeStatus
+
+    assert validate_role_name("quant_app") == "quant_app"
+    for bad_role in ("postgres", "public", "Bad-Role", "a", "quant_app; DROP TABLE x"):
+        with pytest.raises(ValueError):
+            validate_role_name(bad_role)
+
+    with (
+        patch.object(check_db_script, "get_settings", return_value=settings),
+        patch.object(check_db_script, "check_database_connection", return_value=True),
+        patch.object(
+            check_db_script,
+            "check_database_privileges",
+            return_value=DatabasePrivilegeStatus(
+                current_user="quant_user",
+                is_superuser=True,
+                owns_governance_tables=True,
+                governance_table_exists=True,
+                least_privilege_compliant=False,
+            ),
+        ),
+    ):
+        assert check_db_script.main(["--require-least-privilege"]) == 1
+        assert check_db_script.main([]) == 0
+
+    with (
+        patch.object(check_db_script, "get_settings", return_value=settings),
+        patch.object(check_db_script, "check_database_connection", return_value=True),
+        patch.object(
+            check_db_script,
+            "check_database_privileges",
+            return_value=DatabasePrivilegeStatus(
+                current_user="quant_app",
+                is_superuser=False,
+                owns_governance_tables=False,
+                governance_table_exists=True,
+                least_privilege_compliant=True,
+            ),
+        ),
+    ):
+        assert check_db_script.main(["--require-least-privilege"]) == 0

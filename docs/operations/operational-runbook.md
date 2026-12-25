@@ -43,27 +43,20 @@ This runbook documents the verified, zero-cost, local-first operating procedures
    docker exec pqts-postgres psql -U quant_user -d quant_trading -tAc "SHOW TIMEZONE;"
    # Must return: UTC
    ```
-3. Verify DB connectivity and apply all Alembic migrations (`0001` through `0009_phase3_remediation`):
+3. Verify DB connectivity and apply all Alembic migrations (`0001` through `0015_phase55_4_1_meta_guard`):
    ```powershell
    .\.venv\Scripts\python.exe scripts\check_db.py
    .\.venv\Scripts\python.exe -m alembic upgrade head
    .\.venv\Scripts\python.exe -m alembic current
    ```
-4. **Recommended Hardening — Least-Privilege Application Role:** Run the API server under a non-owner, non-superuser role (rather than the migration owner `quant_user`) so PostgreSQL role ACLs reinforce the `BEFORE UPDATE/DELETE/TRUNCATE` triggers:
-   ```sql
-   CREATE ROLE quant_app_role WITH LOGIN PASSWORD '<strong_app_password>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
-   GRANT USAGE ON SCHEMA public TO quant_app_role;
-   GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO quant_app_role;
-   REVOKE UPDATE, DELETE, TRUNCATE ON journal_entries, ledger_postings, paper_session_events, execution_reconciliation_runs, audit_events, order_state_transitions, corporate_actions FROM quant_app_role;
-   GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO quant_app_role;
-
-   -- Required for future Alembic migrations executed by <migration_owner> (e.g., quant_user):
-   ALTER DEFAULT PRIVILEGES FOR ROLE quant_user IN SCHEMA public
-     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO quant_app_role;
-   ALTER DEFAULT PRIVILEGES FOR ROLE quant_user IN SCHEMA public
-     GRANT USAGE, SELECT ON SEQUENCES TO quant_app_role;
+4. **Hardened Least-Privilege Runtime Role (`NOSUPERUSER`, non-table-owner):** `infrastructure/database/init.sql` pre-creates `quant_app_role`, and Alembic migration `0015` installs `grant_quant_runtime_privileges(target_role)` so a non-owner runtime role cannot `ALTER TABLE ... DISABLE TRIGGER`, `DROP TRIGGER`, `TRUNCATE`, or `UPDATE`/`DELETE` append-only audit/ledger tables. Provision and verify the runtime role directly:
+   ```powershell
+   $env:APP_DB_PASSWORD = "<strong_min_12char_app_password>"
+   .\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app
+   # Then set DATABASE_URL in .env to quant_app (and BACKEND_DB_USER / BACKEND_DB_PASSWORD for Docker),
+   # keeping the owner credentials separate for `alembic upgrade head`:
+   .\.venv\Scripts\python.exe scripts\check_db.py --require-least-privilege
    ```
-   Set `DATABASE_URL` in `.env` to `quant_app_role` for runtime (`uvicorn`), while running `alembic upgrade head` under the migration owner (`quant_user`). Whenever a future migration adds a new append-only audit/ledger table, explicitly run `REVOKE UPDATE, DELETE, TRUNCATE ON <new_table> FROM quant_app_role;`.
 
 ---
 

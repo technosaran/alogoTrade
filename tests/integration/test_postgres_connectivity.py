@@ -705,6 +705,13 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             assert sum(1 for r in ar_results if r.endswith("_WIN")) == 1
             assert sum(1 for r in ar_results if r.endswith("_CONFLICT")) == 1
 
+            _verify_phase554_1_postgres_governance_integrity(
+                manager=manager,
+                settings=settings,
+                backtest_run_id=bt_run.id,
+                account_id=acct_id,
+            )
+
         # Verify transaction rollback leaves calendar/history untouched on failed import
         with manager.get_session_factory()() as rb_sess:
             before_cal = MarketCalendarService().get_calendar(rb_sess, "NSE_CASH")
@@ -1477,3 +1484,566 @@ def test_postgres_real_advisory_lock_concurrent_job_admission() -> None:
             assert len(set(idemp_ids)) == 1
         finally:
             manager.dispose()
+
+
+def _verify_phase554_1_postgres_governance_integrity(
+    *,
+    manager: DatabaseManager,
+    settings: Settings,
+    backtest_run_id: uuid.UUID,
+    account_id: uuid.UUID,
+) -> None:
+    """Run all 17 Phase 5.5.4.1 PostgreSQL metadata & audit integrity adversarial tests."""
+    import json as _json
+    import threading as _th
+
+    from sqlalchemy import select as _pg_sel
+
+    from backend.core.exceptions import ConflictError as _PgConflict
+    from backend.governance.eligibility import EligibilityPolicyConfig as _PgPol
+    from backend.governance.service import PromotionGovernanceService as _PgGov
+    from backend.storage.models.governance import PaperDeploymentSnapshotModel as _PgSnap
+    from backend.storage.models.governance import PromotionAuditEventModel as _PgPae
+    from backend.storage.models.governance import StrategyPromotionModel as _PgPromo
+
+    pol = _PgPol(
+        require_walk_forward=False,
+        require_verified_calendar=False,
+        max_drawdown_pct=None,
+        max_annualized_volatility_pct=None,
+        min_sample_bars=5,
+        min_trades_count=0,
+    )
+
+    def _new_eligible_promo() -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+        with manager.get_session_factory()() as ps:
+            svc = _PgGov(settings=settings)
+            sv, promo = svc.create_strategy_version(
+                ps,
+                backtest_run_id=backtest_run_id,
+                provided_token="pg-research-secret-token",
+            )
+            vr = svc.run_independent_validation(
+                ps, sv.id, provided_token="pg-research-secret-token"
+            )
+            assert vr.validation_status == "PASSED"
+            promo_ev, _ = svc.evaluate_eligibility(
+                ps, promo.id, policy=pol, provided_token="pg-research-secret-token"
+            )
+            assert promo_ev.current_state == "ELIGIBLE_FOR_REVIEW"
+            ps.commit()
+            return sv.id, promo.id, vr.id
+
+    # 13. Valid application approval succeeds cleanly
+    sv_app_id, promo_app_id, vr_app_id = _new_eligible_promo()
+    with manager.get_session_factory()() as app_s:
+        promo_app, snap_app = _PgGov(settings=settings).review_promotion(
+            app_s,
+            promo_app_id,
+            decision="APPROVED",
+            provided_token="pg-local-secret-token",
+            account_id=account_id,
+            starting_paper_capital=Decimal("10000.00"),
+            approval_notes="Valid PG approval baseline",
+            override_warnings=True,
+        )
+        assert snap_app is not None
+        assert promo_app.current_state == "APPROVED_FOR_PAPER"
+        assert promo_app.approval_decision == "APPROVED"
+        app_s.commit()
+
+    # 1-8. Direct SQL tampering with each protected approval metadata column fails closed
+    field_attacks: list[tuple[str, dict[str, object]]] = [
+        ("UPDATE strategy_promotions SET reviewer_id = 'pg-forged' WHERE id = :pid", {}),
+        ("UPDATE strategy_promotions SET reviewer_role = 'RESEARCH_OWNER' WHERE id = :pid", {}),
+        ("UPDATE strategy_promotions SET approval_decision = 'REJECTED' WHERE id = :pid", {}),
+        ("UPDATE strategy_promotions SET approval_timestamp = NOW() WHERE id = :pid", {}),
+        ("UPDATE strategy_promotions SET approval_notes = 'Rewritten notes' WHERE id = :pid", {}),
+        (
+            "UPDATE strategy_promotions SET rejection_reason = 'Injected reason' WHERE id = :pid",
+            {},
+        ),
+        (
+            "UPDATE strategy_promotions SET validation_evidence_json = '{\"fake\":true}'::jsonb "
+            "WHERE id = :pid",
+            {},
+        ),
+        (
+            "UPDATE strategy_promotions SET approved_risk_config_json = "
+            '\'{"allow_short_selling":true,"leverage":"5.0"}\'::jsonb WHERE id = :pid',
+            {},
+        ),
+    ]
+    with manager.get_engine().connect() as raw_conn:
+        for sql_stmt, extra in field_attacks:
+            params = {"pid": promo_app_id, **extra}
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                raw_conn.execute(text(sql_stmt), params)
+                raw_conn.commit()
+            raw_conn.rollback()
+
+        # Cannot insert forged strategy_promotions directly in APPROVED_FOR_PAPER
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text(
+                    "INSERT INTO strategy_promotions "
+                    "(id, strategy_version_id, current_state, eligibility_status, "
+                    "eligibility_policy_json, approval_decision, reviewer_id, "
+                    "created_at, updated_at) "
+                    "VALUES (:id, :svid, 'APPROVED_FOR_PAPER', 'ELIGIBLE', '{}'::jsonb, "
+                    "'APPROVED', 'pg-pm', NOW(), NOW())"
+                ),
+                {"id": uuid.uuid4(), "svid": sv_app_id},
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+
+        # Audit events & system audit events reject UPDATE, DELETE, and bad INSERT actions
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text(
+                    "UPDATE audit_events SET event_type = 'TAMPERED' "
+                    "WHERE entity_type = 'strategy_promotion'"
+                )
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text("DELETE FROM audit_events WHERE entity_type = 'strategy_promotion'")
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text(
+                    "INSERT INTO promotion_audit_events "
+                    "(promotion_id, strategy_version_id, from_state, to_state, "
+                    "action, actor, request_id, reason, evidence_json, occurred_at) "
+                    "VALUES (:pid, :svid, 'DRAFT', 'APPROVED_FOR_PAPER', "
+                    "'FORGED_ACTION', 'hacker', 'req-1', 'bad', '{}'::jsonb, NOW())"
+                ),
+                {"pid": promo_app_id, "svid": sv_app_id},
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+
+    # 9 & 10. Direct SQL transition without metadata AND full forged state+metadata UPDATE fail
+    _, promo_f_id, vr_f_id = _new_eligible_promo()
+    with manager.get_engine().connect() as raw_conn:
+        # 9. State jump without metadata -> immediate BEFORE UPDATE check_violation
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text(
+                    "UPDATE strategy_promotions SET current_state = 'APPROVED_FOR_PAPER' "
+                    "WHERE id = :pid"
+                ),
+                {"pid": promo_f_id},
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+
+        # 9b. Self-approval forgery in SQL (reviewer_id = 'pg-research' = created_by) -> blocked
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text(
+                    "UPDATE strategy_promotions SET current_state = 'APPROVED_FOR_PAPER', "
+                    "approval_decision = 'APPROVED', reviewer_id = 'pg-research', "
+                    "reviewer_role = 'PORTFOLIO_MANAGER', approval_timestamp = NOW(), "
+                    "approval_notes = 'self forged', "
+                    "validation_evidence_json = CAST(:ve AS jsonb), "
+                    "approved_risk_config_json = CAST(:rc AS jsonb) "
+                    "WHERE id = :pid"
+                ),
+                {
+                    "pid": promo_f_id,
+                    "ve": _json.dumps({"validation_run_id": str(vr_f_id)}),
+                    "rc": _json.dumps({"allow_short_selling": False, "leverage": "1.0"}),
+                },
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+
+        # 10. Plausible full SQL forgery (valid non-creator reviewer, valid role/vr/risk)
+        # MUST fail at COMMIT because atomic transaction audit events & snapshot are missing
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text(
+                    "UPDATE strategy_promotions SET current_state = 'APPROVED_FOR_PAPER', "
+                    "approval_decision = 'APPROVED', reviewer_id = 'pg-pm', "
+                    "reviewer_role = 'PORTFOLIO_MANAGER', approval_timestamp = NOW(), "
+                    "approval_notes = 'forged SQL state and metadata together', "
+                    "rejection_reason = NULL, "
+                    "validation_evidence_json = CAST(:ve AS jsonb), "
+                    "approved_risk_config_json = CAST(:rc AS jsonb) "
+                    "WHERE id = :pid"
+                ),
+                {
+                    "pid": promo_f_id,
+                    "ve": _json.dumps({"validation_run_id": str(vr_f_id)}),
+                    "rc": _json.dumps({"allow_short_selling": False, "leverage": "1.0"}),
+                },
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+
+        # Confirm promotion remained untouched in ELIGIBLE_FOR_REVIEW
+        row_after = raw_conn.execute(
+            text(
+                "SELECT current_state, approval_decision, reviewer_id "
+                "FROM strategy_promotions WHERE id = :pid"
+            ),
+            {"pid": promo_f_id},
+        ).one()
+        assert row_after[0] == "ELIGIBLE_FOR_REVIEW"
+        assert row_after[1] is None and row_after[2] is None
+        raw_conn.rollback()
+
+    # 14. Valid application rejection succeeds cleanly (distinct REJECTED decision)
+    _, promo_rej_id, _ = _new_eligible_promo()
+    with manager.get_session_factory()() as rej_s:
+        promo_rej, snap_rej = _PgGov(settings=settings).review_promotion(
+            rej_s,
+            promo_rej_id,
+            decision="REJECTED",
+            provided_token="pg-local-secret-token",
+            rejection_reason="Valid PG human rejection",
+        )
+        assert snap_rej is None
+        assert promo_rej.current_state == "PAPER_REJECTED"
+        assert promo_rej.approval_decision == "REJECTED"
+        rej_s.commit()
+
+    # 15, 11, 12. Valid revocation succeeds; restoring or rewriting history fails closed
+    with manager.get_session_factory()() as rev_s:
+        rev_promo = _PgGov(settings=settings).revoke_promotion(
+            rev_s,
+            promo_app_id,
+            reason="Post-approval audit revocation",
+            provided_token="pg-local-secret-token",
+        )
+        assert rev_promo.current_state == "PAPER_REJECTED"
+        assert rev_promo.approval_decision == "REVOKED"
+        rev_s.commit()
+
+    with manager.get_session_factory()() as post_rev_s:
+        with pytest.raises(_PgConflict):
+            _PgGov(settings=settings).evaluate_eligibility(
+                post_rev_s, promo_app_id, policy=pol, provided_token="pg-research-secret-token"
+            )
+        post_rev_s.rollback()
+
+    with manager.get_engine().connect() as raw_conn:
+        # 11. Attempt to restore a revoked approval directly in SQL
+        for restore_sql in (
+            "UPDATE strategy_promotions SET current_state = 'APPROVED_FOR_PAPER', "
+            "approval_decision = 'APPROVED' WHERE id = :pid",
+            "UPDATE strategy_promotions SET current_state = 'PAPER_ACTIVE', "
+            "approval_decision = 'APPROVED' WHERE id = :pid",
+            "UPDATE strategy_promotions SET current_state = 'RESEARCH_VALIDATION_PENDING', "
+            "approval_decision = NULL WHERE id = :pid",
+        ):
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                raw_conn.execute(text(restore_sql), {"pid": promo_app_id})
+                raw_conn.commit()
+            raw_conn.rollback()
+
+        # Even after archiving a revoked promotion, re-evaluating back to pending MUST fail
+        raw_conn.rollback()
+
+    with manager.get_session_factory()() as arch_rev_s:
+        arch_rev = _PgGov(settings=settings).archive_paper_deployment(
+            arch_rev_s,
+            promo_app_id,
+            provided_token="pg-local-secret-token",
+            reason="Archive revoked",
+        )
+        assert arch_rev.current_state == "PAPER_ARCHIVED"
+        assert arch_rev.approval_decision == "REVOKED"
+        arch_rev_s.commit()
+
+    with manager.get_engine().connect() as raw_conn:
+        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+            raw_conn.execute(
+                text(
+                    "UPDATE strategy_promotions SET current_state = 'RESEARCH_VALIDATION_PENDING' "
+                    "WHERE id = :pid"
+                ),
+                {"pid": promo_app_id},
+            )
+            raw_conn.commit()
+        raw_conn.rollback()
+
+        # 12. Attempt to modify approval history after revocation
+        for hist_sql in (
+            "UPDATE strategy_promotions SET approval_notes = 'erased history' WHERE id = :pid",
+            "UPDATE strategy_promotions SET rejection_reason = 'clean reason' WHERE id = :pid",
+            "UPDATE strategy_promotions SET reviewer_id = 'someone-else' WHERE id = :pid",
+            "UPDATE strategy_promotions SET approval_timestamp = NULL WHERE id = :pid",
+            "UPDATE strategy_promotions SET approved_risk_config_json = '{}'::jsonb "
+            "WHERE id = :pid",
+        ):
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                raw_conn.execute(text(hist_sql), {"pid": promo_app_id})
+                raw_conn.commit()
+            raw_conn.rollback()
+
+    from unittest.mock import patch as _pg_patch
+
+    # 16. Transaction rollback when audit-event insertion fails leaves zero partial changes
+    _, promo_rb_id, _ = _new_eligible_promo()
+    with manager.get_session_factory()() as rb_s:
+        gov_rb = _PgGov(settings=settings)
+        with _pg_patch.object(
+            gov_rb._audit,
+            "record",
+            side_effect=RuntimeError("Injected audit persistence failure"),
+        ):
+            try:
+                gov_rb.review_promotion(
+                    rb_s,
+                    promo_rb_id,
+                    decision="APPROVED",
+                    provided_token="pg-local-secret-token",
+                    account_id=account_id,
+                    starting_paper_capital=Decimal("10000.00"),
+                    approval_notes="Should roll back completely",
+                    override_warnings=True,
+                )
+                pytest.fail("Expected audit failure exception")
+            except RuntimeError:
+                rb_s.rollback()
+
+    with manager.get_session_factory()() as chk_s:
+        rb_row = chk_s.get(_PgPromo, promo_rb_id)
+        assert rb_row is not None
+        assert rb_row.current_state == "ELIGIBLE_FOR_REVIEW"
+        assert rb_row.approval_decision is None
+        assert (
+            chk_s.execute(
+                _pg_sel(_PgSnap).where(_PgSnap.promotion_id == promo_rb_id)
+            ).scalar_one_or_none()
+            is None
+        )
+
+    # 17. Concurrent activation vs revocation race preserves coherent final state and audit log
+    _, promo_race_id, _ = _new_eligible_promo()
+    with manager.get_session_factory()() as prep_race_s:
+        _, race_snap = _PgGov(settings=settings).review_promotion(
+            prep_race_s,
+            promo_race_id,
+            decision="APPROVED",
+            provided_token="pg-local-secret-token",
+            account_id=account_id,
+            starting_paper_capital=Decimal("10000.00"),
+            approval_notes="Prepare concurrent activate vs revoke race",
+            override_warnings=True,
+        )
+        assert race_snap is not None
+        race_snap_id = race_snap.id
+        prep_race_s.commit()
+
+    race_barrier = _th.Barrier(2)
+
+    def _activate_or_revoke(op_name: str) -> str:
+        race_barrier.wait(timeout=10.0)
+        with manager.get_session_factory()() as t_s:
+            try:
+                t_gov = _PgGov(settings=settings)
+                if op_name == "ACTIVATE":
+                    t_gov.activate_paper_deployment(
+                        t_s, race_snap_id, provided_token="pg-local-secret-token"
+                    )
+                else:
+                    t_gov.revoke_promotion(
+                        t_s,
+                        promo_race_id,
+                        reason="Concurrent emergency revocation",
+                        provided_token="pg-local-secret-token",
+                    )
+                t_s.commit()
+                return f"{op_name}_WIN"
+            except _PgConflict:
+                t_s.rollback()
+                return f"{op_name}_CONFLICT"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        race_res = list(pool.map(_activate_or_revoke, ["ACTIVATE", "REVOKE"]))
+    assert sum(1 for r in race_res if r.endswith("_WIN")) == 1
+    assert sum(1 for r in race_res if r.endswith("_CONFLICT")) == 1
+
+    with manager.get_session_factory()() as verify_s:
+        final_p = verify_s.get(_PgPromo, promo_race_id)
+        final_sn = verify_s.get(_PgSnap, race_snap_id)
+        pae_rows = list(
+            verify_s.execute(_pg_sel(_PgPae).where(_PgPae.promotion_id == promo_race_id))
+            .scalars()
+            .all()
+        )
+        assert final_p is not None and final_sn is not None
+        if "REVOKE_WIN" in race_res:
+            assert final_p.current_state == "PAPER_REJECTED"
+            assert final_p.approval_decision == "REVOKED"
+            assert final_sn.deployment_status == "ARCHIVED"
+            assert any(e.action == "HUMAN_REVOKED" for e in pae_rows)
+        else:
+            assert final_p.current_state == "PAPER_ACTIVE"
+            assert final_p.approval_decision == "APPROVED"
+            assert final_sn.deployment_status == "ACTIVE"
+            assert any(e.action == "PAPER_ACTIVATED" for e in pae_rows)
+
+    _verify_least_privilege_runtime_role_postgres(
+        manager=manager,
+        settings=settings,
+        backtest_run_id=backtest_run_id,
+        account_id=account_id,
+    )
+
+
+def _verify_least_privilege_runtime_role_postgres(
+    *,
+    manager: DatabaseManager,
+    settings: Settings,
+    backtest_run_id: uuid.UUID,
+    account_id: uuid.UUID,
+) -> None:
+    """Verify NOSUPERUSER non-owner runtime role can run workflows but cannot bypass triggers."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    from backend.governance.eligibility import EligibilityPolicyConfig as _LpPol
+    from backend.governance.service import PromotionGovernanceService as _LpGov
+    from backend.storage.database import DatabaseManager as _LpMgr
+    from backend.storage.database import check_database_privileges as _chk_priv
+
+    assert settings.DATABASE_URL is not None
+    admin_priv = _chk_priv(settings)
+    assert admin_priv is not None
+    assert admin_priv.least_privilege_compliant is False
+
+    lp_role = f"pqts_app_{uuid.uuid4().hex[:10]}"
+    lp_pwd = f"Lp!{uuid.uuid4().hex}"
+    with manager.get_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as adm:
+        adm.execute(text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role})
+        adm.execute(text("SELECT set_config('alogotrade.lp_pwd', :p, false)"), {"p": lp_pwd})
+        try:
+            adm.execute(
+                text(
+                    "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                    "p text := current_setting('alogotrade.lp_pwd'); "
+                    "BEGIN EXECUTE format("
+                    "'CREATE ROLE %I WITH LOGIN PASSWORD %L "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS', "
+                    "r, p); END $$;"
+                )
+            )
+        finally:
+            adm.execute(text("SELECT set_config('alogotrade.lp_pwd', '', false)"))
+            adm.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+        adm.execute(text("SELECT grant_quant_runtime_privileges(:r)"), {"r": lp_role})
+
+    parsed = urlsplit(settings.DATABASE_URL.get_secret_value())
+    host_part = parsed.hostname or "127.0.0.1"
+    port_part = f":{parsed.port}" if parsed.port else ""
+    lp_url = urlunsplit(
+        (parsed.scheme, f"{lp_role}:{lp_pwd}@{host_part}{port_part}", parsed.path, parsed.query, "")
+    )
+    lp_settings = settings.model_copy(update={"DATABASE_URL": lp_url})
+    lp_mgr = _LpMgr(lp_settings)
+    try:
+        lp_priv = _chk_priv(lp_settings)
+        assert lp_priv is not None
+        assert lp_priv.current_user == lp_role
+        assert lp_priv.is_superuser is False
+        assert lp_priv.owns_governance_tables is False
+        assert lp_priv.least_privilege_compliant is True
+
+        # Legitimate full governance workflow succeeds under least-privilege runtime role
+        with lp_mgr.get_session_factory()() as lp_s:
+            gov = _LpGov(settings=lp_settings)
+            sv_lp, p_lp = gov.create_strategy_version(
+                lp_s,
+                backtest_run_id=backtest_run_id,
+                provided_token="pg-research-secret-token",
+            )
+            assert (
+                gov.run_independent_validation(
+                    lp_s, sv_lp.id, provided_token="pg-research-secret-token"
+                ).validation_status
+                == "PASSED"
+            )
+            gov.evaluate_eligibility(
+                lp_s,
+                p_lp.id,
+                policy=_LpPol(
+                    require_walk_forward=False,
+                    require_verified_calendar=False,
+                    max_drawdown_pct=None,
+                    max_annualized_volatility_pct=None,
+                    min_sample_bars=5,
+                    min_trades_count=0,
+                ),
+                provided_token="pg-research-secret-token",
+            )
+            p_lp, snap_lp = gov.review_promotion(
+                lp_s,
+                p_lp.id,
+                decision="APPROVED",
+                provided_token="pg-local-secret-token",
+                account_id=account_id,
+                starting_paper_capital=Decimal("10000.00"),
+                approval_notes="Least-privilege approval workflow verified",
+                override_warnings=True,
+            )
+            assert snap_lp is not None
+            gov.revoke_promotion(
+                lp_s,
+                p_lp.id,
+                reason="Least-privilege revocation check",
+                provided_token="pg-local-secret-token",
+            )
+            lp_s.commit()
+
+        # Runtime role CANNOT disable triggers, drop triggers, replace functions, or alter ACLs
+        with lp_mgr.get_engine().connect() as lp_conn:
+            for privileged_sql in (
+                "ALTER TABLE strategy_promotions DISABLE TRIGGER ALL",
+                "DROP TRIGGER trg_strategy_promotions_commit_coherence ON strategy_promotions",
+                "CREATE OR REPLACE FUNCTION guard_strategy_promotion_state_transition() "
+                "RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql",
+                "SELECT grant_quant_runtime_privileges(current_user)",
+                "UPDATE strategy_versions SET parameters_json = '{}'::jsonb",
+                "DELETE FROM promotion_audit_events",
+                "DELETE FROM strategy_promotions",
+                "TRUNCATE TABLE audit_events CASCADE",
+            ):
+                with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                    lp_conn.execute(text(privileged_sql))
+                    lp_conn.commit()
+                lp_conn.rollback()
+    finally:
+        lp_mgr.dispose()
+        with (
+            manager.get_engine()
+            .connect()
+            .execution_options(isolation_level="AUTOCOMMIT") as adm_clean
+        ):
+            adm_clean.execute(
+                text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+            )
+            try:
+                adm_clean.execute(
+                    text(
+                        "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); BEGIN "
+                        "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN "
+                        "  EXECUTE format("
+                        "    'REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM %I', r); "
+                        "  EXECUTE format("
+                        "    'REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM %I', "
+                        "    r); "
+                        "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA public FROM %I', r); "
+                        "  EXECUTE format('DROP ROLE %I', r); "
+                        "END IF; END $$;"
+                    )
+                )
+            finally:
+                adm_clean.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
