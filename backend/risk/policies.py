@@ -32,6 +32,7 @@ class RiskPolicyService:
             enforce_market_hours=True,
             allow_short_selling=False,
             daily_loss_scope="ACCOUNT",
+            kill_switch_enabled=False,
             is_active=True,
             updated_at=datetime.now(UTC),
         )
@@ -60,6 +61,7 @@ class RiskPolicyService:
         max_daily_loss: Decimal,
         max_open_orders: int,
         enforce_market_hours: bool,
+        kill_switch_enabled: bool | None = None,
     ) -> RiskPolicyModel:
         """Update active risk policy parameters while keeping short-selling disabled."""
         if max_order_notional <= 0 or max_daily_loss <= 0:
@@ -75,6 +77,8 @@ class RiskPolicyService:
         policy.max_daily_loss = max_daily_loss
         policy.max_open_orders = max_open_orders
         policy.enforce_market_hours = enforce_market_hours
+        if kill_switch_enabled is not None:
+            policy.kill_switch_enabled = bool(kill_switch_enabled)
         policy.allow_short_selling = False  # Phase 1 enforces long-only 1x cash trading.
         policy.updated_at = datetime.now(UTC)
         session.flush()

@@ -69,15 +69,18 @@ from backend.validation.reference_verifier import (
 _GOVERNANCE_LOCK_KEY = 5512026
 
 ACTION_ALLOWED_ROLES: dict[str, tuple[str, ...]] = {
+    "VERSION_CREATE": ("PORTFOLIO_MANAGER", "RESEARCH_OWNER"),
+    "VALIDATION_RUN": ("PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"),
+    "VALIDATION_INVALIDATE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
+    "ELIGIBILITY_EVALUATE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"),
     "REVIEW_APPROVE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
     "REVIEW_REJECT": ("PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"),
+    "REVIEW_REVOKE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
     "DEPLOYMENT_ACTIVATE": ("PORTFOLIO_MANAGER",),
     "DEPLOYMENT_PAUSE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
     "DEPLOYMENT_RESUME": ("PORTFOLIO_MANAGER",),
     "DEPLOYMENT_REVISE": ("PORTFOLIO_MANAGER",),
     "DEPLOYMENT_ARCHIVE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
-    "VALIDATION_RUN": ("PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"),
-    "VALIDATION_INVALIDATE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
 }
 
 
@@ -301,6 +304,15 @@ class PromotionGovernanceService:
                 f"Reviewer identity '{authenticated_reviewer}' is disabled; fail-closed."
             )
 
+        exp_map = self._settings.PROMOTION_REVIEWER_TOKEN_EXPIRES_AT
+        for exp_id, exp_at in exp_map.items():
+            if exp_id.strip().lower() == authenticated_reviewer.lower():
+                if datetime.now(UTC) >= exp_at:
+                    raise AuthorizationError(
+                        f"Reviewer credential for '{authenticated_reviewer}' expired at "
+                        f"{exp_at.isoformat()}; fail-closed."
+                    )
+
         if raw_allowlist and authenticated_reviewer.lower() not in set(allowlist_lower):
             raise AuthorizationError(
                 f"Reviewer identity '{authenticated_reviewer}' is not in "
@@ -364,12 +376,83 @@ class PromotionGovernanceService:
             f"(requires one of {list(allowed_for_action)})."
         )
 
+    def _verify_strategy_version_hash(self, sv: StrategyVersionModel) -> None:
+        recomputed = _canonical_sha256(
+            {
+                "strategy_id": sv.strategy_id,
+                "version_number": sv.version_number,
+                "source_ref": sv.strategy_source_ref,
+                "parameters": dict(sv.parameters_json or {}),
+                "universe": list(sv.instrument_universe_json or []),
+                "timeframe": sv.timeframe,
+                "risk_config": dict(sv.risk_config_json or {}),
+                "backtest_run_id": str(sv.backtest_run_id),
+                "dataset_checksum_sha256": sv.dataset_checksum_sha256,
+                "fee_schedule_code": sv.fee_schedule_code,
+                "slippage_bps": format_decimal(sv.slippage_bps),
+            }
+        )
+        if recomputed != sv.config_hash_sha256:
+            raise ConflictError(
+                "StrategyVersion config_hash_sha256 mismatch; version integrity compromised."
+            )
+        risk_cfg = dict(sv.risk_config_json or {})
+        if bool(risk_cfg.get("allow_short_selling", False)) or str(
+            risk_cfg.get("leverage", "1.0")
+        ) not in {"1", "1.0"}:
+            raise ConflictError("StrategyVersion violates 1x long-only cash-settled invariants.")
+
+    def _verify_snapshot_integrity(
+        self,
+        sv: StrategyVersionModel,
+        snap: PaperDeploymentSnapshotModel,
+    ) -> None:
+        self._verify_strategy_version_hash(sv)
+        if snap.strategy_version_id != sv.id:
+            raise ConflictError("Snapshot strategy_version_id mismatch.")
+        if dict(snap.parameters_json or {}) != dict(sv.parameters_json or {}):
+            raise ConflictError("Deployment snapshot parameters diverged from StrategyVersion.")
+        if list(snap.instrument_universe_json or []) != list(sv.instrument_universe_json or []):
+            raise ConflictError("Deployment snapshot universe diverged from StrategyVersion.")
+        if (
+            snap.dataset_id != sv.dataset_id
+            or snap.dataset_checksum_sha256 != sv.dataset_checksum_sha256
+        ):
+            raise ConflictError(
+                "Deployment snapshot dataset reference diverged from StrategyVersion."
+            )
+        snap_rc = dict(snap.risk_config_json or {})
+        if bool(snap_rc.get("allow_short_selling", False)) or str(
+            snap_rc.get("leverage", "1.0")
+        ) not in {"1", "1.0"}:
+            raise ConflictError("Deployment snapshot violates 1x long-only risk invariants.")
+        recomputed_snap = _canonical_sha256(
+            {
+                "strategy_version_id": str(snap.strategy_version_id),
+                "snapshot_version": snap.snapshot_version,
+                "account_id": str(snap.account_id),
+                "instrument_id": str(snap.instrument_id),
+                "parameters": dict(snap.parameters_json or {}),
+                "risk_config": dict(snap.risk_config_json or {}),
+                "starting_paper_capital": format_decimal(round_money(snap.starting_paper_capital)),
+                "fee_schedule_code": snap.fee_schedule_code,
+                "dataset_checksum_sha256": snap.dataset_checksum_sha256,
+                "session_config": dict(snap.session_config_json or {}),
+            }
+        )
+        if recomputed_snap != snap.snapshot_checksum_sha256:
+            raise ConflictError(
+                "PaperDeploymentSnapshot snapshot_checksum_sha256 mismatch; "
+                "deployment snapshot integrity compromised."
+            )
+
     def create_strategy_version(
         self,
         session: Session,
         *,
         backtest_run_id: uuid.UUID,
-        created_by: str = "researcher",
+        created_by: str | None = None,
+        provided_token: str | None = None,
         version_tag: str | None = None,
         walk_forward_experiment_id: uuid.UUID | None = None,
         monte_carlo_experiment_id: uuid.UUID | None = None,
@@ -382,6 +465,11 @@ class PromotionGovernanceService:
     ) -> tuple[StrategyVersionModel, StrategyPromotionModel]:
         """Create an immutable StrategyVersion and initial DRAFT StrategyPromotion."""
         self._assert_no_live_trading()
+        auth_actor, auth_role = self.validate_reviewer_authorization(
+            required_action="VERSION_CREATE",
+            claimed_reviewer_id=created_by,
+            provided_token=provided_token,
+        )
         if idempotency_key:
             existing_sv = session.execute(
                 select(StrategyVersionModel).where(
@@ -389,6 +477,10 @@ class PromotionGovernanceService:
                 )
             ).scalar_one_or_none()
             if existing_sv is not None:
+                if existing_sv.backtest_run_id != backtest_run_id:
+                    raise ConflictError(
+                        "idempotency_key is already bound to a different backtest_run_id."
+                    )
                 existing_promo = session.execute(
                     select(StrategyPromotionModel).where(
                         StrategyPromotionModel.strategy_version_id == existing_sv.id
@@ -444,7 +536,7 @@ class PromotionGovernanceService:
                         f"{exp_label} must reference a '{expected_type}' experiment."
                     )
 
-        clean_actor = created_by.strip() or "researcher"
+        clean_actor = auth_actor
         next_ver_num = (
             session.execute(
                 select(func.coalesce(func.max(StrategyVersionModel.version_number), 0)).where(
@@ -639,17 +731,24 @@ class PromotionGovernanceService:
         promotion_id: uuid.UUID,
         *,
         policy: EligibilityPolicyConfig | None = None,
-        actor: str = "researcher",
+        actor: str | None = None,
+        provided_token: str | None = None,
         request_id: str = "governance-evaluate",
     ) -> tuple[StrategyPromotionModel, dict[str, object]]:
         """Transition version into RESEARCH_VALIDATION_PENDING and evaluate eligibility gates."""
         self._assert_no_live_trading()
+        auth_actor, auth_role = self.validate_reviewer_authorization(
+            required_action="ELIGIBILITY_EVALUATE",
+            claimed_reviewer_id=actor,
+            provided_token=provided_token,
+        )
         promo = self._lock_promotion(session, promotion_id)
         sv = session.get(StrategyVersionModel, promo.strategy_version_id)
         if sv is None:
             raise ResourceNotFoundError(
                 f"Strategy version '{promo.strategy_version_id}' not found."
             )
+        self._verify_strategy_version_hash(sv)
 
         if promo.current_state in {
             "APPROVED_FOR_PAPER",
@@ -678,7 +777,7 @@ class PromotionGovernanceService:
                 actor="system:eligibility_evaluator",
                 request_id=request_id,
                 reason="Submitted strategy version to research eligibility gate.",
-                evidence={"untrusted_client_actor_claim": actor.strip() or None},
+                evidence={"triggered_by": auth_actor, "reviewer_role": auth_role},
             )
 
         calendar = session.get(TradingCalendarModel, sv.calendar_code)
@@ -721,10 +820,89 @@ class PromotionGovernanceService:
             evidence={
                 "overall_status": overall,
                 "summary": report.get("summary"),
-                "untrusted_client_actor_claim": actor.strip() or None,
+                "triggered_by": auth_actor,
+                "reviewer_role": auth_role,
             },
         )
         return promo, report
+
+    def revoke_promotion(
+        self,
+        session: Session,
+        promotion_id: uuid.UUID,
+        *,
+        reason: str,
+        actor: str | None = None,
+        reviewer_role: str | None = None,
+        provided_token: str | None = None,
+        request_id: str = "governance-revoke",
+    ) -> StrategyPromotionModel:
+        """Explicitly revoke an approved/paused promotion, disabling deployment activation."""
+        self._assert_no_live_trading()
+        auth_actor, auth_role = self.validate_reviewer_authorization(
+            required_action="REVIEW_REVOKE",
+            claimed_reviewer_id=actor,
+            claimed_reviewer_role=reviewer_role,
+            provided_token=provided_token,
+        )
+        clean_reason = reason.strip()
+        if len(clean_reason) < 3:
+            raise DomainValidationError("Revocation reason must be at least 3 characters.")
+
+        self._acquire_governance_lock(session)
+        promo = self._lock_promotion(session, promotion_id)
+        sv = session.get(StrategyVersionModel, promo.strategy_version_id)
+        if sv is None:
+            raise ResourceNotFoundError(
+                f"Strategy version '{promo.strategy_version_id}' not found."
+            )
+        if promo.current_state not in {"APPROVED_FOR_PAPER", "PAPER_PAUSED"}:
+            raise ConflictError(
+                "Can only revoke promotions in 'APPROVED_FOR_PAPER' or 'PAPER_PAUSED' state "
+                f"(current: '{promo.current_state}')."
+            )
+
+        snaps = list(
+            session.execute(
+                select(PaperDeploymentSnapshotModel).where(
+                    PaperDeploymentSnapshotModel.promotion_id == promo.id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        now_utc = datetime.now(UTC)
+        for snap in snaps:
+            if snap.paper_session_id is not None:
+                ps = session.get(PaperTradingSessionModel, snap.paper_session_id)
+                if ps is not None and ps.status != PaperSessionStatus.STOPPED.value:
+                    self._paper_engine.stop_session(
+                        session,
+                        ps.id,
+                        cancel_open_orders=True,
+                        reason=f"Approval revoked: {clean_reason}",
+                        request_id=request_id,
+                    )
+            if snap.deployment_status != "ARCHIVED":
+                snap.deployment_status = "ARCHIVED"
+                snap.updated_at = now_utc
+
+        promo.reviewer_id = auth_actor
+        promo.reviewer_role = auth_role
+        promo.approval_decision = "REVOKED"
+        promo.rejection_reason = clean_reason[:500]
+        self._record_transition(
+            session,
+            promo=promo,
+            version=sv,
+            to_state="PAPER_REJECTED",
+            action="HUMAN_REVOKED",
+            actor=auth_actor,
+            request_id=request_id,
+            reason=clean_reason[:500],
+            evidence={"reviewer_role": auth_role},
+        )
+        return promo
 
     def review_promotion(
         self,
@@ -762,6 +940,29 @@ class PromotionGovernanceService:
 
         self._acquire_governance_lock(session)
 
+        req_hash = _canonical_sha256(
+            {
+                "promotion_id": str(promotion_id),
+                "decision": clean_decision,
+                "reviewer_id": clean_reviewer,
+                "account_id": str(account_id) if account_id else None,
+                "starting_paper_capital": (
+                    format_decimal(round_money(starting_paper_capital))
+                    if starting_paper_capital is not None
+                    else None
+                ),
+                "slippage_bps": format_decimal(slippage_bps) if slippage_bps is not None else None,
+                "max_participation_rate": (
+                    format_decimal(max_participation_rate)
+                    if max_participation_rate is not None
+                    else None
+                ),
+                "fee_schedule_code": fee_schedule_code,
+                "gap_policy": gap_policy.strip().upper(),
+                "override_warnings": override_warnings,
+            }
+        )
+
         if idempotency_key:
             existing_snap = session.execute(
                 select(PaperDeploymentSnapshotModel).where(
@@ -769,9 +970,12 @@ class PromotionGovernanceService:
                 )
             ).scalar_one_or_none()
             if existing_snap is not None:
-                if existing_snap.promotion_id != promotion_id:
+                if existing_snap.promotion_id != promotion_id or (
+                    existing_snap.idempotency_request_hash is not None
+                    and existing_snap.idempotency_request_hash != req_hash
+                ):
                     raise ConflictError(
-                        "idempotency_key is already bound to a different promotion."
+                        "idempotency_key replay with mismatched promotion or parameters rejected."
                     )
                 promo_existing = self._lock_promotion(session, existing_snap.promotion_id)
                 return promo_existing, existing_snap
@@ -782,6 +986,7 @@ class PromotionGovernanceService:
             raise ResourceNotFoundError(
                 f"Strategy version '{promo.strategy_version_id}' not found."
             )
+        self._verify_strategy_version_hash(sv)
 
         if promo.current_state != "ELIGIBLE_FOR_REVIEW":
             raise ConflictError(
@@ -815,7 +1020,17 @@ class PromotionGovernanceService:
             )
             return promo, None
 
-        # Approval branch: fail-closed checks on eligibility, data, calendar, and risk policy
+        # Approval branch: prevent self-approval & fail-closed on eligibility/risk/kill-switch
+        if sv.created_by.strip().lower() == clean_reviewer.lower():
+            raise AuthorizationError(
+                f"Self-approval forbidden: reviewer '{clean_reviewer}' cannot approve "
+                "their own strategy version submission."
+            )
+        if self._settings.TRADING_MODE != "paper":
+            raise ConflictError(
+                f"Approval blocked: TRADING_MODE is '{self._settings.TRADING_MODE}' "
+                "(must be 'paper')."
+            )
         if promo.eligibility_status == "BLOCKED" or promo.eligibility_status == "NOT_EVALUATED":
             raise ConflictError(
                 f"Cannot approve promotion when eligibility_status is '{promo.eligibility_status}'."
@@ -904,8 +1119,10 @@ class PromotionGovernanceService:
                 f"instrument currency {instrument.currency}."
             )
 
-        # Enforce RiskPolicy & calendar trust rules directly
+        # Enforce RiskPolicy, kill-switch & calendar trust rules directly
         policy = self._risk_policies.get_active_policy(session)
+        if getattr(policy, "kill_switch_enabled", False):
+            raise ConflictError("Approval blocked: emergency risk policy kill switch is enabled.")
         if policy.enforce_market_hours:
             cal_row_check = session.get(TradingCalendarModel, instrument.calendar_code)
             if cal_row_check is None:
@@ -969,6 +1186,10 @@ class PromotionGovernanceService:
                 str((sv.execution_assumptions_json or {}).get("max_participation_rate", "0.10"))
             )
         )
+        if eff_slip < ZERO:
+            raise DomainValidationError("slippage_bps cannot be negative.")
+        if eff_part <= ZERO or eff_part > Decimal("1"):
+            raise DomainValidationError("max_participation_rate must be in (0, 1].")
         resolved_fee = self._fees.resolve_for_instrument(
             session,
             schedule_code=fee_schedule_code or sv.fee_schedule_code,
@@ -1050,6 +1271,7 @@ class PromotionGovernanceService:
             approved_by=clean_reviewer,
             approved_at=now_utc,
             idempotency_key=idempotency_key,
+            idempotency_request_hash=req_hash if idempotency_key else None,
             created_at=now_utc,
             updated_at=now_utc,
         )
@@ -1131,11 +1353,21 @@ class PromotionGovernanceService:
 
         if (
             promo.current_state != "APPROVED_FOR_PAPER"
+            or promo.approval_decision != "APPROVED"
             or snap.deployment_status != "APPROVED_READY"
         ):
             raise ConflictError(
                 f"Cannot activate snapshot in promotion state '{promo.current_state}' / "
+                f"decision '{promo.approval_decision}' / "
                 f"deployment_status '{snap.deployment_status}'."
+            )
+
+        self._verify_snapshot_integrity(sv, snap)
+
+        act_policy = self._risk_policies.get_active_policy(session)
+        if getattr(act_policy, "kill_switch_enabled", False):
+            raise ConflictError(
+                "Deployment activation blocked: emergency risk policy kill switch is enabled."
             )
 
         # Verify dataset integrity, independent validation, & calendar trust again at activation
@@ -1332,13 +1564,52 @@ class PromotionGovernanceService:
         sv = session.get(StrategyVersionModel, snap.strategy_version_id)
         if sv is None:
             raise ResourceNotFoundError(f"Strategy version '{snap.strategy_version_id}' not found.")
+        res_policy = self._risk_policies.get_active_policy(session)
+        if getattr(res_policy, "kill_switch_enabled", False):
+            raise ConflictError(
+                "Deployment resume blocked: emergency risk policy kill switch is enabled."
+            )
         if promo.current_state == "PAPER_ACTIVE" and snap.deployment_status == "ACTIVE":
             return snap
-        if promo.current_state != "PAPER_PAUSED":
-            raise ConflictError(f"Cannot resume deployment in state '{promo.current_state}'.")
+        if promo.current_state != "PAPER_PAUSED" or promo.approval_decision != "APPROVED":
+            raise ConflictError(
+                f"Cannot resume deployment in state '{promo.current_state}' "
+                f"(approval_decision='{promo.approval_decision}')."
+            )
 
-        policy = self._risk_policies.get_active_policy(session)
-        if policy.enforce_market_hours:
+        self._verify_snapshot_integrity(sv, snap)
+        res_dataset = session.get(HistoricalDatasetModel, snap.dataset_id)
+        if res_dataset is None or res_dataset.checksum_sha256 != snap.dataset_checksum_sha256:
+            raise ConflictError("Deployment resume blocked: dataset missing or checksum drifted.")
+        res_bt = session.get(BacktestRunModel, sv.backtest_run_id)
+        if res_bt is None:
+            raise ConflictError("Deployment resume blocked: linked backtest missing.")
+        res_val = session.execute(
+            select(ValidationRunModel)
+            .where(ValidationRunModel.strategy_version_id == sv.id)
+            .order_by(ValidationRunModel.validation_timestamp.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        res_max_age = int(
+            str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+        )
+        res_req_port = bool(
+            (promo.eligibility_policy_json or {}).get("require_portfolio_research", False)
+        )
+        res_failures = verify_persisted_validation_evidence(
+            res_val,
+            version=sv,
+            backtest=res_bt,
+            dataset=res_dataset,
+            now_utc=datetime.now(UTC),
+            max_age_hours=res_max_age,
+            require_portfolio_research=res_req_port,
+        )
+        if res_failures:
+            raise ConflictError(
+                "Deployment resume blocked by invalid/stale validation: " + "; ".join(res_failures)
+            )
+        if res_policy.enforce_market_hours:
             cal_row_res = session.get(TradingCalendarModel, snap.calendar_code)
             if cal_row_res is None:
                 raise ConflictError(f"Resume blocked: calendar '{snap.calendar_code}' missing.")
@@ -1651,6 +1922,13 @@ class PromotionGovernanceService:
                 f"Controlled snapshot revision requires APPROVED_FOR_PAPER or PAPER_PAUSED "
                 f"(current: '{promo.current_state}'; pause active sessions first)."
             )
+        if promo.approval_decision != "APPROVED":
+            raise ConflictError("Cannot revise snapshot for non-approved/revoked promotion.")
+        self._verify_snapshot_integrity(sv, old_snap)
+        if sv.created_by.strip().lower() == clean_reviewer.lower():
+            raise AuthorizationError(
+                "Self-approval forbidden: submitter cannot revise their own deployment capital."
+            )
         if starting_paper_capital <= ZERO:
             raise DomainValidationError("starting_paper_capital must be positive.")
 
@@ -1825,15 +2103,15 @@ class PromotionGovernanceService:
         idempotency_key: str | None = None,
         request_id: str = "governance-validate",
     ) -> ValidationRunModel:
-        """Execute machine-generated independent checks; never trusts unauthenticated actor."""
-        auth_trigger: str | None = None
-        if provided_token is not None and provided_token.strip():
-            auth_trigger, _ = self.validate_reviewer_authorization(
-                required_action="VALIDATION_RUN",
-                claimed_reviewer_id=actor,
-                provided_token=provided_token,
-            )
+        """Execute machine-generated independent checks using authenticated trigger identity."""
+        auth_trigger, _ = self.validate_reviewer_authorization(
+            required_action="VALIDATION_RUN",
+            claimed_reviewer_id=actor,
+            provided_token=provided_token,
+        )
         sv = session.get(StrategyVersionModel, strategy_version_id)
+        if sv is not None:
+            self._verify_strategy_version_hash(sv)
         eff_port_id = portfolio_experiment_id
         if eff_port_id is None and sv is not None:
             raw_pid = (sv.risk_config_json or {}).get("portfolio_experiment_id")

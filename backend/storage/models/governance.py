@@ -46,9 +46,13 @@ PROMOTION_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "ELIGIBLE_FOR_REVIEW": frozenset(
         {"APPROVED_FOR_PAPER", "PAPER_REJECTED", "RESEARCH_VALIDATION_PENDING"}
     ),
-    "APPROVED_FOR_PAPER": frozenset({"PAPER_ACTIVE", "PAPER_PAUSED", "PAPER_ARCHIVED"}),
+    "APPROVED_FOR_PAPER": frozenset(
+        {"PAPER_ACTIVE", "PAPER_PAUSED", "PAPER_REJECTED", "PAPER_ARCHIVED"}
+    ),
     "PAPER_ACTIVE": frozenset({"PAPER_PAUSED", "PAPER_ARCHIVED"}),
-    "PAPER_PAUSED": frozenset({"PAPER_ACTIVE", "PAPER_ARCHIVED"}),
+    "PAPER_PAUSED": frozenset(
+        {"PAPER_ACTIVE", "APPROVED_FOR_PAPER", "PAPER_REJECTED", "PAPER_ARCHIVED"}
+    ),
     "PAPER_REJECTED": frozenset({"PAPER_ARCHIVED"}),
     # Reactivating an archived strategy requires fresh validation & fresh human review.
     "PAPER_ARCHIVED": frozenset({"RESEARCH_VALIDATION_PENDING"}),
@@ -352,6 +356,7 @@ class PaperDeploymentSnapshotModel(Base):
     approved_by: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    idempotency_request_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -516,6 +521,7 @@ _IMMUTABLE_PDS_COLUMNS: tuple[str, ...] = (
     "snapshot_checksum_sha256",
     "approved_by",
     "approved_at",
+    "idempotency_request_hash",
     "created_at",
 )
 
@@ -531,6 +537,11 @@ def _guard_snapshot_immutability(mapper: object, connection: object, target: obj
             raise ConflictError(
                 f"PaperDeploymentSnapshotModel.{col} is immutable; create a new snapshot version."
             )
+    ps_hist = state.attrs["paper_session_id"].history
+    if ps_hist.has_changes() and ps_hist.deleted and ps_hist.deleted[0] is not None:
+        raise ConflictError(
+            "PaperDeploymentSnapshotModel.paper_session_id cannot be reassigned once bound."
+        )
 
 
 def _guard_snapshot_delete(mapper: object, connection: object, target: object) -> None:
@@ -619,5 +630,175 @@ event.listen(
         "CREATE TRIGGER IF NOT EXISTS trg_promotion_audit_events_no_delete "
         "BEFORE DELETE ON promotion_audit_events "
         "BEGIN SELECT RAISE(ABORT, 'promotion_audit_events records are immutable'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    StrategyVersionModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_strategy_versions_no_delete "
+        "BEFORE DELETE ON strategy_versions "
+        "BEGIN SELECT RAISE(ABORT, 'strategy_versions records cannot be deleted'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    StrategyVersionModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_strategy_versions_immutable "
+        "BEFORE UPDATE ON strategy_versions "
+        "WHEN OLD.strategy_id IS NOT NEW.strategy_id "
+        "OR OLD.version_number IS NOT NEW.version_number "
+        "OR OLD.version_tag IS NOT NEW.version_tag "
+        "OR OLD.config_hash_sha256 IS NOT NEW.config_hash_sha256 "
+        "OR OLD.strategy_source_ref IS NOT NEW.strategy_source_ref "
+        "OR OLD.strategy_code_version IS NOT NEW.strategy_code_version "
+        "OR OLD.parameters_json IS NOT NEW.parameters_json "
+        "OR OLD.instrument_universe_json IS NOT NEW.instrument_universe_json "
+        "OR OLD.market_region IS NOT NEW.market_region "
+        "OR OLD.timeframe IS NOT NEW.timeframe "
+        "OR OLD.indicator_config_json IS NOT NEW.indicator_config_json "
+        "OR OLD.entry_rules IS NOT NEW.entry_rules "
+        "OR OLD.exit_rules IS NOT NEW.exit_rules "
+        "OR OLD.position_sizing_rule IS NOT NEW.position_sizing_rule "
+        "OR OLD.risk_constraints_rule IS NOT NEW.risk_constraints_rule "
+        "OR OLD.risk_config_json IS NOT NEW.risk_config_json "
+        "OR OLD.backtest_run_id IS NOT NEW.backtest_run_id "
+        "OR OLD.walk_forward_experiment_id IS NOT NEW.walk_forward_experiment_id "
+        "OR OLD.monte_carlo_experiment_id IS NOT NEW.monte_carlo_experiment_id "
+        "OR OLD.bootstrap_experiment_id IS NOT NEW.bootstrap_experiment_id "
+        "OR OLD.overfitting_experiment_id IS NOT NEW.overfitting_experiment_id "
+        "OR OLD.sensitivity_experiment_id IS NOT NEW.sensitivity_experiment_id "
+        "OR OLD.dataset_id IS NOT NEW.dataset_id "
+        "OR OLD.dataset_version IS NOT NEW.dataset_version "
+        "OR OLD.dataset_checksum_sha256 IS NOT NEW.dataset_checksum_sha256 "
+        "OR OLD.data_provenance_json IS NOT NEW.data_provenance_json "
+        "OR OLD.calendar_code IS NOT NEW.calendar_code "
+        "OR OLD.calendar_verification_status IS NOT NEW.calendar_verification_status "
+        "OR OLD.calendar_provenance_json IS NOT NEW.calendar_provenance_json "
+        "OR OLD.fee_schedule_code IS NOT NEW.fee_schedule_code "
+        "OR OLD.fee_assumptions_json IS NOT NEW.fee_assumptions_json "
+        "OR OLD.slippage_bps IS NOT NEW.slippage_bps "
+        "OR OLD.execution_assumptions_json IS NOT NEW.execution_assumptions_json "
+        "OR OLD.created_by IS NOT NEW.created_by "
+        "OR OLD.created_at IS NOT NEW.created_at "
+        "OR (OLD.is_locked = 1 AND NEW.is_locked = 0) "
+        "BEGIN SELECT RAISE(ABORT, 'strategy_versions configuration is immutable'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    ValidationRunModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_validation_runs_no_delete "
+        "BEFORE DELETE ON validation_runs "
+        "BEGIN SELECT RAISE(ABORT, 'validation_runs records cannot be deleted'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    ValidationRunModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_validation_runs_immutable "
+        "BEFORE UPDATE ON validation_runs "
+        "WHEN OLD.validation_status IN ('PASSED', 'FAILED', 'INVALIDATED') AND ("
+        "OLD.strategy_version_id IS NOT NEW.strategy_version_id "
+        "OR OLD.strategy_id IS NOT NEW.strategy_id "
+        "OR OLD.version_number IS NOT NEW.version_number "
+        "OR OLD.config_hash_sha256 IS NOT NEW.config_hash_sha256 "
+        "OR OLD.backtest_run_id IS NOT NEW.backtest_run_id "
+        "OR OLD.dataset_id IS NOT NEW.dataset_id "
+        "OR OLD.dataset_checksum_sha256 IS NOT NEW.dataset_checksum_sha256 "
+        "OR OLD.quant_engine_version IS NOT NEW.quant_engine_version "
+        "OR OLD.reference_validation_version IS NOT NEW.reference_validation_version "
+        "OR OLD.test_suite_id IS NOT NEW.test_suite_id "
+        "OR OLD.tolerance_profile_json IS NOT NEW.tolerance_profile_json "
+        "OR OLD.failed_check_count IS NOT NEW.failed_check_count "
+        "OR OLD.total_check_count IS NOT NEW.total_check_count "
+        "OR OLD.results_summary_json IS NOT NEW.results_summary_json "
+        "OR OLD.validated_by IS NOT NEW.validated_by "
+        "OR OLD.validation_timestamp IS NOT NEW.validation_timestamp "
+        "OR OLD.created_at IS NOT NEW.created_at "
+        "OR (OLD.validation_status IS NOT NEW.validation_status "
+        "AND NOT (OLD.validation_status = 'PASSED' AND NEW.validation_status = 'INVALIDATED'))"
+        ") BEGIN SELECT RAISE(ABORT, 'finalized validation_runs records are immutable'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    PaperDeploymentSnapshotModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_paper_snapshots_no_delete "
+        "BEFORE DELETE ON paper_deployment_snapshots "
+        "BEGIN SELECT RAISE(ABORT, 'paper_deployment_snapshots cannot be deleted'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    PaperDeploymentSnapshotModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_paper_snapshots_immutable "
+        "BEFORE UPDATE ON paper_deployment_snapshots "
+        "WHEN OLD.snapshot_version IS NOT NEW.snapshot_version "
+        "OR OLD.strategy_version_id IS NOT NEW.strategy_version_id "
+        "OR OLD.promotion_id IS NOT NEW.promotion_id "
+        "OR OLD.account_id IS NOT NEW.account_id "
+        "OR OLD.instrument_id IS NOT NEW.instrument_id "
+        "OR OLD.instrument_universe_json IS NOT NEW.instrument_universe_json "
+        "OR OLD.parameters_json IS NOT NEW.parameters_json "
+        "OR OLD.risk_config_json IS NOT NEW.risk_config_json "
+        "OR OLD.starting_paper_capital IS NOT NEW.starting_paper_capital "
+        "OR OLD.calendar_code IS NOT NEW.calendar_code "
+        "OR OLD.calendar_verification_status IS NOT NEW.calendar_verification_status "
+        "OR OLD.fee_schedule_code IS NOT NEW.fee_schedule_code "
+        "OR OLD.execution_assumptions_json IS NOT NEW.execution_assumptions_json "
+        "OR OLD.dataset_id IS NOT NEW.dataset_id "
+        "OR OLD.dataset_version IS NOT NEW.dataset_version "
+        "OR OLD.dataset_checksum_sha256 IS NOT NEW.dataset_checksum_sha256 "
+        "OR OLD.session_config_json IS NOT NEW.session_config_json "
+        "OR OLD.snapshot_checksum_sha256 IS NOT NEW.snapshot_checksum_sha256 "
+        "OR OLD.approved_by IS NOT NEW.approved_by "
+        "OR OLD.approved_at IS NOT NEW.approved_at "
+        "OR OLD.idempotency_request_hash IS NOT NEW.idempotency_request_hash "
+        "OR OLD.created_at IS NOT NEW.created_at "
+        "OR (OLD.paper_session_id IS NOT NULL "
+        "AND NEW.paper_session_id IS NOT OLD.paper_session_id) "
+        "BEGIN SELECT RAISE(ABORT, 'paper_deployment_snapshots configuration is immutable'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    StrategyPromotionModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_strategy_promotions_no_delete "
+        "BEFORE DELETE ON strategy_promotions "
+        "BEGIN SELECT RAISE(ABORT, 'strategy_promotions cannot be deleted'); END;"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    StrategyPromotionModel.__table__,
+    "after_create",
+    DDL(  # type: ignore[no-untyped-call]
+        "CREATE TRIGGER IF NOT EXISTS trg_strategy_promotions_state_machine "
+        "BEFORE UPDATE ON strategy_promotions "
+        "WHEN OLD.current_state IS NOT NEW.current_state AND NOT ("
+        "(OLD.current_state = 'DRAFT' AND NEW.current_state IN ("
+        "'RESEARCH_VALIDATION_PENDING', 'PAPER_REJECTED', 'PAPER_ARCHIVED')) "
+        "OR (OLD.current_state = 'RESEARCH_VALIDATION_PENDING' AND NEW.current_state IN ("
+        "'ELIGIBLE_FOR_REVIEW', 'RESEARCH_REJECTED')) "
+        "OR (OLD.current_state = 'RESEARCH_REJECTED' AND NEW.current_state IN ("
+        "'RESEARCH_VALIDATION_PENDING', 'PAPER_ARCHIVED')) "
+        "OR (OLD.current_state = 'ELIGIBLE_FOR_REVIEW' AND NEW.current_state IN ("
+        "'APPROVED_FOR_PAPER', 'PAPER_REJECTED', 'RESEARCH_VALIDATION_PENDING')) "
+        "OR (OLD.current_state = 'APPROVED_FOR_PAPER' AND NEW.current_state IN ("
+        "'PAPER_ACTIVE', 'PAPER_PAUSED', 'PAPER_REJECTED', 'PAPER_ARCHIVED')) "
+        "OR (OLD.current_state = 'PAPER_ACTIVE' AND NEW.current_state IN ("
+        "'PAPER_PAUSED', 'PAPER_ARCHIVED')) "
+        "OR (OLD.current_state = 'PAPER_PAUSED' AND NEW.current_state IN ("
+        "'PAPER_ACTIVE', 'APPROVED_FOR_PAPER', 'PAPER_REJECTED', 'PAPER_ARCHIVED')) "
+        "OR (OLD.current_state = 'PAPER_REJECTED' AND NEW.current_state IN ('PAPER_ARCHIVED')) "
+        "OR (OLD.current_state = 'PAPER_ARCHIVED' AND NEW.current_state IN ("
+        "'RESEARCH_VALIDATION_PENDING'))"
+        ") BEGIN SELECT RAISE(ABORT, 'forbidden strategy_promotions state transition'); END;"
     ).execute_if(dialect="sqlite"),
 )

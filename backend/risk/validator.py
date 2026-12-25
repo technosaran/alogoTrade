@@ -96,11 +96,16 @@ class PreTradeRiskValidator:
             if not passed and rejection_reason is None:
                 rejection_reason = detail
 
-        # 1. Runtime trading mode kill-switch
+        # 1. Runtime trading mode & policy kill-switch
         record_check(
             "trading_mode",
             self._settings.TRADING_MODE == "paper",
             f"TRADING_MODE is '{self._settings.TRADING_MODE}'; must be 'paper' to submit orders.",
+        )
+        record_check(
+            "kill_switch",
+            not bool(getattr(policy, "kill_switch_enabled", False)),
+            "Emergency risk policy kill switch is enabled; all new orders blocked.",
         )
 
         # 2. Instrument tradability & currency alignment
@@ -479,6 +484,11 @@ class PreTradeRiskValidator:
             "trading_mode",
             self._settings.TRADING_MODE == "paper",
             f"TRADING_MODE is '{self._settings.TRADING_MODE}'; must be 'paper' to execute.",
+        )
+        record_check(
+            "kill_switch",
+            not bool(getattr(policy, "kill_switch_enabled", False)),
+            "Emergency risk policy kill switch is enabled; resting execution blocked.",
         )
         record_check(
             "instrument_active",

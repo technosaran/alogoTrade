@@ -1,5 +1,6 @@
 """Application configuration and environment variable validation."""
 
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
 import hashlib
@@ -132,6 +133,7 @@ class Settings(BaseSettings):
     PROMOTION_REVIEWER_TOKEN_HASHES: dict[str, SecretStr] = Field(default_factory=dict)
     PROMOTION_REVIEWER_ROLES: dict[str, list[str]] = Field(default_factory=dict)
     PROMOTION_DISABLED_REVIEWERS: list[str] = Field(default_factory=list)
+    PROMOTION_REVIEWER_TOKEN_EXPIRES_AT: dict[str, datetime] = Field(default_factory=dict)
 
     @field_validator("API_V1_PREFIX")
     @classmethod
@@ -302,6 +304,40 @@ class Settings(BaseSettings):
     @classmethod
     def validate_disabled_reviewers(cls, value: list[str]) -> list[str]:
         return [str(v).strip() for v in value if str(v).strip()]
+
+    @field_validator("PROMOTION_REVIEWER_TOKEN_EXPIRES_AT", mode="before")
+    @classmethod
+    def validate_reviewer_token_expiries(cls, value: object) -> dict[str, datetime]:
+        if value is None or value == "":
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError(
+                "PROMOTION_REVIEWER_TOKEN_EXPIRES_AT must map reviewer IDs to "
+                "ISO-8601 UTC datetimes."
+            )
+        cleaned: dict[str, datetime] = {}
+        seen_lower: set[str] = set()
+        for raw_id, raw_dt in value.items():
+            clean_id = str(raw_id).strip()
+            if len(clean_id) < 2 or clean_id.lower() in FORBIDDEN_REVIEWER_IDS:
+                raise ValueError(
+                    f"Invalid reviewer ID '{clean_id}' in PROMOTION_REVIEWER_TOKEN_EXPIRES_AT."
+                )
+            if clean_id.lower() in seen_lower:
+                raise ValueError(
+                    f"Duplicate reviewer ID '{clean_id}' in PROMOTION_REVIEWER_TOKEN_EXPIRES_AT."
+                )
+            seen_lower.add(clean_id.lower())
+            if isinstance(raw_dt, datetime):
+                dt = raw_dt
+            elif isinstance(raw_dt, str) and raw_dt.strip():
+                dt = datetime.fromisoformat(raw_dt.strip().replace("Z", "+00:00"))
+            else:
+                raise ValueError(f"Invalid expiration timestamp for reviewer '{clean_id}'.")
+            if dt.tzinfo is None:
+                raise ValueError(f"Expiration timestamp for '{clean_id}' must be timezone-aware.")
+            cleaned[clean_id] = dt.astimezone(UTC)
+        return cleaned
 
     @field_validator("DEFAULT_BASE_CURRENCY")
     @classmethod

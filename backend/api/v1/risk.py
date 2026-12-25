@@ -45,6 +45,7 @@ def update_active_risk_policy(
         max_daily_loss=body.max_daily_loss,
         max_open_orders=body.max_open_orders,
         enforce_market_hours=body.enforce_market_hours,
+        kill_switch_enabled=body.kill_switch_enabled,
     )
     AuditService().record(
         session,
@@ -56,6 +57,7 @@ def update_active_risk_policy(
             "max_order_notional": str(policy.max_order_notional),
             "max_position_pct": str(policy.max_position_pct),
             "enforce_market_hours": policy.enforce_market_hours,
+            "kill_switch_enabled": policy.kill_switch_enabled,
         },
     )
     return build_success_response(

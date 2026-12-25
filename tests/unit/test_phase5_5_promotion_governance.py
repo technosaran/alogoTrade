@@ -145,13 +145,17 @@ def test_strategy_version_immutability_and_state_machine_guards(
     """Verify immutable versioning, eligibility gates, forbidden states, and audit lock."""
     factory, sess = gov_db
     token = "super-secret-local-token"
+    owner_token = "owner-secret-local-token"
     settings = Settings(
         _env_file=None,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
-        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
-        PROMOTION_REVIEWER_TOKEN=token,
-        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran", "researcher"],
+        PROMOTION_REVIEWER_TOKENS={"saran": token, "researcher": owner_token},
+        PROMOTION_REVIEWER_ROLES={
+            "saran": ["PORTFOLIO_MANAGER"],
+            "researcher": ["RESEARCH_OWNER"],
+        },
     )
     inst, _, bt_run, wf_id = _build_research_bundle(
         sess, factory, settings=settings, symbol="INFY55"
@@ -161,7 +165,7 @@ def test_strategy_version_immutability_and_state_machine_guards(
     sv1, promo1 = gov.create_strategy_version(
         sess,
         backtest_run_id=bt_run.id,
-        created_by="saran",
+        provided_token=owner_token,
         walk_forward_experiment_id=wf_id,
         idempotency_key="sv-idemp-1",
     )
@@ -169,17 +173,18 @@ def test_strategy_version_immutability_and_state_machine_guards(
     sv1_dup, promo1_dup = gov.create_strategy_version(
         sess,
         backtest_run_id=bt_run.id,
-        created_by="saran",
+        provided_token=owner_token,
         idempotency_key="sv-idemp-1",
     )
     assert sv1_dup.id == sv1.id and promo1_dup.id == promo1.id
     assert sv1.version_number == 1 and promo1.current_state == "DRAFT"
+    assert sv1.created_by == "researcher"
 
     # Second version increments monotonically
     sv2, _ = gov.create_strategy_version(
         sess,
         backtest_run_id=bt_run.id,
-        created_by="saran",
+        provided_token=owner_token,
         walk_forward_experiment_id=None,
     )
     assert sv2.version_number == 2
@@ -196,7 +201,7 @@ def test_strategy_version_immutability_and_state_machine_guards(
         )
 
     # Independent validation required before calendar/eligibility checks pass
-    val1 = gov.run_independent_validation(sess, sv1.id, actor="saran")
+    val1 = gov.run_independent_validation(sess, sv1.id, provided_token=owner_token)
     assert val1.validation_status == "PASSED" and val1.failed_check_count == 0
 
     # Strict calendar default blocks SAMPLE_DEFAULT / USER_ATTESTED calendars
@@ -204,7 +209,7 @@ def test_strategy_version_immutability_and_state_machine_guards(
         sess,
         promo1.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=True, min_trades_count=1),
-        actor="saran",
+        provided_token=owner_token,
     )
     assert promo1_blk.current_state == "RESEARCH_REJECTED"
     assert promo1_blk.eligibility_status == "BLOCKED"
@@ -241,7 +246,7 @@ def test_strategy_version_immutability_and_state_machine_guards(
         sess,
         promo1.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
-        actor="saran",
+        provided_token=owner_token,
     )
     assert promo1_rev.current_state == "ELIGIBLE_FOR_REVIEW"
     assert promo1_rev.eligibility_status == "REVIEW_REQUIRED"
@@ -338,15 +343,19 @@ def test_full_governed_paper_lifecycle_duplicate_guard_and_archive_revalidation(
     """Test approve -> snapshot -> activate -> pause/resume -> archive -> re-review."""
     factory, sess = gov_db
     token = "super-secret-local-token"
+    owner_token = "owner-secret-local-token"
     settings = Settings(
         _env_file=None,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
         PAPER_ALLOW_EOD_FILLS=True,
         PAPER_MAX_BAR_AGE_HOURS=8760,
-        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
-        PROMOTION_REVIEWER_TOKEN=token,
-        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran", "researcher"],
+        PROMOTION_REVIEWER_TOKENS={"saran": token, "researcher": owner_token},
+        PROMOTION_REVIEWER_ROLES={
+            "saran": ["PORTFOLIO_MANAGER"],
+            "researcher": ["RESEARCH_OWNER"],
+        },
     )
     inst, _, bt_run, wf_id = _build_research_bundle(
         sess, factory, settings=settings, symbol="HDFC55"
@@ -363,15 +372,18 @@ def test_full_governed_paper_lifecycle_duplicate_guard_and_archive_revalidation(
     sv, promo = gov.create_strategy_version(
         sess,
         backtest_run_id=bt_run.id,
-        created_by="saran",
+        provided_token=owner_token,
         walk_forward_experiment_id=wf_id,
     )
-    assert gov.run_independent_validation(sess, sv.id, actor="saran").validation_status == "PASSED"
+    assert (
+        gov.run_independent_validation(sess, sv.id, provided_token=owner_token).validation_status
+        == "PASSED"
+    )
     gov.evaluate_eligibility(
         sess,
         promo.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
-        actor="saran",
+        provided_token=owner_token,
     )
     promo, snap = gov.review_promotion(
         sess,
@@ -414,17 +426,20 @@ def test_full_governed_paper_lifecycle_duplicate_guard_and_archive_revalidation(
     sv_dup, promo_dup = gov.create_strategy_version(
         sess,
         backtest_run_id=bt_run.id,
-        created_by="saran",
+        provided_token=owner_token,
         walk_forward_experiment_id=wf_id,
     )
     assert (
-        gov.run_independent_validation(sess, sv_dup.id, actor="saran").validation_status == "PASSED"
+        gov.run_independent_validation(
+            sess, sv_dup.id, provided_token=owner_token
+        ).validation_status
+        == "PASSED"
     )
     gov.evaluate_eligibility(
         sess,
         promo_dup.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
-        actor="saran",
+        provided_token=owner_token,
     )
     with pytest.raises(ConflictError, match="already exists"):
         gov.review_promotion(
@@ -519,7 +534,7 @@ def test_full_governed_paper_lifecycle_duplicate_guard_and_archive_revalidation(
         sess,
         promo.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
-        actor="saran",
+        provided_token=owner_token,
     )
     assert promo_reval.current_state == "ELIGIBLE_FOR_REVIEW"
     assert promo_reval.approval_decision is None
@@ -532,18 +547,25 @@ def test_independent_validation_gate_failure_staleness_and_mismatch(
     """Reject missing, failed, stale, mismatched-checksum, or mismatched-fingerprint validation."""
     factory, sess = gov_db
     token = "super-secret-local-token"
+    owner_token = "owner-secret-local-token"
     settings = Settings(
         _env_file=None,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
-        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
-        PROMOTION_REVIEWER_TOKEN=token,
-        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran", "researcher"],
+        PROMOTION_REVIEWER_TOKENS={"saran": token, "researcher": owner_token},
+        PROMOTION_REVIEWER_ROLES={
+            "saran": ["PORTFOLIO_MANAGER"],
+            "researcher": ["RESEARCH_OWNER"],
+        },
     )
     _, _, bt_run, wf_id = _build_research_bundle(sess, factory, settings=settings, symbol="VAL551")
     gov = PromotionGovernanceService(settings=settings)
     sv, promo = gov.create_strategy_version(
-        sess, backtest_run_id=bt_run.id, created_by="saran", walk_forward_experiment_id=wf_id
+        sess,
+        backtest_run_id=bt_run.id,
+        provided_token=owner_token,
+        walk_forward_experiment_id=wf_id,
     )
 
     # 1. Missing ValidationRunModel -> BLOCKED
@@ -551,6 +573,7 @@ def test_independent_validation_gate_failure_staleness_and_mismatch(
         sess,
         promo.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+        provided_token=owner_token,
     )
     assert p_missing.current_state == "RESEARCH_REJECTED"
     assert any("No persisted ValidationRunModel" in b for b in rep_missing["blockers"])  # type: ignore[attr-defined]
@@ -583,6 +606,7 @@ def test_independent_validation_gate_failure_staleness_and_mismatch(
         policy=EligibilityPolicyConfig(
             max_validation_age_hours=24, require_verified_calendar=False, min_trades_count=1
         ),
+        provided_token=owner_token,
     )
     assert p_stale.current_state == "RESEARCH_REJECTED"
     assert any("stale" in b.lower() for b in rep_stale["blockers"])  # type: ignore[attr-defined]
@@ -614,6 +638,7 @@ def test_independent_validation_gate_failure_staleness_and_mismatch(
         sess,
         promo.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+        provided_token=owner_token,
     )
     assert p_fail.current_state == "RESEARCH_REJECTED"
 
@@ -643,20 +668,25 @@ def test_independent_validation_gate_failure_staleness_and_mismatch(
         sess,
         promo.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+        provided_token=owner_token,
     )
     assert p_mis.current_state == "RESEARCH_REJECTED"
     assert any("mismatch" in b.lower() for b in rep_mis["blockers"])  # type: ignore[attr-defined]
 
     # 5. Real validation succeeds, isolates to own version, preserves history, & invalidation works
-    real_val = gov.run_independent_validation(sess, sv.id, actor="saran")
+    real_val = gov.run_independent_validation(sess, sv.id, provided_token=owner_token)
     assert real_val.validation_status == "PASSED"
     sv_other, promo_other = gov.create_strategy_version(
-        sess, backtest_run_id=bt_run.id, created_by="saran", walk_forward_experiment_id=wf_id
+        sess,
+        backtest_run_id=bt_run.id,
+        provided_token=owner_token,
+        walk_forward_experiment_id=wf_id,
     )
     p_other, rep_other = gov.evaluate_eligibility(
         sess,
         promo_other.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+        provided_token=owner_token,
     )
     assert p_other.current_state == "RESEARCH_REJECTED"
     assert any("No persisted ValidationRunModel" in b for b in rep_other["blockers"])  # type: ignore[attr-defined]
@@ -675,6 +705,7 @@ def test_independent_validation_gate_failure_staleness_and_mismatch(
         sess,
         promo.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+        provided_token=owner_token,
     )
     assert p_inv.current_state == "RESEARCH_REJECTED"
 
@@ -824,13 +855,17 @@ def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
 
     factory, sess = gov_db
     token = "super-secret-local-token"
+    owner_token = "owner-secret-local-token"
     settings = Settings(
         _env_file=None,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
-        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
-        PROMOTION_REVIEWER_TOKEN=token,
-        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran", "researcher"],
+        PROMOTION_REVIEWER_TOKENS={"saran": token, "researcher": owner_token},
+        PROMOTION_REVIEWER_ROLES={
+            "saran": ["PORTFOLIO_MANAGER"],
+            "researcher": ["RESEARCH_OWNER"],
+        },
     )
     _, ds_id, bt_run, wf_id = _build_research_bundle(
         sess, factory, settings=settings, symbol="EXP552"
@@ -868,7 +903,7 @@ def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
     sv, promo = gov.create_strategy_version(
         sess,
         backtest_run_id=bt_run.id,
-        created_by="saran",
+        provided_token=owner_token,
         walk_forward_experiment_id=wf_id,
         monte_carlo_experiment_id=mc_exp.id,
         bootstrap_experiment_id=bs_exp.id,
@@ -974,12 +1009,13 @@ def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
             sess,
             promo.id,
             policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+            provided_token=owner_token,
         )
         assert p_blk.current_state == "RESEARCH_REJECTED"
 
     # Authentic full Phase 5.4 validation executes and passes all checks cleanly
     real_vr = gov.run_independent_validation(
-        sess, sv.id, actor="saran", portfolio_experiment_id=pr_exp.id
+        sess, sv.id, provided_token=owner_token, portfolio_experiment_id=pr_exp.id
     )
     assert real_vr.validation_status == "PASSED"
     assert real_vr.failed_check_count == 0
@@ -1007,6 +1043,7 @@ def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
         sess,
         promo.id,
         policy=EligibilityPolicyConfig(require_verified_calendar=False, min_trades_count=1),
+        provided_token=owner_token,
     )
     assert p_ok.current_state == "ELIGIBLE_FOR_REVIEW"
     _, snap = gov.review_promotion(
@@ -1028,7 +1065,7 @@ def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
 
     # Failed validation (tampered metric/summary) CANNOT pass eligibility or be promoted
     sv_fail, promo_fail = gov.create_strategy_version(
-        sess, backtest_run_id=bt_run.id, created_by="saran"
+        sess, backtest_run_id=bt_run.id, provided_token=owner_token
     )
     vr_fail = ValidationRunModel(
         strategy_version_id=sv_fail.id,
@@ -1058,6 +1095,7 @@ def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
         policy=EligibilityPolicyConfig(
             require_walk_forward=False, require_verified_calendar=False, min_trades_count=1
         ),
+        provided_token=owner_token,
     )
     assert p_fail_res.current_state == "RESEARCH_REJECTED"
     with pytest.raises(ConflictError, match="ELIGIBLE_FOR_REVIEW"):

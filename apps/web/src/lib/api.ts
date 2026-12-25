@@ -110,6 +110,7 @@ export interface RiskPolicyItem {
   max_open_orders: number;
   enforce_market_hours: boolean;
   allow_short_selling: boolean;
+  kill_switch_enabled?: boolean;
 }
 
 export interface AuditEventItem {

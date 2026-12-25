@@ -361,26 +361,31 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                 pg_sv, pg_promo = gov_svc.create_strategy_version(
                     pg_gov_sess,
                     backtest_run_id=bt_run.id,
-                    created_by="pg-researcher",
+                    provided_token="pg-research-secret-token",
                 )
                 pg_val = gov_svc.run_independent_validation(
-                    pg_gov_sess, pg_sv.id, actor="pg-validator"
+                    pg_gov_sess,
+                    pg_sv.id,
+                    provided_token="pg-research-secret-token",
                 )
                 assert pg_val.validation_status == "PASSED"
                 assert pg_val.validated_by == "system:independent_verifier"
                 val_ctx = (pg_val.results_summary_json or {}).get("execution_context")
                 assert isinstance(val_ctx, dict)
-                assert val_ctx.get("untrusted_client_actor_claim") == "pg-validator"
+                assert val_ctx.get("trigger_authenticated") is True
+                assert val_ctx.get("authenticated_trigger_identity") == "pg-research"
                 pg_sv_unlinked, pg_promo_unlinked = gov_svc.create_strategy_version(
                     pg_gov_sess,
                     backtest_run_id=bt_run.id,
-                    created_by="pg-researcher",
+                    provided_token="pg-research-secret-token",
                 )
                 assert pg_promo_unlinked.current_state == "DRAFT"
                 assert pg_promo_unlinked.eligibility_status == "NOT_EVALUATED"
                 assert (
                     gov_svc.run_independent_validation(
-                        pg_gov_sess, pg_sv_unlinked.id
+                        pg_gov_sess,
+                        pg_sv_unlinked.id,
+                        provided_token="pg-research-secret-token",
                     ).validation_status
                     == "PASSED"
                 )
@@ -396,7 +401,7 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                         min_sample_bars=5,
                         min_trades_count=0,
                     ),
-                    actor="pg-researcher",
+                    provided_token="pg-research-secret-token",
                 )
                 assert pg_promo_blocked.current_state == "RESEARCH_REJECTED"
                 assert pg_promo_blocked.eligibility_status == "BLOCKED"
@@ -424,7 +429,7 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                         min_sample_bars=5,
                         min_trades_count=0,
                     ),
-                    actor="pg-researcher",
+                    provided_token="pg-research-secret-token",
                 )
                 assert pg_promo_eval.current_state == "ELIGIBLE_FOR_REVIEW", pg_rep.get("blockers")
                 assert pg_promo_eval.eligibility_status in {"ELIGIBLE", "REVIEW_REQUIRED"}
@@ -433,10 +438,14 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                 pg_sv_race, pg_promo_race = gov_svc.create_strategy_version(
                     pg_gov_sess,
                     backtest_run_id=bt_run.id,
-                    created_by="pg-researcher",
+                    provided_token="pg-research-secret-token",
                 )
                 assert (
-                    gov_svc.run_independent_validation(pg_gov_sess, pg_sv_race.id).validation_status
+                    gov_svc.run_independent_validation(
+                        pg_gov_sess,
+                        pg_sv_race.id,
+                        provided_token="pg-research-secret-token",
+                    ).validation_status
                     == "PASSED"
                 )
                 pg_promo_race_eval, _ = gov_svc.evaluate_eligibility(
@@ -450,7 +459,7 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                         min_sample_bars=5,
                         min_trades_count=0,
                     ),
-                    actor="pg-researcher",
+                    provided_token="pg-research-secret-token",
                 )
                 assert pg_promo_race_eval.current_state == "ELIGIBLE_FOR_REVIEW"
                 pg_gov_sess.commit()
@@ -490,9 +499,15 @@ def _run_live_postgresql_suite(db_url: str) -> None:
             with manager.get_session_factory()() as pg_inv_setup:
                 gov_inv = PromotionGovernanceService(settings=settings)
                 pg_sv_inv, pg_promo_inv = gov_inv.create_strategy_version(
-                    pg_inv_setup, backtest_run_id=bt_run.id, created_by="pg-researcher"
+                    pg_inv_setup,
+                    backtest_run_id=bt_run.id,
+                    provided_token="pg-research-secret-token",
                 )
-                pg_val_inv = gov_inv.run_independent_validation(pg_inv_setup, pg_sv_inv.id)
+                pg_val_inv = gov_inv.run_independent_validation(
+                    pg_inv_setup,
+                    pg_sv_inv.id,
+                    provided_token="pg-research-secret-token",
+                )
                 gov_inv.evaluate_eligibility(
                     pg_inv_setup,
                     pg_promo_inv.id,
@@ -504,7 +519,7 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                         min_sample_bars=5,
                         min_trades_count=0,
                     ),
-                    actor="pg-researcher",
+                    provided_token="pg-research-secret-token",
                 )
                 pg_inv_setup.commit()
                 inv_val_id, inv_promo_id = pg_val_inv.id, pg_promo_inv.id
@@ -569,6 +584,126 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                 conn2.execute(text("DELETE FROM promotion_audit_events"))
                 conn2.commit()
             conn2.rollback()
+
+            # Phase 5.5.4 real PostgreSQL DB trigger + concurrent approve/reject race verification
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("UPDATE strategy_versions SET entry_rules = 'db-tamper'"))
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("DELETE FROM strategy_versions"))
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(
+                    text(
+                        "UPDATE validation_runs SET failed_check_count = 9 "
+                        "WHERE failed_check_count = 0"
+                    )
+                )
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("DELETE FROM validation_runs"))
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(
+                    text("UPDATE paper_deployment_snapshots SET starting_paper_capital = 999999")
+                )
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("DELETE FROM paper_deployment_snapshots"))
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(
+                    text(
+                        "UPDATE strategy_promotions SET current_state = 'PAPER_ACTIVE' "
+                        "WHERE current_state = 'RESEARCH_REJECTED'"
+                    )
+                )
+                conn2.commit()
+            conn2.rollback()
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                conn2.execute(text("DELETE FROM strategy_promotions"))
+                conn2.commit()
+            conn2.rollback()
+            for trunc_tbl in (
+                "promotion_audit_events",
+                "paper_deployment_snapshots",
+                "validation_runs",
+                "strategy_versions",
+                "strategy_promotions",
+            ):
+                with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                    conn2.execute(text(f"TRUNCATE TABLE {trunc_tbl} CASCADE"))
+                    conn2.commit()
+                conn2.rollback()
+
+            # Concurrent APPROVE vs REJECT race on the SAME promotion in PostgreSQL
+            with manager.get_session_factory()() as race_prep:
+                race_gov = PromotionGovernanceService(settings=settings)
+                r_sv, r_promo = race_gov.create_strategy_version(
+                    race_prep,
+                    backtest_run_id=bt_run.id,
+                    provided_token="pg-research-secret-token",
+                )
+                assert (
+                    race_gov.run_independent_validation(
+                        race_prep, r_sv.id, provided_token="pg-research-secret-token"
+                    ).validation_status
+                    == "PASSED"
+                )
+                r_p_ev, _ = race_gov.evaluate_eligibility(
+                    race_prep,
+                    r_promo.id,
+                    policy=EligibilityPolicyConfig(
+                        require_walk_forward=False,
+                        require_verified_calendar=False,
+                        max_drawdown_pct=None,
+                        max_annualized_volatility_pct=None,
+                        min_sample_bars=5,
+                        min_trades_count=0,
+                    ),
+                    provided_token="pg-research-secret-token",
+                )
+                assert r_p_ev.current_state == "ELIGIBLE_FOR_REVIEW"
+                race_prep.commit()
+                same_promo_id = r_promo.id
+
+            ar_barrier = _gov_th.Barrier(2)
+
+            def _approve_or_reject(action_dec: str) -> str:
+                ar_barrier.wait(timeout=10.0)
+                with manager.get_session_factory()() as race_s:
+                    try:
+                        PromotionGovernanceService(settings=settings).review_promotion(
+                            race_s,
+                            same_promo_id,
+                            decision=action_dec,
+                            provided_token="pg-local-secret-token",
+                            account_id=acct_id if action_dec == "APPROVED" else None,
+                            starting_paper_capital=(
+                                Decimal("10000.00") if action_dec == "APPROVED" else None
+                            ),
+                            approval_notes="Concurrent race test",
+                            rejection_reason="Concurrent reject race"
+                            if action_dec == "REJECTED"
+                            else None,
+                            override_warnings=True,
+                        )
+                        race_s.commit()
+                        return f"{action_dec}_WIN"
+                    except _GovConflict:
+                        race_s.rollback()
+                        return f"{action_dec}_CONFLICT"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ar_results = list(pool.map(_approve_or_reject, ["APPROVED", "REJECTED"]))
+            assert sum(1 for r in ar_results if r.endswith("_WIN")) == 1
+            assert sum(1 for r in ar_results if r.endswith("_CONFLICT")) == 1
 
         # Verify transaction rollback leaves calendar/history untouched on failed import
         with manager.get_session_factory()() as rb_sess:

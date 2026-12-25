@@ -224,20 +224,24 @@ export function fetchStrategyVersions(): Promise<BackendCheckResult<StrategyVers
   return requestEndpoint<StrategyVersionItem[]>("/api/v1/governance/versions");
 }
 
-export function createStrategyVersion(body: {
-  backtest_run_id: string;
-  created_by: string;
-  version_tag?: string;
-  walk_forward_experiment_id?: string | null;
-  monte_carlo_experiment_id?: string | null;
-  bootstrap_experiment_id?: string | null;
-  overfitting_experiment_id?: string | null;
-  sensitivity_experiment_id?: string | null;
-  idempotency_key?: string;
-}): Promise<BackendCheckResult<CreateVersionBundlePayload>> {
+export function createStrategyVersion(
+  body: {
+    backtest_run_id: string;
+    version_tag?: string;
+    walk_forward_experiment_id?: string | null;
+    monte_carlo_experiment_id?: string | null;
+    bootstrap_experiment_id?: string | null;
+    overfitting_experiment_id?: string | null;
+    sensitivity_experiment_id?: string | null;
+    portfolio_experiment_id?: string | null;
+    idempotency_key?: string;
+  },
+  reviewerToken: string,
+): Promise<BackendCheckResult<CreateVersionBundlePayload>> {
   return requestEndpoint<CreateVersionBundlePayload>("/api/v1/governance/versions", {
     method: "POST",
     body,
+    headers: { "X-Reviewer-Token": reviewerToken },
   });
 }
 
@@ -256,18 +260,22 @@ export function fetchValidations(
 
 export function runIndependentValidation(
   versionId: string,
-  body: { actor: string; idempotency_key?: string },
+  body: { portfolio_experiment_id?: string | null; idempotency_key?: string },
+  reviewerToken: string,
 ): Promise<BackendCheckResult<ValidationRunItem>> {
   return requestEndpoint<ValidationRunItem>(
     `/api/v1/governance/versions/${versionId}/validate`,
-    { method: "POST", body },
+    {
+      method: "POST",
+      body,
+      headers: { "X-Reviewer-Token": reviewerToken },
+    },
   );
 }
 
 export function evaluatePromotionEligibility(
   promotionId: string,
   body: {
-    actor: string;
     policy: {
       max_validation_age_hours: number;
       require_walk_forward: boolean;
@@ -279,10 +287,30 @@ export function evaluatePromotionEligibility(
       min_trades_count: number;
     };
   },
+  reviewerToken: string,
 ): Promise<BackendCheckResult<StrategyPromotionItem>> {
   return requestEndpoint<StrategyPromotionItem>(
     `/api/v1/governance/promotions/${promotionId}/evaluate`,
-    { method: "POST", body },
+    {
+      method: "POST",
+      body,
+      headers: { "X-Reviewer-Token": reviewerToken },
+    },
+  );
+}
+
+export function revokePromotion(
+  promotionId: string,
+  body: { reason: string },
+  reviewerToken: string,
+): Promise<BackendCheckResult<StrategyPromotionItem>> {
+  return requestEndpoint<StrategyPromotionItem>(
+    `/api/v1/governance/promotions/${promotionId}/revoke`,
+    {
+      method: "POST",
+      body,
+      headers: { "X-Reviewer-Token": reviewerToken },
+    },
   );
 }
 

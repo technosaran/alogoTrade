@@ -224,6 +224,7 @@ class RiskPolicyResponse(BaseModel):
     enforce_market_hours: bool
     allow_short_selling: bool
     daily_loss_scope: str = "ACCOUNT"
+    kill_switch_enabled: bool = False
     is_active: bool
     updated_at: datetime
 
@@ -234,6 +235,7 @@ class UpdateRiskPolicyRequest(BaseModel):
     max_daily_loss: StrictDecimal
     max_open_orders: int = Field(ge=1)
     enforce_market_hours: bool
+    kill_switch_enabled: bool | None = None
 
 
 class CreateAccountRequest(BaseModel):

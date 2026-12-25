@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
+import hashlib
+import json
 import uuid
 
 from sqlalchemy import select
@@ -44,9 +46,14 @@ from backend.monitoring.audit import AuditService
 from backend.portfolio.ledger import PortfolioAccountingService
 from backend.risk.validator import PreTradeRiskValidator
 from backend.storage.models.calendars import CalendarOverrideModel, TradingCalendarModel
+from backend.storage.models.governance import (
+    PaperDeploymentSnapshotModel,
+    StrategyPromotionModel,
+    StrategyVersionModel,
+)
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.market_data import OhlcvBarModel
-from backend.storage.models.orders_and_audit import OrderModel
+from backend.storage.models.orders_and_audit import OrderModel, RiskPolicyModel
 from backend.storage.models.paper_trading import PaperSessionEventModel, PaperTradingSessionModel
 from backend.storage.models.portfolio import PortfolioAccountModel, PositionModel
 from backend.strategies.base import StrategyContext
@@ -140,6 +147,115 @@ class PaperTradingEngine:
             raise DomainValidationError(
                 f"TRADING_MODE is '{self._settings.TRADING_MODE}'; "
                 "must be 'paper' to manage active paper trading sessions."
+            )
+
+    def _assert_active_risk_policy_clear(self, session: Session) -> None:
+        policy = session.execute(
+            select(RiskPolicyModel)
+            .where(RiskPolicyModel.is_active.is_(True))
+            .order_by(RiskPolicyModel.updated_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if policy is None:
+            raise ConflictError("No active risk policy configured; paper execution blocked.")
+        if getattr(policy, "kill_switch_enabled", False):
+            raise ConflictError(
+                "Emergency risk policy kill switch is enabled; paper execution halted."
+            )
+
+    def _assert_governed_snapshot_integrity(
+        self,
+        session: Session,
+        paper_sess: PaperTradingSessionModel,
+    ) -> None:
+        if paper_sess.strategy_version_id is None:
+            return
+        sv = session.get(StrategyVersionModel, paper_sess.strategy_version_id)
+        if sv is None:
+            raise ConflictError("Bound StrategyVersion missing; halting governed paper execution.")
+        promo = session.execute(
+            select(StrategyPromotionModel).where(
+                StrategyPromotionModel.strategy_version_id == sv.id
+            )
+        ).scalar_one_or_none()
+        snap = session.execute(
+            select(PaperDeploymentSnapshotModel).where(
+                PaperDeploymentSnapshotModel.paper_session_id == paper_sess.id
+            )
+        ).scalar_one_or_none()
+        if (
+            promo is None
+            or snap is None
+            or promo.current_state != "PAPER_ACTIVE"
+            or promo.approval_decision != "APPROVED"
+            or snap.deployment_status != "ACTIVE"
+        ):
+            raise ConflictError(
+                "Governed paper session requires ACTIVE deployment snapshot and "
+                "PAPER_ACTIVE approved promotion."
+            )
+        recomputed_sv = hashlib.sha256(
+            json.dumps(
+                {
+                    "strategy_id": sv.strategy_id,
+                    "version_number": sv.version_number,
+                    "source_ref": sv.strategy_source_ref,
+                    "parameters": dict(sv.parameters_json or {}),
+                    "universe": list(sv.instrument_universe_json or []),
+                    "timeframe": sv.timeframe,
+                    "risk_config": dict(sv.risk_config_json or {}),
+                    "backtest_run_id": str(sv.backtest_run_id),
+                    "dataset_checksum_sha256": sv.dataset_checksum_sha256,
+                    "fee_schedule_code": sv.fee_schedule_code,
+                    "slippage_bps": format_decimal(sv.slippage_bps),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        if recomputed_sv != sv.config_hash_sha256:
+            raise ConflictError("StrategyVersion config fingerprint compromised during execution.")
+
+        recomputed_snap = hashlib.sha256(
+            json.dumps(
+                {
+                    "strategy_version_id": str(snap.strategy_version_id),
+                    "snapshot_version": snap.snapshot_version,
+                    "account_id": str(snap.account_id),
+                    "instrument_id": str(snap.instrument_id),
+                    "parameters": dict(snap.parameters_json or {}),
+                    "risk_config": dict(snap.risk_config_json or {}),
+                    "starting_paper_capital": format_decimal(
+                        round_money(snap.starting_paper_capital)
+                    ),
+                    "fee_schedule_code": snap.fee_schedule_code,
+                    "dataset_checksum_sha256": snap.dataset_checksum_sha256,
+                    "session_config": dict(snap.session_config_json or {}),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        if recomputed_snap != snap.snapshot_checksum_sha256:
+            raise ConflictError("PaperDeploymentSnapshot checksum compromised during execution.")
+
+        exec_cfg = dict(snap.execution_assumptions_json or {})
+        if (
+            paper_sess.account_id != snap.account_id
+            or paper_sess.instrument_id != snap.instrument_id
+            or paper_sess.strategy_id != sv.strategy_id
+            or dict(paper_sess.strategy_params or {}) != dict(snap.parameters_json or {})
+            or paper_sess.fee_schedule_code != snap.fee_schedule_code
+            or paper_sess.timeframe != sv.timeframe
+            or paper_sess.slippage_bps != Decimal(str(exec_cfg.get("slippage_bps", "5")))
+            or paper_sess.max_participation_rate
+            != Decimal(str(exec_cfg.get("max_participation_rate", "0.10")))
+            or paper_sess.gap_policy != str(exec_cfg.get("gap_policy", "REJECT_INCOMPLETE"))
+        ):
+            raise ConflictError(
+                "Paper session configuration diverged from approved deployment snapshot."
             )
 
     def _lock_session(
@@ -302,6 +418,7 @@ class PaperTradingEngine:
     ) -> PaperTradingSessionModel:
         """Start a newly created paper trading session."""
         self._assert_paper_runtime_safe()
+        self._assert_active_risk_policy_clear(session)
         paper_sess = self._lock_session(session, paper_session_id)
         if paper_sess.status == PaperSessionStatus.STOPPED.value:
             raise ConflictError("Stopped paper trading session cannot be restarted.")
@@ -390,6 +507,7 @@ class PaperTradingEngine:
     ) -> PaperTradingSessionModel:
         """Resume a PAUSED paper trading session."""
         self._assert_paper_runtime_safe()
+        self._assert_active_risk_policy_clear(session)
         paper_sess = self._lock_session(session, paper_session_id)
         if paper_sess.status == PaperSessionStatus.RUNNING.value:
             return paper_sess
@@ -541,6 +659,7 @@ class PaperTradingEngine:
     ) -> BarProcessingResult:
         """Process one chronological, idempotent market-data bar event for a RUNNING session."""
         self._assert_paper_runtime_safe()
+        self._assert_active_risk_policy_clear(session)
         paper_sess = self._lock_session(session, paper_session_id)
         if paper_sess.status != PaperSessionStatus.RUNNING.value:
             raise ConflictError(
@@ -548,6 +667,7 @@ class PaperTradingEngine:
                 "must be RUNNING to execute market-data events.",
                 code="SESSION_NOT_RUNNING",
             )
+        self._assert_governed_snapshot_integrity(session, paper_sess)
 
         bar = session.get(OhlcvBarModel, bar_id)
         if bar is None:

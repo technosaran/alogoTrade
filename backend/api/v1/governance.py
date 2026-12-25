@@ -13,10 +13,12 @@ from backend.api.v1.schemas_governance import (
     DeploymentActivationResponse,
     DeploymentLifecycleRequest,
     EvaluateEligibilityRequest,
+    InvalidateValidationRequest,
     PaperDeploymentSnapshotResponse,
     PromotionAuditEventResponse,
     PromotionReviewBundleResponse,
     ReviewPromotionRequest,
+    RevokePromotionRequest,
     RunValidationRequest,
     StrategyPromotionResponse,
     StrategyVersionResponse,
@@ -193,6 +195,7 @@ def create_strategy_version(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[CreateVersionBundleResponse]:
     """Capture an immutable strategy version and DRAFT promotion record from research outputs."""
     MarketCalendarService().seed_defaults(session)
@@ -202,6 +205,7 @@ def create_strategy_version(
         session,
         backtest_run_id=body.backtest_run_id,
         created_by=body.created_by,
+        provided_token=x_reviewer_token,
         version_tag=body.version_tag,
         walk_forward_experiment_id=body.walk_forward_experiment_id,
         monte_carlo_experiment_id=body.monte_carlo_experiment_id,
@@ -294,6 +298,7 @@ def evaluate_promotion_eligibility(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[StrategyPromotionResponse]:
     """Run configurable research eligibility checks without auto-approving."""
     p_req = body.policy
@@ -327,6 +332,7 @@ def evaluate_promotion_eligibility(
         promotion_id,
         policy=pol,
         actor=body.actor,
+        provided_token=x_reviewer_token,
         request_id=request_id,
     )
     return build_success_response(
@@ -423,6 +429,64 @@ def list_validations(
     )
     return build_success_response(
         data=[_serialize_validation(r) for r in rows],
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post(
+    "/validations/{validation_run_id}/invalidate",
+    response_model=ApiResponse[ValidationRunResponse],
+)
+def invalidate_validation_run(
+    validation_run_id: uuid.UUID,
+    body: InvalidateValidationRequest,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
+) -> ApiResponse[ValidationRunResponse]:
+    """Explicitly invalidate a PASSED ValidationRunModel cleanly (authenticated)."""
+    row = PromotionGovernanceService(settings=settings).invalidate_validation(
+        session,
+        validation_run_id,
+        reason=body.reason,
+        actor=body.actor,
+        reviewer_role=body.reviewer_role,
+        provided_token=x_reviewer_token,
+        request_id=request_id,
+    )
+    return build_success_response(
+        data=_serialize_validation(row),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post(
+    "/promotions/{promotion_id}/revoke",
+    response_model=ApiResponse[StrategyPromotionResponse],
+)
+def revoke_promotion(
+    promotion_id: uuid.UUID,
+    body: RevokePromotionRequest,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
+) -> ApiResponse[StrategyPromotionResponse]:
+    """Revoke an approved/paused promotion and archive its deployment snapshots."""
+    promo = PromotionGovernanceService(settings=settings).revoke_promotion(
+        session,
+        promotion_id,
+        reason=body.reason,
+        actor=body.actor,
+        reviewer_role=body.reviewer_role,
+        provided_token=x_reviewer_token,
+        request_id=request_id,
+    )
+    return build_success_response(
+        data=_serialize_promotion(promo),
         request_id=request_id,
         version=settings.APP_VERSION,
     )

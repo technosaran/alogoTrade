@@ -585,6 +585,11 @@ class IndependentValidationService:
                 )
             ).scalar_one_or_none()
             if existing is not None:
+                if existing.strategy_version_id != strategy_version_id:
+                    raise ConflictError(
+                        "Validation idempotency_key is already bound to a different "
+                        "StrategyVersion."
+                    )
                 return existing
 
         sv = session.get(StrategyVersionModel, strategy_version_id)

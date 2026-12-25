@@ -37,7 +37,7 @@ class EligibilityPolicyRequest(BaseModel):
 
 class CreateStrategyVersionRequest(BaseModel):
     backtest_run_id: uuid.UUID
-    created_by: str = Field(default="researcher", min_length=2, max_length=64)
+    created_by: str | None = Field(default=None, min_length=2, max_length=64)
     version_tag: str | None = Field(default=None, max_length=64)
     walk_forward_experiment_id: uuid.UUID | None = None
     monte_carlo_experiment_id: uuid.UUID | None = None
@@ -49,7 +49,7 @@ class CreateStrategyVersionRequest(BaseModel):
 
 
 class EvaluateEligibilityRequest(BaseModel):
-    actor: str = Field(default="researcher", min_length=2, max_length=64)
+    actor: str | None = Field(default=None, min_length=2, max_length=64)
     policy: EligibilityPolicyRequest = Field(default_factory=EligibilityPolicyRequest)
 
 
@@ -87,9 +87,21 @@ class ControlledSnapshotRevisionRequest(BaseModel):
 
 
 class RunValidationRequest(BaseModel):
-    actor: str = Field(default="validation_runner", min_length=2, max_length=64)
+    actor: str | None = Field(default=None, min_length=2, max_length=64)
     portfolio_experiment_id: uuid.UUID | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class RevokePromotionRequest(BaseModel):
+    actor: str | None = Field(default=None, min_length=2, max_length=64)
+    reviewer_role: str | None = Field(default=None, max_length=32)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class InvalidateValidationRequest(BaseModel):
+    actor: str | None = Field(default=None, min_length=2, max_length=64)
+    reviewer_role: str | None = Field(default=None, max_length=32)
+    reason: str = Field(min_length=3, max_length=500)
 
 
 class ValidationRunResponse(BaseModel):

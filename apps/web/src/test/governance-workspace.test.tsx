@@ -326,9 +326,14 @@ describe("GovernanceWorkspace (Phase 5.5)", () => {
       expect(screen.getByText(/Val: PASSED \(7\/7\)/i)).toBeInTheDocument();
     });
 
-    // Browser must never trust or expose editable Reviewer ID or Reviewer Role selectors
+    // Browser must never trust or expose editable Created By, Reviewer ID or Reviewer Role inputs
+    expect(screen.queryByLabelText(/Created By/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/Reviewer ID/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/Reviewer Role/i)).not.toBeInTheDocument();
+
+    // Token is held only in memory (not stored in localStorage/sessionStorage)
+    const tokenInput = screen.getByLabelText(/Reviewer Token/i);
+    fireEvent.change(tokenInput, { target: { value: "local-secret-token" } });
 
     fireEvent.click(screen.getByText(/Run Independent Validation/i));
     await waitFor(() => {
@@ -340,9 +345,6 @@ describe("GovernanceWorkspace (Phase 5.5)", () => {
       expect(screen.getByText(/Gate Result: REVIEW_REQUIRED/i)).toBeInTheDocument();
     });
 
-    // Token is held only in memory (not stored in localStorage/sessionStorage)
-    const tokenInput = screen.getByLabelText(/Reviewer Token/i);
-    fireEvent.change(tokenInput, { target: { value: "local-secret-token" } });
     fireEvent.click(screen.getByText(/Approve for Simulated Paper/i));
     await waitFor(() => {
       expect(screen.getByText(/Authenticated review by saran recorded/i)).toBeInTheDocument();

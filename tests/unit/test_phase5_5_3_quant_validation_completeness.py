@@ -153,14 +153,18 @@ def test_phase553_hand_calculated_fixtures_and_full_reproduction(
 
     # 2. Run full persisted Phase 5 optimization, overfitting (with CSCV source matrix),
     # block Monte Carlo, block Bootstrap, and Risk Parity Portfolio -> validate independently
-    token = "super-secret-p553-token"
+    pm_token = "super-secret-p553-pm-token"
+    owner_token = "super-secret-p553-owner-token"
     settings = Settings(
         _env_file=None,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
-        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
-        PROMOTION_REVIEWER_TOKEN=token,
-        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran", "researcher"],
+        PROMOTION_REVIEWER_TOKENS={"saran": pm_token, "researcher": owner_token},
+        PROMOTION_REVIEWER_ROLES={
+            "saran": ["PORTFOLIO_MANAGER"],
+            "researcher": ["RESEARCH_OWNER"],
+        },
     )
     ds_obj, bt1, bt2 = _seed_market_and_backtests(sess, settings)
 
@@ -226,23 +230,29 @@ def test_phase553_hand_calculated_fixtures_and_full_reproduction(
     sv, promo = gov.create_strategy_version(
         sess,
         backtest_run_id=bt1.id,
-        created_by="saran",
+        created_by="researcher",
+        provided_token=owner_token,
         monte_carlo_experiment_id=mc_exp.id,
         bootstrap_experiment_id=bs_exp.id,
         overfitting_experiment_id=ov_exp.id,
         portfolio_experiment_id=pr_exp.id,
     )
 
-    # Machine validation never trusts unauthenticated client actor claim
-    vr = gov.run_independent_validation(sess, sv.id, actor="spoof_validator_claim")
+    # Machine validation requires authenticated trigger & rejects spoofed actor claim
+    from backend.core.exceptions import AuthorizationError
+
+    with pytest.raises(AuthorizationError):
+        gov.run_independent_validation(sess, sv.id, actor="spoof_validator_claim")
+
+    vr = gov.run_independent_validation(sess, sv.id, actor="researcher", provided_token=owner_token)
     assert vr.validation_status == "PASSED"
     assert vr.failed_check_count == 0
     assert vr.validated_by == MACHINE_VALIDATOR_IDENTITY
     exec_ctx = vr.results_summary_json.get("execution_context")
     assert isinstance(exec_ctx, dict)
     assert exec_ctx["execution_mode"] == "MACHINE_AUTOMATED_REFERENCE_VERIFIER"
-    assert exec_ctx["trigger_authenticated"] is False
-    assert exec_ctx["untrusted_client_actor_claim"] == "spoof_validator_claim"
+    assert exec_ctx["trigger_authenticated"] is True
+    assert exec_ctx["authenticated_trigger_identity"] == "researcher"
 
     raw_vr_checks = vr.results_summary_json.get("checks")
     assert isinstance(raw_vr_checks, list)
@@ -262,7 +272,7 @@ def test_phase553_hand_calculated_fixtures_and_full_reproduction(
             require_portfolio_research=True,
             min_trades_count=1,
         ),
-        actor="untrusted_eval_claim",
+        provided_token=owner_token,
     )
     assert promo_ev.current_state == "ELIGIBLE_FOR_REVIEW"
 
@@ -270,7 +280,7 @@ def test_phase553_hand_calculated_fixtures_and_full_reproduction(
         sess,
         promo.id,
         decision="APPROVED",
-        provided_token=token,
+        provided_token=pm_token,
         account_id=acct.id,
         starting_paper_capital=Decimal("100000.00"),
         approval_notes="Full independent reproduction verified",
@@ -355,11 +365,12 @@ def test_phase553_rejects_fabricated_mc_bs_pbo_and_skipped_portfolio(
     sv_tampered, _ = gov.create_strategy_version(
         sess,
         backtest_run_id=bt1.id,
+        provided_token=token,
         monte_carlo_experiment_id=mc_exp.id,
         bootstrap_experiment_id=bs_exp.id,
         overfitting_experiment_id=ov_exp.id,
     )
-    vr_fail = gov.run_independent_validation(sess, sv_tampered.id)
+    vr_fail = gov.run_independent_validation(sess, sv_tampered.id, provided_token=token)
     assert vr_fail.validation_status == "FAILED"
     assert vr_fail.failed_check_count == 3
     raw_fail_checks = vr_fail.results_summary_json.get("checks")
@@ -370,8 +381,13 @@ def test_phase553_rejects_fabricated_mc_bs_pbo_and_skipped_portfolio(
     assert fail_map["overfitting_dsr_pbo_verification"] is False
 
     # 4. Require portfolio research when NO portfolio_experiment_id is linked -> BLOCKED
-    sv_noport, promo_noport = gov.create_strategy_version(sess, backtest_run_id=bt1.id)
-    assert gov.run_independent_validation(sess, sv_noport.id).validation_status == "PASSED"
+    sv_noport, promo_noport = gov.create_strategy_version(
+        sess, backtest_run_id=bt1.id, provided_token=token
+    )
+    assert (
+        gov.run_independent_validation(sess, sv_noport.id, provided_token=token).validation_status
+        == "PASSED"
+    )
     promo_blk, rep_blk = gov.evaluate_eligibility(
         sess,
         promo_noport.id,
@@ -381,6 +397,7 @@ def test_phase553_rejects_fabricated_mc_bs_pbo_and_skipped_portfolio(
             require_portfolio_research=True,
             min_trades_count=1,
         ),
+        provided_token=token,
     )
     assert promo_blk.current_state == "RESEARCH_REJECTED"
     blk_list = rep_blk.get("blockers")
@@ -401,7 +418,9 @@ def test_phase553_rejects_fabricated_mc_bs_pbo_and_skipped_portfolio(
 
     # 5. Tamper ValidationRunModel validated_by from machine to fake user -> rejected
     latest_vr = gov.list_validations(sess, strategy_version_id=sv_noport.id)[0]
-    sv_spoof, promo_spoof = gov.create_strategy_version(sess, backtest_run_id=bt2.id)
+    sv_spoof, promo_spoof = gov.create_strategy_version(
+        sess, backtest_run_id=bt2.id, provided_token=token
+    )
     vr_spoof = type(latest_vr)(
         strategy_version_id=sv_spoof.id,
         strategy_id=sv_spoof.strategy_id,
@@ -429,6 +448,7 @@ def test_phase553_rejects_fabricated_mc_bs_pbo_and_skipped_portfolio(
         policy=EligibilityPolicyConfig(
             require_walk_forward=False, require_verified_calendar=False, min_trades_count=1
         ),
+        provided_token=token,
     )
     assert p_sp_res.current_state == "RESEARCH_REJECTED"
     sp_blk = rep_sp.get("blockers")
@@ -441,13 +461,17 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
     """Verify DRAFT/NOT_EVALUATED vs RESEARCH_REJECTED/BLOCKED vs ELIGIBLE vs PAPER_REJECTED."""
     _, sess = p553_db
     token = "super-secret-p553-token"
+    owner_token = "super-secret-p553-owner-state-token"
     settings = Settings(
         _env_file=None,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
-        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
-        PROMOTION_REVIEWER_TOKEN=token,
-        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran", "researcher"],
+        PROMOTION_REVIEWER_TOKENS={"saran": token, "researcher": owner_token},
+        PROMOTION_REVIEWER_ROLES={
+            "saran": ["PORTFOLIO_MANAGER"],
+            "researcher": ["RESEARCH_OWNER"],
+        },
     )
     _, bt1, bt2 = _seed_market_and_backtests(sess, settings)
     gov = PromotionGovernanceService(settings=settings)
@@ -458,7 +482,7 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
 
     # 1. Not evaluated / not yet eligible -> DRAFT + NOT_EVALUATED; approval rejected
     sv_unval, promo_unval = gov.create_strategy_version(
-        sess, backtest_run_id=bt1.id, created_by="saran"
+        sess, backtest_run_id=bt1.id, created_by="researcher", provided_token=owner_token
     )
     assert promo_unval.current_state == "DRAFT"
     assert promo_unval.eligibility_status == "NOT_EVALUATED"
@@ -473,8 +497,10 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
         )
 
     # 2. Failed independent validation -> RESEARCH_REJECTED + BLOCKED
-    sv_fv, promo_fv = gov.create_strategy_version(sess, backtest_run_id=bt1.id, created_by="saran")
-    ref_val = gov.run_independent_validation(sess, sv_unval.id)
+    sv_fv, promo_fv = gov.create_strategy_version(
+        sess, backtest_run_id=bt1.id, created_by="researcher", provided_token=owner_token
+    )
+    ref_val = gov.run_independent_validation(sess, sv_unval.id, provided_token=owner_token)
     bad_val = type(ref_val)(
         strategy_version_id=sv_fv.id,
         strategy_id=sv_fv.strategy_id,
@@ -503,6 +529,7 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
         policy=EligibilityPolicyConfig(
             require_walk_forward=False, require_verified_calendar=False, min_trades_count=1
         ),
+        provided_token=owner_token,
     )
     assert p_failed_val.current_state == "RESEARCH_REJECTED"
     assert p_failed_val.eligibility_status == "BLOCKED"
@@ -521,6 +548,7 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
             require_portfolio_research=True,
             min_trades_count=1,
         ),
+        provided_token=owner_token,
     )
     assert p_no_port.current_state == "RESEARCH_REJECTED"
     assert p_no_port.eligibility_status == "BLOCKED"
@@ -537,6 +565,7 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
             min_sample_bars=500,
             min_trades_count=1,
         ),
+        provided_token=owner_token,
     )
     assert p_small_sample.current_state == "RESEARCH_REJECTED"
     assert p_small_sample.eligibility_status == "BLOCKED"
@@ -554,6 +583,7 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
             min_sharpe_ratio=Decimal("25.0"),
             min_trades_count=1,
         ),
+        provided_token=owner_token,
     )
     assert p_ord_fail.current_state == "RESEARCH_REJECTED"
     assert p_ord_fail.eligibility_status == "BLOCKED"
@@ -570,12 +600,18 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
             min_sample_bars=50,
             min_trades_count=1,
         ),
+        provided_token=owner_token,
     )
     assert p_elig.current_state == "ELIGIBLE_FOR_REVIEW"
     assert p_elig.eligibility_status in {"ELIGIBLE", "REVIEW_REQUIRED"}
 
-    sv_hr, promo_hr = gov.create_strategy_version(sess, backtest_run_id=bt2.id, created_by="saran")
-    assert gov.run_independent_validation(sess, sv_hr.id).validation_status == "PASSED"
+    sv_hr, promo_hr = gov.create_strategy_version(
+        sess, backtest_run_id=bt2.id, created_by="researcher", provided_token=owner_token
+    )
+    assert (
+        gov.run_independent_validation(sess, sv_hr.id, provided_token=owner_token).validation_status
+        == "PASSED"
+    )
     gov.evaluate_eligibility(
         sess,
         promo_hr.id,
@@ -585,6 +621,7 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
             min_sample_bars=50,
             min_trades_count=1,
         ),
+        provided_token=owner_token,
     )
     promo_human_rej, snap_rej = gov.review_promotion(
         sess,
@@ -609,7 +646,15 @@ def test_phase553_2_closes_portfolio_verification_bypass(
     from backend.validation.reference_verifier import IndependentValidationService
 
     _, sess = p553_db
-    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    bypass_token = "p5532-bypass-token"
+    settings = Settings(
+        _env_file=None,
+        TRADING_MODE="paper",
+        LIVE_TRADING_ENABLED=False,
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
+        PROMOTION_REVIEWER_TOKEN=bypass_token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+    )
     _, bt1, bt2 = _seed_market_and_backtests(sess, settings)
     pr_exp, pr_run = PortfolioResearchService(settings=settings).run_portfolio_research(
         sess,
@@ -625,6 +670,7 @@ def test_phase553_2_closes_portfolio_verification_bypass(
         sess,
         backtest_run_id=bt1.id,
         created_by="saran",
+        provided_token=bypass_token,
         portfolio_experiment_id=pr_exp.id,
     )
     verifier = IndependentValidationService()
@@ -650,7 +696,7 @@ def test_phase553_2_closes_portfolio_verification_bypass(
     assert ok1 is False and "backtest_run_ids" in msg1
 
     # Also test end-to-end validation persistence marks FAILED
-    vr_bypass = gov.run_independent_validation(sess, sv.id)
+    vr_bypass = gov.run_independent_validation(sess, sv.id, provided_token=bypass_token)
     assert vr_bypass.validation_status == "FAILED"
     assert vr_bypass.failed_check_count >= 1
 
@@ -807,7 +853,15 @@ def test_phase553_2_fx_mixed_currency_portfolio_passes_validation(
     p553_db: tuple[sessionmaker[Session], Session],
 ) -> None:
     """Mixed-currency USD+INR portfolio with persisted USD/INR FX dataset passes validation."""
-    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    fx_token = "p5532-fx-token"
+    settings = Settings(
+        _env_file=None,
+        TRADING_MODE="paper",
+        LIVE_TRADING_ENABLED=False,
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
+        PROMOTION_REVIEWER_TOKEN=fx_token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+    )
     cal_svc = MarketCalendarService()
     inst_svc = InstrumentService()
     ds_svc = HistoricalDatasetService()
@@ -931,15 +985,16 @@ def test_phase553_2_fx_mixed_currency_portfolio_passes_validation(
         sess,
         backtest_run_id=bt_inr.id,
         created_by="saran",
+        provided_token=fx_token,
         portfolio_experiment_id=pr_fx.id,
     )
-    vr_fx = gov.run_independent_validation(sess, sv_fx.id)
+    vr_fx = gov.run_independent_validation(sess, sv_fx.id, provided_token=fx_token)
     assert vr_fx.validation_status == "PASSED", vr_fx.failure_reason
 
     # Removing FX provenance from a mixed-currency portfolio must fail validation
     pr_fx_run.constraints_json = {**dict(pr_fx_run.constraints_json), "fx_datasets_used": []}
     sess.flush()
-    vr_fx_missing = gov.run_independent_validation(sess, sv_fx.id)
+    vr_fx_missing = gov.run_independent_validation(sess, sv_fx.id, provided_token=fx_token)
     assert vr_fx_missing.validation_status == "FAILED"
 
 
@@ -1023,7 +1078,15 @@ def test_phase553_3_scale_aware_covariance_low_vol_and_high_vol(
     from backend.validation.reference_verifier import IndependentValidationService
 
     _, sess = p553_db
-    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    low_high_token = "p5533-lh-token"
+    settings = Settings(
+        _env_file=None,
+        TRADING_MODE="paper",
+        LIVE_TRADING_ENABLED=False,
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
+        PROMOTION_REVIEWER_TOKEN=low_high_token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+    )
     ds_obj, bt1, _ = _seed_market_and_backtests(sess, settings)
     bars_ts = [
         b.bar_timestamp
@@ -1054,9 +1117,12 @@ def test_phase553_3_scale_aware_covariance_low_vol_and_high_vol(
 
     gov = PromotionGovernanceService(settings=settings)
     sv_low, _ = gov.create_strategy_version(
-        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_low_exp.id
+        sess,
+        backtest_run_id=bt1.id,
+        provided_token=low_high_token,
+        portfolio_experiment_id=pr_low_exp.id,
     )
-    vr_low = gov.run_independent_validation(sess, sv_low.id)
+    vr_low = gov.run_independent_validation(sess, sv_low.id, provided_token=low_high_token)
     assert vr_low.validation_status == "PASSED", vr_low.failure_reason
 
     verifier = IndependentValidationService()
@@ -1155,9 +1221,12 @@ def test_phase553_3_scale_aware_covariance_low_vol_and_high_vol(
     sess.commit()
 
     sv_high, _ = gov.create_strategy_version(
-        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_high_exp.id
+        sess,
+        backtest_run_id=bt1.id,
+        provided_token=low_high_token,
+        portfolio_experiment_id=pr_high_exp.id,
     )
-    vr_high = gov.run_independent_validation(sess, sv_high.id)
+    vr_high = gov.run_independent_validation(sess, sv_high.id, provided_token=low_high_token)
     assert vr_high.validation_status == "PASSED", vr_high.failure_reason
 
     labels_high = list(pr_high_run.weights_json.keys())
@@ -1171,7 +1240,7 @@ def test_phase553_3_scale_aware_covariance_low_vol_and_high_vol(
     bad_cov_high[labels_high[0]] = h_r0
     pr_high_run.covariance_matrix_json = bad_cov_high
     sess.flush()
-    vr_high_fail = gov.run_independent_validation(sess, sv_high.id)
+    vr_high_fail = gov.run_independent_validation(sess, sv_high.id, provided_token=low_high_token)
     assert vr_high_fail.validation_status == "FAILED"
 
 
@@ -1185,7 +1254,15 @@ def test_phase553_3_asymmetric_non_psd_and_ridge_regularization(
     from backend.validation.reference_verifier import IndependentValidationService
 
     _, sess = p553_db
-    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    psd_token = "p5533-psd-token"
+    settings = Settings(
+        _env_file=None,
+        TRADING_MODE="paper",
+        LIVE_TRADING_ENABLED=False,
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
+        PROMOTION_REVIEWER_TOKEN=psd_token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+    )
     ds_obj, bt1, _ = _seed_market_and_backtests(sess, settings)
     bars_ts = [
         b.bar_timestamp
@@ -1219,9 +1296,12 @@ def test_phase553_3_asymmetric_non_psd_and_ridge_regularization(
 
     gov = PromotionGovernanceService(settings=settings)
     sv_flat, _ = gov.create_strategy_version(
-        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_flat_exp.id
+        sess,
+        backtest_run_id=bt1.id,
+        provided_token=psd_token,
+        portfolio_experiment_id=pr_flat_exp.id,
     )
-    vr_flat = gov.run_independent_validation(sess, sv_flat.id)
+    vr_flat = gov.run_independent_validation(sess, sv_flat.id, provided_token=psd_token)
     assert vr_flat.validation_status == "PASSED", vr_flat.failure_reason
 
     # Asymmetric and non-PSD matrices must still fail closed on standard portfolio
@@ -1234,7 +1314,10 @@ def test_phase553_3_asymmetric_non_psd_and_ridge_regularization(
     )
     sess.commit()
     sv_std, _ = gov.create_strategy_version(
-        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_std_exp.id
+        sess,
+        backtest_run_id=bt1.id,
+        provided_token=psd_token,
+        portfolio_experiment_id=pr_std_exp.id,
     )
     verifier = IndependentValidationService()
     lbl = list(pr_std_run.weights_json.keys())

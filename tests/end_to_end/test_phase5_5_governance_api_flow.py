@@ -165,24 +165,37 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 assert acct_res.status_code == 201
                 acct_id = acct_res.json()["data"]["account_id"]
 
-                # 1. Capture immutable strategy version
+                # 1. Unauthenticated governance submission, validation, & evaluation fail (403)
+                assert (
+                    client.post(
+                        "/api/v1/governance/versions",
+                        json={"backtest_run_id": bt_id, "walk_forward_experiment_id": wf_id},
+                    ).status_code
+                    == 403
+                )
                 sv_res = client.post(
                     "/api/v1/governance/versions",
-                    json={
-                        "backtest_run_id": bt_id,
-                        "created_by": "saran",
-                        "walk_forward_experiment_id": wf_id,
-                    },
+                    headers={"X-Reviewer-Token": owner_token},
+                    json={"backtest_run_id": bt_id, "walk_forward_experiment_id": wf_id},
                 )
                 assert sv_res.status_code == 201
                 sv_id = sv_res.json()["data"]["version"]["id"]
                 promo_id = sv_res.json()["data"]["promotion"]["id"]
+                assert sv_res.json()["data"]["version"]["created_by"] == "owner"
                 assert sv_res.json()["data"]["promotion"]["current_state"] == "DRAFT"
 
-                # 1b. Machine independent quant verification (never trusts client actor claim)
+                # 1b. Machine independent quant verification requires valid token
+                assert (
+                    client.post(
+                        f"/api/v1/governance/versions/{sv_id}/validate",
+                        json={},
+                    ).status_code
+                    == 403
+                )
                 val_res = client.post(
                     f"/api/v1/governance/versions/{sv_id}/validate",
-                    json={"actor": "spoofed_client_actor"},
+                    headers={"X-Reviewer-Token": owner_token},
+                    json={},
                 )
                 assert val_res.status_code == 201
                 val_data = val_res.json()["data"]
@@ -191,18 +204,37 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 assert val_data["validated_by"] == "system:independent_verifier"
                 assert (
                     val_data["results_summary"]["execution_context"]["trigger_authenticated"]
-                    is False
+                    is True
                 )
                 assert (
-                    val_data["results_summary"]["execution_context"]["untrusted_client_actor_claim"]
-                    == "spoofed_client_actor"
+                    val_data["results_summary"]["execution_context"][
+                        "authenticated_trigger_identity"
+                    ]
+                    == "owner"
                 )
 
-                # 2. Evaluate research eligibility
+                # 2. Evaluate research eligibility requires valid token
+                assert (
+                    client.post(
+                        f"/api/v1/governance/promotions/{promo_id}/evaluate",
+                        json={
+                            "policy": {
+                                "max_validation_age_hours": 168,
+                                "require_walk_forward": True,
+                                "min_oos_windows": 2,
+                                "require_valid_dataset": True,
+                                "require_verified_calendar": False,
+                                "min_sample_bars": 60,
+                                "min_trades_count": 1,
+                            },
+                        },
+                    ).status_code
+                    == 403
+                )
                 ev_res = client.post(
                     f"/api/v1/governance/promotions/{promo_id}/evaluate",
+                    headers={"X-Reviewer-Token": owner_token},
                     json={
-                        "actor": "saran",
                         "policy": {
                             "max_validation_age_hours": 168,
                             "require_walk_forward": True,
@@ -425,7 +457,8 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 # Test human REJECTED flow (RESEARCH_OWNER CAN reject, never approve)
                 sv2_res = client.post(
                     "/api/v1/governance/versions",
-                    json={"backtest_run_id": bt_id, "created_by": "owner"},
+                    headers={"X-Reviewer-Token": owner_token},
+                    json={"backtest_run_id": bt_id},
                 )
                 assert sv2_res.status_code == 201
                 sv2_id = sv2_res.json()["data"]["version"]["id"]
@@ -433,15 +466,16 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 assert (
                     client.post(
                         f"/api/v1/governance/versions/{sv2_id}/validate",
-                        json={"actor": "owner"},
+                        headers={"X-Reviewer-Token": owner_token},
+                        json={},
                     ).status_code
                     == 201
                 )
                 assert (
                     client.post(
                         f"/api/v1/governance/promotions/{p2_id}/evaluate",
+                        headers={"X-Reviewer-Token": owner_token},
                         json={
-                            "actor": "owner",
                             "policy": {
                                 "require_walk_forward": False,
                                 "require_verified_calendar": False,

@@ -41,6 +41,7 @@ import {
   type PromotionAuditEventItem,
   resumeDeployment,
   reviewPromotion,
+  revokePromotion,
   runIndependentValidation,
   type StrategyPromotionItem,
   type StrategyVersionItem,
@@ -87,7 +88,6 @@ export function GovernanceWorkspace() {
   const [selectedBacktestId, setSelectedBacktestId] = React.useState("");
   const [selectedWfId, setSelectedWfId] = React.useState("");
   const [versionTag, setVersionTag] = React.useState("");
-  const [createdBy, setCreatedBy] = React.useState("researcher");
 
   // Selection & Eligibility policy inputs
   const [selectedPromotionId, setSelectedPromotionId] = React.useState("");
@@ -224,12 +224,14 @@ export function GovernanceWorkspace() {
 
   async function handleRunValidation() {
     if (!activeVersion) return;
+    if (!reviewerToken.trim()) {
+      setErrorBanner("Reviewer Token (X-Reviewer-Token) is required to run validation.");
+      return;
+    }
     setBusyAction("validate");
     setErrorBanner(null);
     setStatusBanner(null);
-    const res = await runIndependentValidation(activeVersion.id, {
-      actor: createdBy || "validation_runner",
-    });
+    const res = await runIndependentValidation(activeVersion.id, {}, reviewerToken.trim());
     setBusyAction(null);
     if (!res.ok || !res.payload?.data) {
       setErrorBanner(
@@ -245,15 +247,21 @@ export function GovernanceWorkspace() {
 
   async function handleCreateVersion() {
     if (!selectedBacktestId) return;
+    if (!reviewerToken.trim()) {
+      setErrorBanner("Reviewer Token (X-Reviewer-Token) is required to submit a strategy version.");
+      return;
+    }
     setBusyAction("create_version");
     setErrorBanner(null);
     setStatusBanner(null);
-    const res = await createStrategyVersion({
-      backtest_run_id: selectedBacktestId,
-      created_by: createdBy,
-      version_tag: versionTag || undefined,
-      walk_forward_experiment_id: selectedWfId || null,
-    });
+    const res = await createStrategyVersion(
+      {
+        backtest_run_id: selectedBacktestId,
+        version_tag: versionTag || undefined,
+        walk_forward_experiment_id: selectedWfId || null,
+      },
+      reviewerToken.trim(),
+    );
     setBusyAction(null);
     if (!res.ok || !res.payload?.data) {
       setErrorBanner(res.payload?.error?.message ?? res.networkError ?? "Failed to create strategy version.");
@@ -261,29 +269,36 @@ export function GovernanceWorkspace() {
     }
     setSelectedPromotionId(res.payload.data.promotion.id);
     setStatusBanner(
-      `Captured immutable version ${res.payload.data.version.version_tag} in DRAFT state.`,
+      `Captured immutable version ${res.payload.data.version.version_tag} by ${res.payload.data.version.created_by} in DRAFT state.`,
     );
     await loadAll();
   }
 
   async function handleEvaluateEligibility() {
     if (!activePromo) return;
+    if (!reviewerToken.trim()) {
+      setErrorBanner("Reviewer Token (X-Reviewer-Token) is required to evaluate eligibility.");
+      return;
+    }
     setBusyAction("evaluate");
     setErrorBanner(null);
     setStatusBanner(null);
-    const res = await evaluatePromotionEligibility(activePromo.id, {
-      actor: createdBy,
-      policy: {
-        max_validation_age_hours: 168,
-        require_walk_forward: reqWalkForward,
-        min_oos_windows: 2,
-        require_valid_dataset: true,
-        require_verified_calendar: reqVerifiedCal,
-        max_drawdown_pct: maxDrawdownCap ? maxDrawdownCap : null,
-        min_sample_bars: 60,
-        min_trades_count: 1,
+    const res = await evaluatePromotionEligibility(
+      activePromo.id,
+      {
+        policy: {
+          max_validation_age_hours: 168,
+          require_walk_forward: reqWalkForward,
+          min_oos_windows: 2,
+          require_valid_dataset: true,
+          require_verified_calendar: reqVerifiedCal,
+          max_drawdown_pct: maxDrawdownCap ? maxDrawdownCap : null,
+          min_sample_bars: 60,
+          min_trades_count: 1,
+        },
       },
-    });
+      reviewerToken.trim(),
+    );
     setBusyAction(null);
     if (!res.ok || !res.payload?.data) {
       setErrorBanner(res.payload?.error?.message ?? res.networkError ?? "Eligibility evaluation failed.");
@@ -292,6 +307,28 @@ export function GovernanceWorkspace() {
     setStatusBanner(
       `Eligibility evaluated: ${res.payload.data.eligibility_status} -> ${res.payload.data.current_state}.`,
     );
+    await loadAll();
+  }
+
+  async function handleRevoke(promoId: string) {
+    if (!reviewerToken.trim()) {
+      setErrorBanner("Reviewer Token (X-Reviewer-Token) is required to revoke approval.");
+      return;
+    }
+    setBusyAction("revoke");
+    setErrorBanner(null);
+    setStatusBanner(null);
+    const res = await revokePromotion(
+      promoId,
+      { reason: rejectionReason.trim() || "Approval revoked via governance console" },
+      reviewerToken.trim(),
+    );
+    setBusyAction(null);
+    if (!res.ok) {
+      setErrorBanner(res.payload?.error?.message ?? res.networkError ?? "Approval revocation failed.");
+      return;
+    }
+    setStatusBanner("Approval revoked; promotion moved to PAPER_REJECTED and snapshots archived.");
     await loadAll();
   }
 
@@ -432,7 +469,7 @@ export function GovernanceWorkspace() {
             evidence into a tamper-protected version.
           </CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-3 md:grid-cols-5">
+        <CardContent className="grid gap-3 md:grid-cols-4">
           <label className="text-xs">
             Backtest Run
             <select
@@ -472,15 +509,6 @@ export function GovernanceWorkspace() {
               placeholder="auto (vN-hash)"
               value={versionTag}
               onChange={(e) => setVersionTag(e.target.value)}
-            />
-          </label>
-          <label className="text-xs">
-            Created By
-            <input
-              aria-label="Created By"
-              className="mt-1 w-full rounded border bg-background px-2 py-1.5 text-xs"
-              value={createdBy}
-              onChange={(e) => setCreatedBy(e.target.value)}
             />
           </label>
           <div className="flex items-end">
@@ -527,9 +555,17 @@ export function GovernanceWorkspace() {
                 })}
               </select>
               {activePromo && (
-                <Badge variant={stateBadgeVariant(activePromo.current_state)}>
-                  {activePromo.current_state}
-                </Badge>
+                <>
+                  <Badge variant={stateBadgeVariant(activePromo.current_state)}>
+                    {activePromo.current_state}
+                  </Badge>
+                  <Badge variant={stateBadgeVariant(activePromo.eligibility_status)}>
+                    {activePromo.eligibility_status}
+                  </Badge>
+                  {activePromo.approval_decision === "REVOKED" && (
+                    <Badge variant="destructive">REVOKED</Badge>
+                  )}
+                </>
               )}
             </div>
 
@@ -644,7 +680,8 @@ export function GovernanceWorkspace() {
               <div className="rounded border bg-muted/30 p-2.5 text-[11px]">
                 Active Paper Risk Policy: max order {riskPolicy.max_order_notional} · max position{" "}
                 {riskPolicy.max_position_pct} · max daily loss {riskPolicy.max_daily_loss} · market
-                hours {String(riskPolicy.enforce_market_hours)} · shorting{" "}
+                hours {String(riskPolicy.enforce_market_hours)} · kill switch{" "}
+                {String(Boolean(riskPolicy.kill_switch_enabled))} · shorting{" "}
                 {String(riskPolicy.allow_short_selling)}
               </div>
             )}
@@ -726,6 +763,19 @@ export function GovernanceWorkspace() {
               >
                 Reject Promotion
               </Button>
+              {activePromo &&
+                (activePromo.current_state === "APPROVED_FOR_PAPER" ||
+                  activePromo.current_state === "PAPER_PAUSED") && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="border-destructive/50 text-destructive hover:bg-destructive/10"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRevoke(activePromo.id)}
+                  >
+                    Revoke Approval
+                  </Button>
+                )}
               {activePromo && activePromo.current_state !== "PAPER_ARCHIVED" && (
                 <Button
                   size="sm"
