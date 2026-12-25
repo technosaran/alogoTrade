@@ -709,7 +709,6 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                 manager=manager,
                 settings=settings,
                 backtest_run_id=bt_run.id,
-                account_id=acct_id,
             )
 
         # Verify transaction rollback leaves calendar/history untouched on failed import
@@ -1491,7 +1490,6 @@ def _verify_phase554_1_postgres_governance_integrity(
     manager: DatabaseManager,
     settings: Settings,
     backtest_run_id: uuid.UUID,
-    account_id: uuid.UUID,
 ) -> None:
     """Run all 17 Phase 5.5.4.1 PostgreSQL metadata & audit integrity adversarial tests."""
     import json as _json
@@ -1505,6 +1503,18 @@ def _verify_phase554_1_postgres_governance_integrity(
     from backend.storage.models.governance import PaperDeploymentSnapshotModel as _PgSnap
     from backend.storage.models.governance import PromotionAuditEventModel as _PgPae
     from backend.storage.models.governance import StrategyPromotionModel as _PgPromo
+
+    def _new_acct(label: str) -> uuid.UUID:
+        with manager.get_session_factory()() as acct_s:
+            acct = PortfolioAccountingService().create_account(
+                acct_s,
+                name=f"{label}-{uuid.uuid4().hex[:6]}",
+                base_currency="INR",
+                initial_cash=Decimal("100000.00"),
+                reporting_timezone="Asia/Kolkata",
+            )
+            acct_s.commit()
+            return acct.id
 
     pol = _PgPol(
         require_walk_forward=False,
@@ -1535,6 +1545,7 @@ def _verify_phase554_1_postgres_governance_integrity(
             return sv.id, promo.id, vr.id
 
     # 13. Valid application approval succeeds cleanly
+    app_acct_id = _new_acct("PG5541App")
     sv_app_id, promo_app_id, vr_app_id = _new_eligible_promo()
     with manager.get_session_factory()() as app_s:
         promo_app, snap_app = _PgGov(settings=settings).review_promotion(
@@ -1542,7 +1553,7 @@ def _verify_phase554_1_postgres_governance_integrity(
             promo_app_id,
             decision="APPROVED",
             provided_token="pg-local-secret-token",
-            account_id=account_id,
+            account_id=app_acct_id,
             starting_paper_capital=Decimal("10000.00"),
             approval_notes="Valid PG approval baseline",
             override_warnings=True,
@@ -1791,6 +1802,7 @@ def _verify_phase554_1_postgres_governance_integrity(
     from unittest.mock import patch as _pg_patch
 
     # 16. Transaction rollback when audit-event insertion fails leaves zero partial changes
+    rb_acct_id = _new_acct("PG5541Rb")
     _, promo_rb_id, _ = _new_eligible_promo()
     with manager.get_session_factory()() as rb_s:
         gov_rb = _PgGov(settings=settings)
@@ -1805,7 +1817,7 @@ def _verify_phase554_1_postgres_governance_integrity(
                     promo_rb_id,
                     decision="APPROVED",
                     provided_token="pg-local-secret-token",
-                    account_id=account_id,
+                    account_id=rb_acct_id,
                     starting_paper_capital=Decimal("10000.00"),
                     approval_notes="Should roll back completely",
                     override_warnings=True,
@@ -1827,6 +1839,7 @@ def _verify_phase554_1_postgres_governance_integrity(
         )
 
     # 17. Concurrent activation vs revocation race preserves coherent final state and audit log
+    race_acct_id = _new_acct("PG5541Race")
     _, promo_race_id, _ = _new_eligible_promo()
     with manager.get_session_factory()() as prep_race_s:
         _, race_snap = _PgGov(settings=settings).review_promotion(
@@ -1834,7 +1847,7 @@ def _verify_phase554_1_postgres_governance_integrity(
             promo_race_id,
             decision="APPROVED",
             provided_token="pg-local-secret-token",
-            account_id=account_id,
+            account_id=race_acct_id,
             starting_paper_capital=Decimal("10000.00"),
             approval_notes="Prepare concurrent activate vs revoke race",
             override_warnings=True,
@@ -1892,11 +1905,12 @@ def _verify_phase554_1_postgres_governance_integrity(
             assert final_sn.deployment_status == "ACTIVE"
             assert any(e.action == "PAPER_ACTIVATED" for e in pae_rows)
 
+    lp_acct_id = _new_acct("PG5541Lp")
     _verify_least_privilege_runtime_role_postgres(
         manager=manager,
         settings=settings,
         backtest_run_id=backtest_run_id,
-        account_id=account_id,
+        account_id=lp_acct_id,
     )
 
 
