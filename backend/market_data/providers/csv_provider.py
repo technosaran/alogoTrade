@@ -73,6 +73,10 @@ class CsvMarketDataProvider:
 
         bars: list[MarketBar] = []
         for idx, row in enumerate(reader, start=2):
+            if None in row and row[None]:
+                raise DomainValidationError(
+                    f"Invalid CSV row {idx}: unexpected extra columns {row[None]!r}."
+                )
             lowered = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
             try:
                 ts_utc = parse_csv_timestamp(

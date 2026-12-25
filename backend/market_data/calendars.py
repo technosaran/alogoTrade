@@ -1248,26 +1248,49 @@ def detect_bar_interval_gap(
     Never invents or assumes calendar coverage: if coverage bounds are absent or do not
     cover [last_local_date, current_local_date], treats the interval as an unknown coverage gap.
     """
-    if last_bar_ts is None:
-        return False, None, {"type": "FIRST_BAR"}
     if timeframe not in _BAR_TIMEFRAME_DELTAS:
         raise DomainValidationError(f"Unsupported market bar timeframe '{timeframe}'.")
 
-    last_utc = (
-        last_bar_ts.replace(tzinfo=UTC)
-        if last_bar_ts.tzinfo is None
-        else last_bar_ts.astimezone(UTC)
-    )
     cur_utc = (
         current_bar_ts.replace(tzinfo=UTC)
         if current_bar_ts.tzinfo is None
         else current_bar_ts.astimezone(UTC)
     )
     tz = validate_timezone_name(cal.timezone)
-    last_local = last_utc.astimezone(tz)
     cur_local = cur_utc.astimezone(tz)
-    last_date = last_local.date()
     cur_date = cur_local.date()
+
+    if last_bar_ts is None:
+        if (
+            cal.coverage_start_date is None
+            or cal.coverage_end_date is None
+            or cur_date < cal.coverage_start_date
+            or cur_date > cal.coverage_end_date
+        ):
+            reason = (
+                f"Calendar '{cal.code}' coverage "
+                f"({cal.coverage_start_date}..{cal.coverage_end_date}) does not cover "
+                f"[{cur_date.isoformat()}]; failing closed on unknown holiday/session schedule."
+            )
+            return (
+                True,
+                reason,
+                {
+                    "type": "UNKNOWN_CALENDAR_COVERAGE",
+                    "calendar_code": cal.code,
+                    "interval_start": cur_utc.isoformat(),
+                    "interval_end": cur_utc.isoformat(),
+                },
+            )
+        return False, None, {"type": "FIRST_BAR"}
+
+    last_utc = (
+        last_bar_ts.replace(tzinfo=UTC)
+        if last_bar_ts.tzinfo is None
+        else last_bar_ts.astimezone(UTC)
+    )
+    last_local = last_utc.astimezone(tz)
+    last_date = last_local.date()
 
     if (
         cal.coverage_start_date is None
@@ -1364,7 +1387,7 @@ def detect_bar_interval_gap(
             missing_slots: list[str] = []
             slot = last_utc + step
             while slot < cur_utc:
-                if open_dt is not None and close_dt is not None and open_dt <= slot <= close_dt:
+                if open_dt is not None and close_dt is not None and open_dt <= slot < close_dt:
                     missing_slots.append(slot.isoformat())
                 slot += step
             if missing_slots:

@@ -658,7 +658,7 @@ class PortfolioAccountingService:
                 continue
 
             latest_bar = self._ingestion.get_latest_execution_bar(session, inst.id)
-            if latest_bar is None:
+            if inst.currency.upper() != account.base_currency.upper() or latest_bar is None:
                 total_unrealized = None
                 total_market_value = None
                 valuations.append(
@@ -670,8 +670,10 @@ class PortfolioAccountingService:
                         quantity=pos.quantity,
                         avg_entry_price=pos.avg_entry_price,
                         realized_pnl=pos.realized_pnl,
-                        latest_close=None,
-                        latest_bar_timestamp=None,
+                        latest_close=latest_bar.close if latest_bar is not None else None,
+                        latest_bar_timestamp=(
+                            latest_bar.bar_timestamp if latest_bar is not None else None
+                        ),
                         market_value=None,
                         unrealized_pnl=None,
                     )
@@ -825,8 +827,16 @@ class PortfolioAccountingService:
         day_end_utc: datetime,
     ) -> tuple[Decimal, bool]:
         """Compute net realized P&L from dated immutable INCOME/EXPENSE ledger postings."""
-        start_utc = day_start_utc.astimezone(UTC)
-        end_utc = day_end_utc.astimezone(UTC)
+        start_utc = (
+            day_start_utc.replace(tzinfo=UTC)
+            if day_start_utc.tzinfo is None
+            else day_start_utc.astimezone(UTC)
+        )
+        end_utc = (
+            day_end_utc.replace(tzinfo=UTC)
+            if day_end_utc.tzinfo is None
+            else day_end_utc.astimezone(UTC)
+        )
 
         rows = session.execute(
             select(

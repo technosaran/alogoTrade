@@ -163,6 +163,10 @@ export interface MarketDataQualityItem {
   timeframe: string;
   calendar_code: string;
   calendar_verification_status: string;
+  calendar_coverage_start?: string | null;
+  calendar_coverage_end?: string | null;
+  calendar_coverage_known?: boolean;
+  calendar_row_present?: boolean;
   bar_count: number;
   earliest_timestamp: string | null;
   latest_timestamp: string | null;
@@ -307,9 +311,9 @@ export interface PaperOperationsReportItem {
   realized_pnl: string;
   unrealized_pnl: string | null;
   equity_value: string | null;
-  max_drawdown_amount: string;
-  max_drawdown_pct: string;
-  current_drawdown_pct: string;
+  max_drawdown_amount: string | null;
+  max_drawdown_pct: string | null;
+  current_drawdown_pct: string | null;
   risk_status: PaperRiskStatusItem;
   execution_quality: PaperExecutionQualityItem;
   equity_curve: PaperEquityPointItem[];

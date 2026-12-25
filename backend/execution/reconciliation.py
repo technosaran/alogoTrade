@@ -433,10 +433,12 @@ class ExecutionReconciliationService:
             inst_fills = fills_by_instrument.get(inst_id, [])
             inst_cas = cas_by_instrument.get(inst_id, [])
 
-            # Merge fills & corporate actions chronologically: (utc_ts, 0=CA/1=FILL, id)
+            # Merge fills & corporate actions chronologically:
+            # (utc_ts, 0=CA / 1=FILL, 0=BUY / 1=SELL, id)
             timeline: list[
                 tuple[
                     datetime,
+                    int,
                     int,
                     str,
                     tuple[OrderFillModel, OrderModel] | None,
@@ -444,19 +446,27 @@ class ExecutionReconciliationService:
                 ]
             ] = []
             for f_row, p_row in inst_fills:
+                side_rank = 0 if p_row.side == OrderSide.BUY.value else 1
                 timeline.append(
-                    (_ensure_utc(f_row.filled_at), 1, str(f_row.id), (f_row, p_row), None)
+                    (
+                        _ensure_utc(f_row.filled_at),
+                        1,
+                        side_rank,
+                        str(f_row.id),
+                        (f_row, p_row),
+                        None,
+                    )
                 )
             for ca in inst_cas:
-                timeline.append((_ensure_utc(ca.effective_at), 0, str(ca.id), None, ca))
-            timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+                timeline.append((_ensure_utc(ca.effective_at), 0, 0, str(ca.id), None, ca))
+            timeline.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
             sim_qty = ZERO
             sim_cost_basis = ZERO
             sim_avg_price = ZERO
             seen_ca_keys: set[tuple[str, object]] = set()
 
-            for _ts, _kind, _eid, fill_item, ca_item in timeline:
+            for _ts, _kind, _side_rank, _eid, fill_item, ca_item in timeline:
                 if fill_item is not None:
                     f_row, p_row = fill_item
                     if p_row.side == OrderSide.BUY.value:

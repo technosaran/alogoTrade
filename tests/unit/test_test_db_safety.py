@@ -316,3 +316,25 @@ def test_non_privilege_create_database_errors_fail_closed(
             pass
     assert not any(s.startswith("DROP DATABASE ") for s in eng.sql_log)
     assert eng.disposed is True
+
+
+def test_long_database_name_ephemeral_suffix_preserves_valid_test_token() -> None:
+    """Long validated DB names (>50 chars) retain a valid test token after truncation."""
+    long_base = f"{'a' * 48}_test"
+    ephemeral = db_safety._build_ephemeral_db_name(long_base)
+    assert len(ephemeral) <= 63
+    ephemeral_url = f"postgresql+psycopg://u:p@127.0.0.1:5433/{ephemeral}"
+    assert (
+        db_safety.validate_test_database_target(
+            ephemeral_url,
+            app_db_url="postgresql+psycopg://u:p@127.0.0.1:5432/quant_trading",
+        )
+        == ephemeral_url
+    )
+    host1, port1, db1 = db_safety._normalized_target(
+        "postgresql+psycopg://u:p@localhost:5433/Quant_Test"
+    )
+    host2, port2, db2 = db_safety._normalized_target(
+        "postgresql+psycopg://u:p@127.0.0.1:5433/quant_test"
+    )
+    assert (host1, port1, db1) == (host2, port2, db2)

@@ -1,4 +1,4 @@
-# Phase 4 Operational Runbook — Local Paper Trading
+# Local Operational Runbook — Phases 0–6 Paper Trading & Hardening
 
 This runbook documents the verified, zero-cost, local-first operating procedures for `alogoTrade`.
 
@@ -27,6 +27,7 @@ This runbook documents the verified, zero-cost, local-first operating procedures
    - Set `POSTGRES_PASSWORD=<strong_local_password>`
    - Set matching `DATABASE_URL=postgresql+psycopg://quant_user:<strong_local_password>@127.0.0.1:5432/quant_trading`
    - To enable paper OMS/sessions locally, set `TRADING_MODE=paper` and keep `LIVE_TRADING_ENABLED=false` (setting `LIVE_TRADING_ENABLED=true` is rejected at startup by `Settings.validate_live_trading_disabled`).
+   - Delayed-data execution defaults (`PAPER_ALLOW_EOD_FILLS=false`, `PAPER_ALLOW_DELAYED_EXECUTION=false`, `PAPER_MAX_INTRADAY_DELAY_MINUTES=0`, `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=60`) fail closed on delayed or EOD bars for intraday paper execution.
    - Keep `BACKEND_HOST=127.0.0.1` and `CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]`.
 
 ---
@@ -43,20 +44,22 @@ This runbook documents the verified, zero-cost, local-first operating procedures
    docker exec pqts-postgres psql -U quant_user -d quant_trading -tAc "SHOW TIMEZONE;"
    # Must return: UTC
    ```
-3. Verify DB connectivity and apply all Alembic migrations (`0001` through `0016_phase55_5_complete_audit`):
+3. Verify DB connectivity, apply all Alembic migrations (`0001` through `0016_phase55_5_complete_audit`), and verify offline downgrade SQL:
    ```powershell
    .\.venv\Scripts\python.exe scripts\check_db.py
    .\.venv\Scripts\python.exe -m alembic upgrade head
    .\.venv\Scripts\python.exe -m alembic current
+   # Optional offline downgrade verification (never run downgrade against your populated app DB):
+   .\.venv\Scripts\python.exe -m alembic downgrade head:0015_phase55_4_1_meta_guard --sql
    ```
 4. **Hardened Least-Privilege Runtime Role (`NOSUPERUSER`, non-table-owner):** `infrastructure/database/init.sql` pre-creates `quant_app_role` and revokes `TEMP` on the database from `PUBLIC`; Alembic migration `0016` installs `governance_internal.tx_audit_marks` (`SECURITY DEFINER SET search_path = pg_catalog` audit-mark verification removing GUC spoofing risks), locks down `SET search_path = pg_catalog` on all ledger/audit/governance PL/pgSQL functions, enforces `validation_runs` `PENDING` initialization and snapshot status transitions, and updates `public.grant_quant_runtime_privileges(target_role)` so a non-owner runtime role cannot `ALTER TABLE ... DISABLE TRIGGER`, `DROP TRIGGER`, `CREATE TEMP TABLE`, `TRUNCATE`, or `UPDATE`/`DELETE` append-only audit/ledger tables. Provision and verify the runtime role directly:
    ```powershell
    $env:APP_DB_PASSWORD = "<strong_min_12char_app_password>"
    .\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app
-   # Then set DATABASE_URL in .env to quant_app (and BACKEND_DB_USER / BACKEND_DB_PASSWORD for Docker),
-   # keeping the owner credentials separate for `alembic upgrade head`:
+   # Then set DATABASE_URL in .env to quant_app (and BACKEND_DB_USER / BACKEND_DB_PASSWORD for Docker):
    .\.venv\Scripts\python.exe scripts\check_db.py --require-least-privilege
    ```
+   > **Running Future Migrations Under `quant_app`:** When `.env` uses `quant_app`, temporarily override `DATABASE_URL` in your PowerShell session with owner credentials (`quant_user`) before running `alembic upgrade head`, then clear the session variable (`Remove-Item Env:DATABASE_URL`) and re-run `scripts\provision_app_role.py --app-user quant_app`.
 
 ---
 
@@ -70,13 +73,15 @@ Start backend and frontend in separate terminals (or use `.\scripts\dev.ps1` for
 
 # Terminal 2 (Frontend Web UI on 127.0.0.1:3000)
 cd apps\web
+npm ci
 npm run build
-npm run start -- -H 127.0.0.1 -p 3000
+npm run start
 ```
+(`apps/web/package.json` already configures `next start --hostname 127.0.0.1 --port 3000`.)
 Verify:
 - `http://127.0.0.1:8000/api/v1/health` -> HTTP `200`, `live_trading_enabled: false`
 - `http://127.0.0.1:8000/api/v1/ready` -> HTTP `200`, `database.status: "healthy"`
-- UI routes: `http://127.0.0.1:3000/`, `http://127.0.0.1:3000/paper`, `http://127.0.0.1:3000/research`
+- UI routes: `http://127.0.0.1:3000/`, `http://127.0.0.1:3000/paper`, `http://127.0.0.1:3000/research`, `http://127.0.0.1:3000/governance`
 
 Stop gracefully with `Ctrl+C`.
 
@@ -92,9 +97,9 @@ docker compose --env-file .env down
 
 ## 5. Importing Historical CSV Data
 
-- **Paper Execution Bars (`ohlcv_bars`):** Use `/paper` UI ("Ingest Market Bar (CSV)") or `POST /api/v1/market-data/ingest` (`provider="csv"`). Every bar persists `source`, UTC `bar_timestamp`, `timeframe`, `is_delayed`, `delay_minutes`, `is_adjusted`, and `license_note`, deduplicated by `(instrument_id, timeframe, bar_timestamp)`.
+- **Paper Execution Bars (`ohlcv_bars`):** Use `/paper` UI ("Market Data Ingestion") or `POST /api/v1/market-data/ingest` (`provider="csv"` or free delayed EOD `provider="stooq_eod"` with valid `stooq_symbol` on `timeframe="1d"` only; `delay_minutes=1440`). Every bar persists `source`, UTC `bar_timestamp`, `timeframe`, `is_delayed`, `delay_minutes`, `is_adjusted`, and `license_note`, deduplicated by `(instrument_id, timeframe, bar_timestamp)`.
 - **Research Backtest Datasets (`historical_datasets`):** Use `/research` UI or `POST /api/v1/research/datasets/import`. Invalid OHLC (`low > high`), negative volume, or duplicate timestamps are rejected cleanly; missing trading intervals are flagged `INCOMPLETE_GAPS` (never fabricated).
-- **Important EOD vs Intraday Guard:** `PAPER_ALLOW_EOD_FILLS=false` by default prevents delayed `1d` close prices from acting as intraday fills. Intraday fills require bars within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES` (default `60`).
+- **Important EOD vs Intraday & Delayed Guard:** `PAPER_ALLOW_EOD_FILLS=false` and `PAPER_ALLOW_DELAYED_EXECUTION=false` by default block delayed `1d` / `stooq_eod` bars and vendor-delayed intraday bars (`delay_minutes > PAPER_MAX_INTRADAY_DELAY_MINUTES`) from simulating real-time paper fills. Intraday fills require bars within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES` (default `60`).
 
 ---
 
@@ -142,7 +147,7 @@ If `uvicorn` or the machine terminates unexpectedly mid-session:
 1. Restart PostgreSQL and `uvicorn`, and confirm `GET /api/v1/ready` returns `200`.
 2. Open `/paper` -> click **Run Restart Recovery** (`POST /api/v1/paper-trading/reconciliation/{account_id}/recover`):
    - Transitions any interrupted pre-`ACKNOWLEDGED` orders cleanly, releases stale terminal reserves, expires overdue `DAY` orders (`now_utc >= expires_at_utc`), and inspects partial fills/events.
-3. Replaying already-processed bar IDs (`BAR:{bar_id}:{ts}`) returns `idempotent_replay: true` (`0` duplicate fills or postings).
+3. Replaying already-processed bar IDs (`BAR:{bar_id}:{ts}`) returns `idempotent_replay: true` (`0` duplicate fills or postings). For abandoned Phase 5 research jobs, run `POST /api/v1/research/experiments/recover`.
 4. Click **Run Reconciliation** (`POST /api/v1/paper-trading/reconciliation/{account_id}`) and verify `status: "BALANCED"` and `discrepancy_count: 0`.
 
 ---
@@ -190,7 +195,7 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 3. Recreate `.env` using credentials from your encrypted password manager and start PostgreSQL.
 4. Decrypt your latest SSD backup: `gpg --decrypt -o quant_trading.dump quant_trading_<TIMESTAMP>.dump.gpg`.
 5. Verify SHA-256 checksum matches `.sha256`, then run `.\scripts\restore_postgres.ps1 -BackupFile .\quant_trading.dump -TargetDatabase quant_trading -ContainerName pqts-postgres`.
-6. Apply any schema updates (`.\.venv\Scripts\python.exe -m alembic upgrade head`), recreate `quant_app` (`.\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app` since `--no-privileges` restore drops non-default role ACLs), re-verify PUBLIC/TEMP revocations, start backend + web UI, and run `/reconciliation/{account_id}` to confirm `BALANCED`.
+6. Apply any schema updates (`.\.venv\Scripts\python.exe -m alembic upgrade head`), recreate `quant_app` (`.\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app` since `--no-privileges` restore drops non-default role ACLs), re-verify `PUBLIC`/`TEMP` revocations (`.\.venv\Scripts\python.exe scripts\check_db.py --require-least-privilege` or `psql -c "\dn+ public"`), start backend + web UI, and run `/reconciliation/{account_id}` to confirm `BALANCED`.
 
 ---
 
@@ -202,7 +207,8 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 | `LIVE_TRADING_ENABLED must remain false` | `LIVE_TRADING_ENABLED=true` in `.env`/env | Permanently set `LIVE_TRADING_ENABLED=false`; live execution is forbidden |
 | `RISK_REJECTED` citing calendar verification | `enforce_market_hours=true` with `SAMPLE_DEFAULT`/`USER_ATTESTED` | Keep `enforce_market_hours=false` only for offline simulation when no verified feed exists |
 | `BAR_GAP_BLOCKED` (`REJECT_INCOMPLETE`) | Missing bar interval or date outside calendar coverage | Ingest missing CSV bars / import 2027+ calendar overrides, then run `/process-pending` |
-| `STALE_DATA` / EOD error on bar fill | `1d` bar with `PAPER_ALLOW_EOD_FILLS=false` or intraday bar older than `60` min | Use fresh intraday bars within `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES`, or tune settings explicitly for offline replay |
+| `STALE_DATA` / `EOD_DISALLOWED` / `BAR_DELAYED` on fill | `1d` bar with `PAPER_ALLOW_EOD_FILLS=false`, delayed feed with `PAPER_ALLOW_DELAYED_EXECUTION=false`, or bar older than `PAPER_MAX_INTRADAY_BAR_AGE_MINUTES` | Use fresh intraday bars within allowed delay, or explicitly opt in (`PAPER_ALLOW_EOD_FILLS=true` / `PAPER_ALLOW_DELAYED_EXECUTION=true`) for offline replay |
+| `permission denied for schema public` on `alembic` | Running `alembic upgrade head` under least-privilege `quant_app` | Temporarily set owner `DATABASE_URL` (`quant_user`) for migration, then restore `quant_app` and run `provision_app_role.py` |
 | `OUT_OF_ORDER_CORPORATE_ACTION` | `effective_at` predates already-settled fills | Supply chronological `effective_at` after the latest fill on that instrument |
 | `permission denied` / trigger error on `UPDATE`/`DELETE` | Attempted mutation of immutable ledger/audit table | Expected; ledger, session event, audit, reconciliation, and corporate action tables are append-only |
 
@@ -214,12 +220,26 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 2. **OHLC-Only Bar Simulation Limits:** Candles lack tick sequence; partial fills estimate liquidity using `bar.volume * max_participation_rate`, and ambiguous `STOP_LIMIT` bars stay resting (`AMBIGUOUS_PATH`) rather than assuming favorable intrabar pullbacks.
 3. **Unverified Holiday Schedules & Corporate Actions:** Bundled 2026 calendars ship as `SAMPLE_DEFAULT`, and manual calendar imports remain `USER_ATTESTED`. Corporate actions are manual (`UNVERIFIED_MANUAL`).
 4. **Database Role Assumption:** PostgreSQL cluster superusers or table owners can still alter triggers (`ALTER TABLE ... DISABLE TRIGGER`); run runtime API services under non-owner `quant_app` provisioned by `scripts/provision_app_role.py` (using `grant_quant_runtime_privileges`, which sets `ALTER DEFAULT PRIVILEGES`, revokes `PUBLIC`/`TEMP` creation, and restricts immutable/evidence tables). Note that default privileges apply only to tables subsequently created by the exact migration owner role that ran `grant_quant_runtime_privileges`.
-5. **Automated Local Paper Cycle Runner (`scripts/run_paper_cycle.py`):** Instead of manually triggering every bar and reconciliation click in `/paper`, operators can run `scripts/run_paper_cycle.py` either via Windows Task Scheduler (one-shot) or locally supervised with `--watch`:
+5. **Automated Local Paper Cycle Runner (`scripts/run_paper_cycle.py`):** Operators can run isolated CSV/Stooq ingestion, pending bar replay, and double-entry reconciliation locally (as `quant_app`, with `LIVE_TRADING_ENABLED=false`) either one-shot or continuously:
+   - **Flags:** `--csv EXCHANGE:SYMBOL@TIMEFRAME=path.csv` (repeatable), `--stooq EXCHANGE:SYMBOL=stooq_symbol` (`1d` only, repeatable), `--no-process`, `--no-reconcile`, `--watch`, `--interval-seconds N` (min `5`), `--max-cycles N`.
+   - **Exit codes:** `0` = clean cycle with `0` errors and `0` reconciliation discrepancies; `1` = operational error or reconciliation discrepancy found; `2` = invalid CLI arguments/config or `LIVE_TRADING_ENABLED=true`.
    ```powershell
-   # One-shot CSV ingest + pending bar processing + reconciliation across accounts (as quant_app):
-   .\.venv\Scripts\python.exe scripts\run_paper_cycle.py --csv NSE:INFY@1d=.\data\infy.csv --watch --interval-seconds 60
+   # One-shot CSV/Stooq ingest + pending bar processing + reconciliation:
+   .\.venv\Scripts\python.exe scripts\run_paper_cycle.py --csv NSE:INFY@15m=.\data\infy_15m.csv
+
+   # Supervised continuous polling loop (--watch, Ctrl+C or SIGTERM stops cleanly):
+   .\.venv\Scripts\python.exe scripts\run_paper_cycle.py --stooq NSE:INFY=infy.ns --watch --interval-seconds 60 --max-cycles 10
    ```
-   Live trading stays permanently disabled (`LIVE_TRADING_ENABLED=false`) and free/offline market data adapters never fabricate prices.
+   **Windows Task Scheduler (one-shot every 15 min):**
+   ```powershell
+   $act = New-ScheduledTaskAction -Execute "C:\path\to\personal-quant-trading-system\.venv\Scripts\python.exe" -Argument "scripts\run_paper_cycle.py" -WorkingDirectory "C:\path\to\personal-quant-trading-system"
+   $trg = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
+   Register-ScheduledTask -TaskName "PQTS-Paper-Cycle" -Action $act -Trigger $trg
+   ```
+   **Linux / WSL2 `cron` (one-shot every 15 min):**
+   ```cron
+   */15 * * * * cd /path/to/personal-quant-trading-system && ./.venv/bin/python scripts/run_paper_cycle.py >> /tmp/pqts-paper-cycle.log 2>&1
+   ```
 
 ---
 
@@ -234,7 +254,7 @@ Keep the four verification tiers strictly distinct:
    - Integration tests (`tests/integration/test_postgres_connectivity.py`, `tests/integration/test_crash_recovery_integration.py`) **never** read or fall back to `DATABASE_URL`.
    - You **must** set an explicit `TEST_DATABASE_URL` whose PostgreSQL database name matches `^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*$` (max 63 chars), contains an exact **underscore-delimited** token from `{"test", "ci", "scratch", "drill"}` (for example `quant_test`, `quant_trading_ci`, `algo_scratch`, `restore_drill`), contains no forbidden names/tokens/substrings (`quant_trading`, `postgres`, `template0`, `template1`, `prod`, `production`, `live`, `staging`, `stage`, `primary`, `main`, `real`, `broker`), and outside CI never resolves to the same target as `DATABASE_URL`. Ambiguous names where markers appear only inside words (such as `backtest`, `latest`, `contest`, `financial`, `official`, `social`, `scratchpad`, `drilldown`, or `quanttest`) are rejected fail-closed.
    - When `CREATE DATABASE` permission exists, `isolated_test_database` creates an isolated temporary `<base>_iso_<hex>` database and guarantees `DROP DATABASE ... WITH (FORCE)` cleanup on both success and failure. When `CREATE DATABASE` fails explicitly with PostgreSQL SQLSTATE `42501` (`insufficient_privilege`), falling back to the pre-validated dedicated `TEST_DATABASE_URL` database (`created_ephemeral=False`) is permitted by default (`allow_dedicated_fallback=True`) and can be disabled via `allow_dedicated_fallback=False` or `REQUIRE_EPHEMERAL_TEST_DB=1` (enabled in CI alongside a separate `quant_trading_ci_test` DB); all other errors (such as SQLSTATE `42P04` duplicate database, syntax errors, or connection failures) fail closed, and fallback **never** targets `DATABASE_URL`. Request-scoped write endpoints commit and close `DbSession` via `Depends(get_db, scope="function")` before HTTP responses are returned.
-   - **Exact Windows PowerShell Integration Test Commands (never targeting `quant_trading`):**
+   - **Exact Windows PowerShell Integration Test Commands (using a separate PostgreSQL test port/instance such as `5433`, distinct from `docker-compose.yml` port `5432`, and never targeting `quant_trading`):**
      ```powershell
      $env:TEST_DATABASE_URL = "postgresql+psycopg://quant_test:<test_pw>@127.0.0.1:5433/quant_test"
      .\.venv\Scripts\python.exe -m pytest -v -rs tests\integration

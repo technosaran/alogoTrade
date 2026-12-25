@@ -38,7 +38,7 @@ _STANDARD_RECORD_ATTRS = frozenset(
 _DSN_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s]+:)([^@\s]+)(@)")
 _BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]+)", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
-    r"((?:password|passwd|secret|api_key|token)\s*[=:]\s*)([^\s,;'\"]+)",
+    r"""((?:["']?(?:password|passwd|secret|api_key|token)["']?)\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;'\"]+)""",
     re.IGNORECASE,
 )
 

@@ -449,4 +449,163 @@ describe("PaperTradingWorkspace", () => {
       expect(screen.getByText(/Market data quality check failed:/)).toBeInTheDocument();
     });
   });
+
+  it("isolates reconciliation per account, highlights HIGH alerts, and never appends % to Unavailable", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const wrap = (data: unknown) =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            data,
+            error: null,
+            meta: { request_id: "r3", timestamp: "2026-12-22T10:00:00Z", version: "0.1.0" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+
+      if (url.includes("/api/v1/portfolio/accounts")) {
+        return wrap([
+          {
+            account_id: "acct-1111",
+            name: "Acct One INR",
+            environment: "PAPER",
+            base_currency: "INR",
+            cash_balance: "100000.00",
+            reserved_cash: "0.00",
+            available_cash: "100000.00",
+            realized_pnl: "0.00",
+            unrealized_pnl: null,
+            equity_value: null,
+            positions: [
+              {
+                instrument_id: "inst-usd",
+                symbol: "AAPL",
+                exchange: "NASDAQ",
+                currency: "USD",
+                quantity: "2",
+                avg_entry_price: "150.00",
+                realized_pnl: "0.00",
+                latest_close: null,
+                latest_bar_timestamp: null,
+                market_value: null,
+                unrealized_pnl: null,
+              },
+            ],
+          },
+        ]);
+      }
+      if (url.includes("/operations-report")) {
+        return wrap({
+          account_id: "acct-1111",
+          account_name: "Acct One INR",
+          base_currency: "INR",
+          reporting_timezone: "Asia/Kolkata",
+          as_of_utc: "2026-12-22T10:00:00Z",
+          cash_balance: "100000.00",
+          reserved_cash: "0.00",
+          available_cash: "100000.00",
+          realized_pnl: "0.00",
+          unrealized_pnl: null,
+          equity_value: null,
+          max_drawdown_amount: null,
+          max_drawdown_pct: null,
+          current_drawdown_pct: null,
+          risk_status: {
+            policy_name: "default-phase1-paper",
+            trading_date: "2026-12-22",
+            reporting_timezone: "Asia/Kolkata",
+            today_realized_pnl: "0.00",
+            daily_loss_used: "0.00",
+            daily_loss_limit: "10000.00",
+            daily_loss_remaining: "10000.00",
+            daily_loss_breached: false,
+            gross_exposure_amount: null,
+            gross_exposure_pct: null,
+            max_position_concentration_pct: null,
+            max_position_pct_limit: "25.00",
+            max_order_notional_limit: "100000.00",
+            open_orders_count: 0,
+            max_open_orders_limit: 20,
+            kill_switch_enabled: false,
+            enforce_market_hours: false,
+            allow_short_selling: false,
+            unvalued_positions_count: 1,
+          },
+          execution_quality: {
+            total_orders: 0,
+            filled_orders: 0,
+            partially_filled_orders: 0,
+            rejected_orders: 0,
+            cancelled_orders: 0,
+            expired_orders: 0,
+            open_orders: 0,
+            total_fills: 0,
+            partial_fill_events: 0,
+            fill_rate_pct: null,
+            partial_fill_rate_pct: null,
+            total_traded_notional: "0.00",
+            avg_realized_slippage_bps: null,
+            max_slippage_bps: null,
+            total_slippage_cost: "0.00",
+            total_commission: "0.00",
+            total_tax_cost: "0.00",
+            total_exchange_fee: "0.00",
+            total_other_charges: "0.00",
+            total_fees: "0.00",
+            fees_are_estimate: true,
+          },
+          equity_curve: [],
+          daily_summaries: [],
+          strategy_performance: [],
+          risk_breaches: [],
+          data_quality_warnings: [
+            {
+              severity: "HIGH",
+              category: "CURRENCY_MISMATCH",
+              source: "portfolio_valuation",
+              message: "Held USD position mismatches INR base currency.",
+              occurred_at: "2026-12-22T10:00:00Z",
+            },
+          ],
+          latest_reconciliation: {
+            run_id: null,
+            status: "NOT_RUN",
+            discrepancy_count: 0,
+            occurred_at: null,
+          },
+        });
+      }
+      if (url.includes("/api/v1/paper-trading/reconciliation")) {
+        // Reconciliation run belonging to ANOTHER account must never appear under acct-1111
+        return wrap([
+          {
+            id: "rec-other",
+            account_id: "acct-9999",
+            status: "BALANCED",
+            orders_inspected: 3,
+            fills_inspected: 2,
+            positions_inspected: 1,
+            sessions_inspected: 1,
+            ledger_balance: "50000.00",
+            cash_balance: "50000.00",
+            reserved_cash: "0.00",
+            discrepancy_count: 0,
+            discrepancies: [],
+            actions_taken: [],
+            occurred_at: "2026-12-22T09:00:00Z",
+          },
+        ]);
+      }
+      return wrap([]);
+    });
+
+    render(<PaperTradingWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByText(/Active Operational \/ Risk Alerts/)).toBeInTheDocument();
+      expect(screen.getByText(/Max DD: Unavailable \(Current Unavailable\)/)).toBeInTheDocument();
+      expect(screen.getByText("No reconciliation runs executed yet.")).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Unavailable%/)).not.toBeInTheDocument();
+  });
 });

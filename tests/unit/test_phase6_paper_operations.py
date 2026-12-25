@@ -284,6 +284,8 @@ def test_operations_report_equity_drawdown_risk_slippage_and_strategy_attributio
                 as_of_utc=t3 + timedelta(minutes=10),
             )
             assert len(report.equity_curve) >= 3
+            assert report.max_drawdown_amount is not None
+            assert report.max_drawdown_pct is not None
             assert report.max_drawdown_amount > Decimal("0")
             assert report.max_drawdown_pct > Decimal("0")
             assert report.execution_quality["total_orders"] == 3
@@ -888,9 +890,296 @@ def test_operations_report_temporal_as_of_splits_timezone_and_currency_mismatch(
                 session, account_id=acct.id, as_of_utc=t_day2 + timedelta(minutes=1)
             )
             assert rep_fx.equity_value is None
+            assert rep_fx.current_drawdown_pct is None
             assert any(
                 w["category"] == "CURRENCY_MISMATCH" and w["severity"] == "HIGH"
                 for w in rep_fx.data_quality_warnings
             )
+
+            # Verify get_account_snapshot also refuses mixed-currency summation
+            snap_fx = PortfolioAccountingService().get_account_snapshot(session, acct.id)
+            assert snap_fx.equity_value is None
+            assert snap_fx.unrealized_pnl is None
+    finally:
+        engine.dispose()
+
+
+def test_phase6_complete_hardening_as_of_isolation_split_dividend_cross_strategy_and_guards() -> (
+    None
+):
+    """Comprehensive adversarial regression for Phase 6 final hardening invariants."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy.pool import StaticPool
+
+    from backend.api.deps import get_app_settings, get_db
+    from backend.api.main import create_app
+    from backend.monitoring.logging import sanitize_sensitive_text
+    from backend.risk.validator import PreTradeRiskValidator
+    from backend.storage.models.calendars import TradingCalendarModel
+    from backend.storage.models.orders_and_audit import RiskPolicyModel
+
+    # 1. Secret redaction covers quoted secrets cleanly
+    redacted = sanitize_sensitive_text(
+        """password='secret1' token="tok2" {"api_key": "key3"} postgres://u:pw@127.0.0.1/db"""
+    )
+    assert "secret1" not in redacted
+    assert "tok2" not in redacted
+    assert "key3" not in redacted
+    assert ":pw@" not in redacted
+
+    # 2. Read-only GET /risk/policy and GET /calendars do not write DB rows on unseeded DB
+    ro_engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(ro_engine)
+    ro_factory = sessionmaker(bind=ro_engine, autoflush=False, expire_on_commit=False)
+    try:
+        ro_settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+        app = create_app(ro_settings)
+
+        def _override_db():  # type: ignore[no-untyped-def]
+            s = ro_factory()
+            try:
+                yield s
+                s.commit()
+            finally:
+                s.close()
+
+        app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_app_settings] = lambda: ro_settings
+        with TestClient(app) as client:
+            assert client.get("/api/v1/risk/policy").status_code == 200
+            assert client.get("/api/v1/calendars").status_code == 200
+            assert client.get("/api/v1/calendars/NSE_CASH/status").status_code == 200
+        with ro_factory() as check_s:
+            assert check_s.query(RiskPolicyModel).count() == 0
+            assert check_s.query(TradingCalendarModel).count() == 0
+    finally:
+        ro_engine.dispose()
+
+    # 3. Historical as_of isolation, intraday cutoff, split equity stability, dividend sync,
+    #    cross-strategy cost-basis isolation, and resting EOD_DISALLOWED / STOP reserve guard
+    engine, factory = _make_session()
+    try:
+        settings = Settings(
+            _env_file=None,
+            TRADING_MODE="paper",
+            LIVE_TRADING_ENABLED=False,
+            PAPER_ALLOW_EOD_FILLS=True,
+            PAPER_ALLOW_DELAYED_EXECUTION=True,
+            PAPER_MAX_BAR_AGE_HOURS=8760,
+            PAPER_MAX_INTRADAY_BAR_AGE_MINUTES=1440,
+            PAPER_SLIPPAGE_BPS=Decimal("0"),
+            PAPER_MAX_PARTICIPATION_RATE=Decimal("1"),
+        )
+        with factory() as session:
+            MarketCalendarService().seed_defaults(session)
+            FeeScheduleService().seed_defaults(session)
+            pol = RiskPolicyService().seed_default_policy(session)
+            pol.enforce_market_hours = False
+            acct = PortfolioAccountingService().create_account(
+                session,
+                name="AdversarialIsolationAcct",
+                base_currency="INR",
+                initial_cash=Decimal("200000.00"),
+                reporting_timezone="Asia/Kolkata",
+            )
+            inst = InstrumentService().register_instrument(
+                session,
+                symbol="SBIN",
+                exchange="NSE",
+                region=MarketRegion.INDIA,
+                asset_class=AssetClass.EQUITY,
+                currency="INR",
+                tick_size=Decimal("0.05"),
+                lot_size=Decimal("1"),
+                calendar_code="NSE_CASH",
+            )
+            spec = InstrumentService().to_spec(inst)
+            t0 = acct.created_at.replace(microsecond=0) + timedelta(minutes=1)
+            t_mid = t0 + timedelta(minutes=10)
+            t_later = t0 + timedelta(minutes=20)
+            t_day2 = (t0 + timedelta(days=1)).replace(hour=6, minute=0, second=0)
+
+            MarketDataIngestionService().ingest_batch(
+                session,
+                inst.id,
+                CsvMarketDataProvider().parse_csv_text(
+                    "timestamp,open,high,low,close,volume\n"
+                    f"{t0.isoformat()},100,101,99,100,10000\n",
+                    spec,
+                    timeframe="1m",
+                ),
+            )
+            oms = OrderManagementService(settings=settings)
+            # Strategy A buys 10 @ 100 at t0; Strategy B buys 10 @ 200 at t_later (same instrument!)
+            res_a1 = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="iso-a1",
+                strategy_id="strat_alpha",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                quantity=Decimal("10"),
+                reference_timeframe="1m",
+                as_of_utc=t0,
+                simulate_fill=True,
+            )
+            assert res_a1.order.status == "FILLED"
+
+            # Apply 2:1 split at t_mid before ingesting post-split bar -> no fake 2x drawdown spike!
+            PortfolioAccountingService().apply_corporate_action(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                action_type="SPLIT",
+                ex_date=t_mid.date(),
+                effective_at=t_mid,
+                ratio=Decimal("2"),
+                idempotency_key="iso-split-2",
+            )
+            MarketDataIngestionService().ingest_batch(
+                session,
+                inst.id,
+                CsvMarketDataProvider().parse_csv_text(
+                    "timestamp,open,high,low,close,volume\n"
+                    f"{t_later.isoformat()},200,201,199,200,10000\n",
+                    spec,
+                    timeframe="1m",
+                ),
+            )
+            # Apply cash dividend at t_later and have Strategy B buy 10 @ 200
+            PortfolioAccountingService().apply_corporate_action(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                action_type="DIVIDEND",
+                ex_date=t_later.date(),
+                effective_at=t_later + timedelta(seconds=10),
+                ratio=Decimal("5"),
+                idempotency_key="iso-div-5",
+            )
+            res_b1 = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="iso-b1",
+                strategy_id="strat_beta",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                quantity=Decimal("10"),
+                reference_timeframe="1m",
+                as_of_utc=t_later + timedelta(seconds=20),
+                simulate_fill=True,
+            )
+            assert res_b1.order.status == "FILLED"
+
+            # Future day session + order created at t_day2 must NOT leak into t_mid report!
+            MarketDataIngestionService().ingest_batch(
+                session,
+                inst.id,
+                CsvMarketDataProvider().parse_csv_text(
+                    "timestamp,open,high,low,close,volume\n"
+                    f"{t_day2.isoformat()},50,51,49,50,10000\n",
+                    spec,
+                    timeframe="1m",
+                ),
+            )
+            res_a2 = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="iso-a2",
+                strategy_id="strat_alpha",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.DAY,
+                quantity=Decimal("20"),
+                reference_timeframe="1m",
+                as_of_utc=t_day2,
+                simulate_fill=True,
+            )
+            assert res_a2.order.status == "FILLED"
+
+            # Historical query at t_mid: Strategy B & t_day2 SELL do not exist yet,
+            # and split-adjusted latest_close keeps max_drawdown near 0 instead of fake 50%!
+            rep_mid = PaperOperationsReportService(settings=settings).build_account_report(
+                session, account_id=acct.id, as_of_utc=t_mid + timedelta(seconds=1)
+            )
+            assert rep_mid.execution_quality["total_orders"] == 1
+            assert rep_mid.max_drawdown_pct is not None
+            assert rep_mid.max_drawdown_pct < Decimal("1")
+
+            # Report at t_day2 + 1m: Strat Alpha cost basis remained unaffected by Strat Beta!
+            rep_end = PaperOperationsReportService(settings=settings).build_account_report(
+                session, account_id=acct.id, as_of_utc=t_day2 + timedelta(minutes=1)
+            )
+            strat_by_id = {row["strategy_id"]: row for row in rep_end.strategy_performance}
+            assert Decimal(str(strat_by_id["strat_alpha"]["realized_pnl"])) < Decimal("50")
+            sum_daily_realized = sum(
+                (Decimal(str(d["realized_pnl"])) for d in rep_end.daily_summaries),
+                start=Decimal("0"),
+            )
+            assert rep_end.realized_pnl == sum_daily_realized
+
+            # Revalidate resting LIMIT order rejects EOD_DISALLOWED when PAPER_ALLOW_EOD_FILLS=false
+            strict_eod_settings = Settings(
+                _env_file=None,
+                TRADING_MODE="paper",
+                LIVE_TRADING_ENABLED=False,
+                PAPER_ALLOW_EOD_FILLS=False,
+            )
+            eod_bars = MarketDataIngestionService().ingest_batch(
+                session,
+                inst.id,
+                StooqEodProvider(
+                    fetcher=lambda _u, _t: (
+                        "Date,Open,High,Low,Close,Volume\n2026-06-17,100,101,99,100,5000\n"
+                    )
+                ).fetch_daily_bars(spec, "sbin.ns"),
+            )
+            assert eod_bars.bars_inserted == 1
+            bar_1d = MarketDataIngestionService().query_bars(session, inst.id, timeframe="1d")[0]
+            rest_lim = oms.submit_order(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                idempotency_key="rest-eod-limit",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                limit_price=Decimal("100.00"),
+                time_in_force=TimeInForce.GTC,
+                quantity=Decimal("1"),
+                reference_timeframe="1m",
+                as_of_utc=t_day2,
+                simulate_fill=False,
+            )
+            fee_sched = FeeScheduleService().resolve_for_instrument(
+                session,
+                schedule_code=None,
+                region=spec.instrument_id.region,
+                exchange=spec.instrument_id.exchange,
+                segment=spec.segment,
+                currency=spec.instrument_id.currency,
+                as_of_date=bar_1d.bar_timestamp.date(),
+            )
+            reval = PreTradeRiskValidator(settings=strict_eod_settings).revalidate_resting_order(
+                session,
+                order=rest_lim.order,
+                account=acct,
+                instrument=inst,
+                reference_bar=bar_1d,
+                fee_schedule=fee_sched,
+                request_id="req-eod-reval",
+                evaluated_at=bar_1d.bar_timestamp,
+                expected_timeframe="1d",
+            )
+            assert reval.approved is False
+            assert "eod" in reval.reason.lower()
     finally:
         engine.dispose()

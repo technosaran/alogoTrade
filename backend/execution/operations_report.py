@@ -30,6 +30,7 @@ from backend.storage.models.market_data import OhlcvBarModel
 from backend.storage.models.orders_and_audit import (
     OrderFillModel,
     OrderModel,
+    OrderStateTransitionModel,
     RiskEvaluationModel,
     RiskPolicyModel,
 )
@@ -49,6 +50,7 @@ from backend.storage.models.portfolio import (
 _CASH_CODES: frozenset[str] = frozenset({"ASSET:CASH", "ASSET:RESERVED_CASH"})
 _PCT_HUNDRED = Decimal("100")
 _BPS_SCALE = Decimal("10000")
+_TIMEFRAME_PRIORITY: dict[str, int] = {"1m": 0, "5m": 1, "15m": 2, "1h": 3, "1d": 4}
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -118,9 +120,9 @@ class PaperOperationsReport:
     realized_pnl: Decimal
     unrealized_pnl: Decimal | None
     equity_value: Decimal | None
-    max_drawdown_amount: Decimal
-    max_drawdown_pct: Decimal
-    current_drawdown_pct: Decimal
+    max_drawdown_amount: Decimal | None
+    max_drawdown_pct: Decimal | None
+    current_drawdown_pct: Decimal | None
     risk_status: dict[str, object]
     execution_quality: dict[str, object]
     equity_curve: list[dict[str, object]]
@@ -160,7 +162,6 @@ class PaperOperationsReportService:
 
         tz_name = getattr(account, "reporting_timezone", "UTC")
         tz = validate_timezone_name(tz_name)
-        snapshot = self._portfolio.get_account_snapshot(session, account_id)
 
         policy = session.execute(
             select(RiskPolicyModel)
@@ -179,7 +180,10 @@ class PaperOperationsReportService:
         sessions = list(
             session.execute(
                 select(PaperTradingSessionModel)
-                .where(PaperTradingSessionModel.account_id == account_id)
+                .where(
+                    PaperTradingSessionModel.account_id == account_id,
+                    PaperTradingSessionModel.created_at <= eval_now,
+                )
                 .order_by(PaperTradingSessionModel.created_at.asc())
             )
             .scalars()
@@ -187,6 +191,7 @@ class PaperOperationsReportService:
         )
         session_ids = [s.id for s in sessions]
         session_events: list[PaperSessionEventModel] = []
+        session_events_by_id: dict[uuid.UUID, list[PaperSessionEventModel]] = defaultdict(list)
         if session_ids:
             session_events = list(
                 session.execute(
@@ -200,6 +205,26 @@ class PaperOperationsReportService:
                 .scalars()
                 .all()
             )
+            for se_row in session_events:
+                session_events_by_id[se_row.paper_session_id].append(se_row)
+
+        all_acct_order_ids = list(
+            session.execute(
+                select(OrderModel.id).where(OrderModel.account_id == account_id)
+            ).scalars()
+        )
+        future_fills_exist = bool(
+            all_acct_order_ids
+            and session.execute(
+                select(OrderFillModel.id)
+                .where(
+                    OrderFillModel.order_id.in_(all_acct_order_ids),
+                    OrderFillModel.filled_at > eval_now,
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
 
         orders = list(
             session.execute(
@@ -218,6 +243,7 @@ class PaperOperationsReportService:
 
         fills: list[OrderFillModel] = []
         rejected_evals: list[RiskEvaluationModel] = []
+        order_status_at_eval: dict[uuid.UUID, str] = {}
         if order_ids:
             fills = list(
                 session.execute(
@@ -231,6 +257,30 @@ class PaperOperationsReportService:
                 .scalars()
                 .all()
             )
+            transitions = list(
+                session.execute(
+                    select(OrderStateTransitionModel)
+                    .where(
+                        OrderStateTransitionModel.order_id.in_(order_ids),
+                        OrderStateTransitionModel.occurred_at <= eval_now,
+                    )
+                    .order_by(
+                        OrderStateTransitionModel.occurred_at.asc(),
+                        OrderStateTransitionModel.id.asc(),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for tr in transitions:
+                order_status_at_eval[tr.order_id] = tr.to_status
+            for ord_row in orders:
+                if ord_row.id not in order_status_at_eval:
+                    order_status_at_eval[ord_row.id] = (
+                        ord_row.status
+                        if _ensure_utc(ord_row.updated_at) <= eval_now
+                        else OrderStatus.CREATED.value
+                    )
             rejected_evals = list(
                 session.execute(
                     select(RiskEvaluationModel)
@@ -288,11 +338,27 @@ class PaperOperationsReportService:
             .all()
         )
 
+        open_pos_rows = list(
+            session.execute(
+                select(PositionModel).where(
+                    PositionModel.account_id == account_id,
+                    PositionModel.quantity > ZERO,
+                )
+            )
+            .scalars()
+            .all()
+        )
+
         # Relevant traded/session instruments for bar timeline & data-quality inspection
         relevant_inst_ids: set[uuid.UUID] = {
             *(o.instrument_id for o in orders),
             *(s.instrument_id for s in sessions),
-            *(p.instrument_id for p in snapshot.positions if p.quantity > ZERO),
+            *(
+                p.instrument_id
+                for p in open_pos_rows
+                if not future_fills_exist
+                and (_ensure_utc(p.updated_at) <= eval_now or as_of_utc is None)
+            ),
         }
         bars_by_inst: dict[uuid.UUID, list[OhlcvBarModel]] = defaultdict(list)
         if relevant_inst_ids:
@@ -315,25 +381,37 @@ class PaperOperationsReportService:
         # 1. Execution Quality, Slippage & Strategy Attribution
         # ------------------------------------------------------------------
         fills_by_order_cnt: dict[uuid.UUID, int] = defaultdict(int)
+        fills_qty_by_order: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
         for fl in fills:
             fills_by_order_cnt[fl.order_id] += 1
+            fills_qty_by_order[fl.order_id] += fl.fill_quantity
 
         total_orders = len(orders)
-        filled_orders = sum(1 for o in orders if o.status == OrderStatus.FILLED.value)
-        partially_filled_orders = sum(
-            1 for o in orders if o.status == OrderStatus.PARTIALLY_FILLED.value
+        filled_orders = sum(
+            1 for o in orders if order_status_at_eval.get(o.id) == OrderStatus.FILLED.value
         )
-        rejected_orders = sum(1 for o in orders if o.status == OrderStatus.RISK_REJECTED.value)
-        cancelled_orders = sum(1 for o in orders if o.status == OrderStatus.CANCELLED.value)
-        expired_orders = sum(1 for o in orders if o.status == OrderStatus.EXPIRED.value)
+        partially_filled_orders = sum(
+            1
+            for o in orders
+            if order_status_at_eval.get(o.id) == OrderStatus.PARTIALLY_FILLED.value
+        )
+        rejected_orders = sum(
+            1 for o in orders if order_status_at_eval.get(o.id) == OrderStatus.RISK_REJECTED.value
+        )
+        cancelled_orders = sum(
+            1 for o in orders if order_status_at_eval.get(o.id) == OrderStatus.CANCELLED.value
+        )
+        expired_orders = sum(
+            1 for o in orders if order_status_at_eval.get(o.id) == OrderStatus.EXPIRED.value
+        )
         terminal_vals = {s.value for s in TERMINAL_ORDER_STATUSES}
-        open_orders = sum(1 for o in orders if o.status not in terminal_vals)
+        open_orders = sum(1 for o in orders if order_status_at_eval.get(o.id) not in terminal_vals)
 
         total_fills = len(fills)
         partial_fill_events = sum(
             1
             for fl in fills
-            if order_by_id[fl.order_id].filled_quantity < order_by_id[fl.order_id].quantity
+            if fills_qty_by_order[fl.order_id] < order_by_id[fl.order_id].quantity
             or fills_by_order_cnt[fl.order_id] > 1
             or fl.fill_quantity < order_by_id[fl.order_id].quantity
         )
@@ -358,57 +436,95 @@ class PaperOperationsReportService:
         for ps in sessions:
             sb = _get_strat_bucket(ps.strategy_id)
             sb.sessions_count += 1
-            if ps.status == PaperSessionStatus.RUNNING.value:
-                sb.running_sessions_count += 1
-            sb.bars_processed += ps.processed_bars_count
+            evs = session_events_by_id.get(ps.id, [])
+            if evs:
+                bars_ev_count = sum(1 for e in evs if e.event_type == "BAR_PROCESSED")
+                lifecycle_state: str | None = None
+                for e in evs:
+                    if e.event_type in {"SESSION_STARTED", "SESSION_RESUMED"}:
+                        lifecycle_state = PaperSessionStatus.RUNNING.value
+                    elif e.event_type == "SESSION_PAUSED":
+                        lifecycle_state = PaperSessionStatus.PAUSED.value
+                    elif e.event_type == "SESSION_STOPPED":
+                        lifecycle_state = PaperSessionStatus.STOPPED.value
+                    elif e.event_type == "SESSION_CREATED":
+                        lifecycle_state = PaperSessionStatus.CREATED.value
+                if lifecycle_state == PaperSessionStatus.RUNNING.value:
+                    sb.running_sessions_count += 1
+                sb.bars_processed += bars_ev_count
+            else:
+                if (
+                    ps.status == PaperSessionStatus.RUNNING.value
+                    and _ensure_utc(ps.updated_at) <= eval_now
+                ):
+                    sb.running_sessions_count += 1
+                if _ensure_utc(ps.updated_at) <= eval_now:
+                    sb.bars_processed += ps.processed_bars_count
 
         for ord_row in orders:
             sb = _get_strat_bucket(ord_row.strategy_id)
             sb.orders_submitted += 1
-            if ord_row.status == OrderStatus.FILLED.value:
+            ord_st = order_status_at_eval.get(ord_row.id)
+            if ord_st == OrderStatus.FILLED.value:
                 sb.orders_filled += 1
-            elif ord_row.status == OrderStatus.RISK_REJECTED.value:
+            elif ord_st == OrderStatus.RISK_REJECTED.value:
                 sb.orders_rejected += 1
-            elif ord_row.status == OrderStatus.CANCELLED.value:
+            elif ord_st == OrderStatus.CANCELLED.value:
                 sb.orders_cancelled += 1
-            elif ord_row.status == OrderStatus.EXPIRED.value:
+            elif ord_st == OrderStatus.EXPIRED.value:
                 sb.orders_expired += 1
 
         # Recompute realized P&L per fill using chronological inventory/split sequence.
-        # Sort ties at identical timestamps deterministically: BUY fills before SELL fills.
-        strat_pos_qty: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
-        strat_pos_avg: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
+        # Sort ties deterministically: SPLIT(0) before FILL(1), BUY before SELL, then UUID.
+        acct_pos_qty: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
+        acct_pos_avg: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
+        strat_pos_qty: dict[tuple[str, uuid.UUID], Decimal] = defaultdict(lambda: ZERO)
+        strat_pos_avg: dict[tuple[str, uuid.UUID], Decimal] = defaultdict(lambda: ZERO)
+        strat_buy_fees: dict[tuple[str, uuid.UUID], Decimal] = defaultdict(lambda: ZERO)
         inv_events: list[tuple[datetime, int, int, uuid.UUID, object]] = []
+        for ca in corp_actions:
+            if ca.action_type == "SPLIT":
+                inv_events.append((_ensure_utc(ca.effective_at), 0, 0, ca.id, ca))
         for fill_row in fills:
             ord_side = order_by_id[fill_row.order_id].side
             side_rank = 0 if ord_side == OrderSide.BUY.value else 1
             inv_events.append(
-                (_ensure_utc(fill_row.filled_at), 0, side_rank, fill_row.id, fill_row)
+                (_ensure_utc(fill_row.filled_at), 1, side_rank, fill_row.id, fill_row)
             )
-        for ca in corp_actions:
-            if ca.action_type == "SPLIT":
-                inv_events.append((_ensure_utc(ca.effective_at), 1, 0, ca.id, ca))
         inv_events.sort(key=lambda item: (item[0], item[1], item[2], str(item[3])))
 
         pos_realized_pnl_total = ZERO
         for _, ev_kind, _, _, ev_obj in inv_events:
-            if ev_kind == 1:
+            if ev_kind == 0:
                 ca_row: PortfolioCorporateActionModel = ev_obj  # type: ignore[assignment]
                 inst_meta = instruments.get(ca_row.instrument_id)
                 lot_sz = inst_meta.lot_size if inst_meta is not None else Decimal("1")
-                old_q = strat_pos_qty[ca_row.instrument_id]
-                if old_q > ZERO:
-                    old_cost = round_money(old_q * strat_pos_avg[ca_row.instrument_id])
-                    new_q = compute_split_quantity(
-                        old_q,
+                old_acct_q = acct_pos_qty[ca_row.instrument_id]
+                if old_acct_q > ZERO:
+                    old_acct_cost = round_money(old_acct_q * acct_pos_avg[ca_row.instrument_id])
+                    new_acct_q = compute_split_quantity(
+                        old_acct_q,
                         ca_row.ratio,
                         lot_size=lot_sz,
                         rounding_mode=ca_row.rounding_mode,
                     )
-                    strat_pos_qty[ca_row.instrument_id] = new_q
-                    strat_pos_avg[ca_row.instrument_id] = (
-                        round_money(old_cost / new_q) if new_q > ZERO else ZERO
+                    acct_pos_qty[ca_row.instrument_id] = new_acct_q
+                    acct_pos_avg[ca_row.instrument_id] = (
+                        round_money(old_acct_cost / new_acct_q) if new_acct_q > ZERO else ZERO
                     )
+                for key, old_sq in list(strat_pos_qty.items()):
+                    if key[1] == ca_row.instrument_id and old_sq > ZERO:
+                        old_scost = round_money(old_sq * strat_pos_avg[key])
+                        new_sq = compute_split_quantity(
+                            old_sq,
+                            ca_row.ratio,
+                            lot_size=lot_sz,
+                            rounding_mode=ca_row.rounding_mode,
+                        )
+                        strat_pos_qty[key] = new_sq
+                        strat_pos_avg[key] = (
+                            round_money(old_scost / new_sq) if new_sq > ZERO else ZERO
+                        )
                 continue
 
             fl_ev: OrderFillModel = ev_obj  # type: ignore[assignment]
@@ -446,25 +562,70 @@ class PaperOperationsReportService:
             sb.total_slippage_cost = round_money(sb.total_slippage_cost + fl_ev.slippage_cost)
 
             inst_id = ord_row.instrument_id
+            s_key = (ord_row.strategy_id, inst_id)
             if ord_row.side == OrderSide.BUY.value:
-                old_q = strat_pos_qty[inst_id]
-                new_q = old_q + fl_ev.fill_quantity
-                old_cost = round_money(old_q * strat_pos_avg[inst_id])
-                strat_pos_qty[inst_id] = new_q
-                strat_pos_avg[inst_id] = round_money((old_cost + fill_notional) / new_q)
+                old_aq = acct_pos_qty[inst_id]
+                new_aq = old_aq + fl_ev.fill_quantity
+                old_acost = round_money(old_aq * acct_pos_avg[inst_id])
+                acct_pos_qty[inst_id] = new_aq
+                acct_pos_avg[inst_id] = round_money((old_acost + fill_notional) / new_aq)
+
+                old_sq = strat_pos_qty[s_key]
+                new_sq = old_sq + fl_ev.fill_quantity
+                old_scost = round_money(old_sq * strat_pos_avg[s_key])
+                strat_pos_qty[s_key] = new_sq
+                strat_pos_avg[s_key] = round_money((old_scost + fill_notional) / new_sq)
+                strat_buy_fees[s_key] = round_money(strat_buy_fees[s_key] + fill_fees)
+
+                pos_realized_pnl_total = round_money(pos_realized_pnl_total - fill_fees)
                 sb.realized_pnl = round_money(sb.realized_pnl - fill_fees)
             else:
-                basis = round_money(fl_ev.fill_quantity * strat_pos_avg[inst_id])
-                net_sell_pnl = round_money(fill_notional - basis - fill_fees)
-                pos_realized_pnl_total = round_money(pos_realized_pnl_total + net_sell_pnl)
-                strat_pos_qty[inst_id] = max(ZERO, strat_pos_qty[inst_id] - fl_ev.fill_quantity)
-                if strat_pos_qty[inst_id] == ZERO:
-                    strat_pos_avg[inst_id] = ZERO
+                acct_basis = round_money(fl_ev.fill_quantity * acct_pos_avg[inst_id])
+                acct_pos_qty[inst_id] = max(ZERO, acct_pos_qty[inst_id] - fl_ev.fill_quantity)
+                if acct_pos_qty[inst_id] == ZERO:
+                    acct_pos_avg[inst_id] = ZERO
+
+                s_qty_before = strat_pos_qty[s_key]
+                s_basis = round_money(fl_ev.fill_quantity * strat_pos_avg[s_key])
+                alloc_buy_fee = (
+                    round_money(
+                        strat_buy_fees[s_key]
+                        * min(fl_ev.fill_quantity, s_qty_before)
+                        / s_qty_before
+                    )
+                    if s_qty_before > ZERO
+                    else ZERO
+                )
+                strat_buy_fees[s_key] = max(
+                    ZERO, round_money(strat_buy_fees[s_key] - alloc_buy_fee)
+                )
+                net_sell_pnl = round_money(fill_notional - s_basis - fill_fees)
+                net_roundtrip_pnl = round_money(net_sell_pnl - alloc_buy_fee)
+                pos_realized_pnl_total = round_money(
+                    pos_realized_pnl_total + (fill_notional - acct_basis - fill_fees)
+                )
+                strat_pos_qty[s_key] = max(ZERO, strat_pos_qty[s_key] - fl_ev.fill_quantity)
+                if strat_pos_qty[s_key] == ZERO:
+                    strat_pos_avg[s_key] = ZERO
+                    strat_buy_fees[s_key] = ZERO
                 sb.realized_pnl = round_money(sb.realized_pnl + net_sell_pnl)
-                if net_sell_pnl > ZERO:
+                if net_roundtrip_pnl > ZERO:
                     sb.winning_sell_fills += 1
-                elif net_sell_pnl < ZERO:
+                elif net_roundtrip_pnl < ZERO:
                     sb.losing_sell_fills += 1
+
+        # Include INCOME:DIVIDEND ledger credits <= eval_now so report.realized_pnl
+        # agrees with daily ledger P&L.
+        dividend_income_total = ZERO
+        for je in journal_entries:
+            for line in postings_by_entry.get(je.id, []):
+                if (
+                    line.account_code == "INCOME:DIVIDEND"
+                    and line.currency.upper() == account.base_currency.upper()
+                ):
+                    amt = Decimal(line.amount)
+                    dividend_income_total += amt if line.side == EntrySide.CREDIT.value else -amt
+        pos_realized_pnl_total = round_money(pos_realized_pnl_total + dividend_income_total)
 
         total_fees = round_money(
             total_commission + total_tax_cost + total_exchange_fee + total_other_charges
@@ -543,8 +704,9 @@ class PaperOperationsReportService:
             timeline_events.append((_ensure_utc(fl.filled_at), 2, side_rank, str(fl.id), fl))
         for inst_id, b_list in bars_by_inst.items():
             for br in b_list:
+                tf_rank = _TIMEFRAME_PRIORITY.get(br.timeframe, 9)
                 timeline_events.append(
-                    (_ensure_utc(br.bar_timestamp), 3, 0, f"{inst_id}:{br.id}", br)
+                    (_ensure_utc(br.bar_timestamp), 3, -tf_rank, f"{inst_id}:{br.id}", br)
                 )
         timeline_events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
@@ -553,9 +715,9 @@ class PaperOperationsReportService:
         cur_qty: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
         latest_close: dict[uuid.UUID, Decimal] = {}
         peak_equity = ZERO
-        max_drawdown_amount = ZERO
-        max_drawdown_pct = ZERO
-        current_drawdown_pct = ZERO
+        max_drawdown_amount: Decimal | None = None
+        max_drawdown_pct: Decimal | None = None
+        current_drawdown_pct: Decimal | None = None
         equity_curve: list[dict[str, object]] = []
         daily_ending_cash: dict[date, Decimal] = {}
         daily_ending_equity: dict[date, Decimal | None] = {}
@@ -574,6 +736,9 @@ class PaperOperationsReportService:
                 if kind == 0:
                     je_row: JournalEntryModel = payload  # type: ignore[assignment]
                     for line in postings_by_entry.get(je_row.id, []):
+                        if line.currency.upper() != account.base_currency.upper():
+                            currency_mismatch_insts.add(f"LEDGER ({line.currency})")
+                            continue
                         amt = Decimal(line.amount)
                         signed_amt = amt if line.side == EntrySide.DEBIT.value else -amt
                         if line.account_code in _CASH_CODES:
@@ -593,6 +758,10 @@ class PaperOperationsReportService:
                         lot_size=lot_sz,
                         rounding_mode=ca_split.rounding_mode,
                     )
+                    if ca_split.instrument_id in latest_close and ca_split.ratio > ZERO:
+                        latest_close[ca_split.instrument_id] = (
+                            latest_close[ca_split.instrument_id] / ca_split.ratio
+                        )
                     had_account_change = True
                 elif kind == 2:
                     fill_ev: OrderFillModel = payload  # type: ignore[assignment]
@@ -635,6 +804,7 @@ class PaperOperationsReportService:
                 )
                 daily_ending_equity[local_dt] = None
                 daily_ending_drawdown_pct[local_dt] = None
+                current_drawdown_pct = None
                 continue
 
             missing_price_inst = next((iid for iid in held_ids if iid not in latest_close), None)
@@ -642,6 +812,7 @@ class PaperOperationsReportService:
                 missing_mtm_timestamps.append((batch_ts, missing_price_inst))
                 daily_ending_equity[local_dt] = None
                 daily_ending_drawdown_pct[local_dt] = None
+                current_drawdown_pct = None
                 continue
 
             mtm_val = round_money(
@@ -654,9 +825,9 @@ class PaperOperationsReportService:
             dd_pct = (
                 round_money((dd_amt / peak_equity) * _PCT_HUNDRED) if peak_equity > ZERO else ZERO
             )
-            if dd_amt > max_drawdown_amount:
+            if max_drawdown_amount is None or dd_amt > max_drawdown_amount:
                 max_drawdown_amount = dd_amt
-            if dd_pct > max_drawdown_pct:
+            if max_drawdown_pct is None or dd_pct > max_drawdown_pct:
                 max_drawdown_pct = dd_pct
             current_drawdown_pct = dd_pct
 
@@ -709,7 +880,7 @@ class PaperOperationsReportService:
                 as_of_unrealized = round_money(
                     sum(
                         (
-                            cur_qty[iid] * (latest_close[iid] - strat_pos_avg[iid])
+                            cur_qty[iid] * (latest_close[iid] - acct_pos_avg[iid])
                             for iid in held_at_eval
                         ),
                         start=ZERO,
@@ -721,66 +892,54 @@ class PaperOperationsReportService:
                     default=ZERO,
                 )
 
-        # Preserve compatibility with direct PositionModel-seeded fixtures
-        # (synthetic missing-bar unit tests where PositionModel exists without prior fills)
-        # AND fail closed if any held/recorded position as of eval_now uses a foreign currency.
-        open_pos_rows = list(
-            session.execute(
-                select(PositionModel).where(
-                    PositionModel.account_id == account_id,
-                    PositionModel.quantity > ZERO,
+        # Preserve compatibility with direct PositionModel-seeded fixtures (without fills),
+        # only when no future fills exist and position was recorded <= eval_now, AND fail closed
+        # on any recorded foreign-currency position.
+        as_of_open_positions = [
+            pos_row
+            for pos_row in open_pos_rows
+            if _ensure_utc(pos_row.updated_at) <= eval_now or as_of_utc is None
+        ]
+        for pos_row in as_of_open_positions:
+            p_inst = instruments.get(pos_row.instrument_id)
+            if p_inst is not None and p_inst.currency != account.base_currency:
+                currency_mismatch_insts.add(
+                    f"{p_inst.exchange}:{p_inst.symbol} ({p_inst.currency})"
                 )
-            )
-            .scalars()
-            .all()
-        )
-        for pos_row in open_pos_rows:
-            if _ensure_utc(pos_row.updated_at) <= eval_now or as_of_utc is None:
-                p_inst = instruments.get(pos_row.instrument_id)
-                if p_inst is not None and p_inst.currency != account.base_currency:
-                    currency_mismatch_insts.add(
-                        f"{p_inst.exchange}:{p_inst.symbol} ({p_inst.currency})"
-                    )
         if currency_mismatch_insts:
             as_of_unrealized = None
             as_of_equity = None
             as_of_market_sum = None
             as_of_max_pos_val = None
+            current_drawdown_pct = None
 
-        if not fills and any(p.quantity > ZERO for p in snapshot.positions):
+        if not fills and not future_fills_exist and as_of_open_positions:
+            snapshot = self._portfolio.get_account_snapshot(session, account_id)
             as_of_cash = snapshot.cash_balance
             as_of_reserved = snapshot.reserved_cash
             as_of_available = snapshot.available_cash
             open_snap_pos = [p for p in snapshot.positions if p.quantity > ZERO]
-            for snap_pos in open_snap_pos:
-                s_inst = instruments.get(snap_pos.instrument_id)
-                if s_inst is not None and s_inst.currency != account.base_currency:
-                    currency_mismatch_insts.add(
-                        f"{s_inst.exchange}:{s_inst.symbol} ({s_inst.currency})"
-                    )
-            if currency_mismatch_insts:
+            as_of_unvalued = sum(1 for p in open_snap_pos if p.market_value is None)
+            if currency_mismatch_insts or as_of_unvalued > 0:
                 as_of_unrealized = None
                 as_of_equity = None
                 as_of_market_sum = None
                 as_of_max_pos_val = None
-                as_of_unvalued = sum(1 for p in open_snap_pos if p.market_value is None)
+                current_drawdown_pct = None
             else:
                 as_of_unrealized = snapshot.unrealized_pnl
                 as_of_equity = snapshot.equity_value
-                as_of_unvalued = sum(1 for p in open_snap_pos if p.market_value is None)
-                if as_of_unvalued == 0:
-                    as_of_market_sum = round_money(
-                        sum((p.market_value or ZERO for p in open_snap_pos), start=ZERO)
-                    )
-                    as_of_max_pos_val = max(
-                        (p.market_value or ZERO for p in open_snap_pos), default=ZERO
-                    )
-                else:
-                    as_of_market_sum = None
-                    as_of_max_pos_val = None
+                as_of_market_sum = round_money(
+                    sum((p.market_value or ZERO for p in open_snap_pos), start=ZERO)
+                )
+                as_of_max_pos_val = max(
+                    (p.market_value or ZERO for p in open_snap_pos), default=ZERO
+                )
             as_of_realized_pnl = snapshot.realized_pnl
         else:
             as_of_realized_pnl = pos_realized_pnl_total
+            if as_of_equity is None:
+                current_drawdown_pct = None
 
         # ------------------------------------------------------------------
         # 3. Daily Paper-Trading Summary (grouped in account reporting_timezone)
@@ -810,11 +969,14 @@ class PaperOperationsReportService:
         for d_local in sorted(all_dates):
             day_start_local = datetime(d_local.year, d_local.month, d_local.day, tzinfo=tz)
             day_end_local = day_start_local + timedelta(days=1)
+            day_end_capped = min(
+                day_end_local.astimezone(UTC), eval_now + timedelta(microseconds=1)
+            )
             day_realized, _ = self._portfolio.calculate_daily_realized_pnl(
                 session,
                 account_id,
                 day_start_utc=day_start_local.astimezone(UTC),
-                day_end_utc=day_end_local.astimezone(UTC),
+                day_end_utc=day_end_capped,
             )
             day_orders = orders_by_day.get(d_local, [])
             day_fills = fills_by_day.get(d_local, [])
@@ -839,16 +1001,24 @@ class PaperOperationsReportService:
                     "timezone": tz_name,
                     "orders_submitted": len(day_orders),
                     "orders_filled": sum(
-                        1 for o in day_orders if o.status == OrderStatus.FILLED.value
+                        1
+                        for o in day_orders
+                        if order_status_at_eval.get(o.id) == OrderStatus.FILLED.value
                     ),
                     "orders_rejected": sum(
-                        1 for o in day_orders if o.status == OrderStatus.RISK_REJECTED.value
+                        1
+                        for o in day_orders
+                        if order_status_at_eval.get(o.id) == OrderStatus.RISK_REJECTED.value
                     ),
                     "orders_cancelled": sum(
-                        1 for o in day_orders if o.status == OrderStatus.CANCELLED.value
+                        1
+                        for o in day_orders
+                        if order_status_at_eval.get(o.id) == OrderStatus.CANCELLED.value
                     ),
                     "orders_expired": sum(
-                        1 for o in day_orders if o.status == OrderStatus.EXPIRED.value
+                        1
+                        for o in day_orders
+                        if order_status_at_eval.get(o.id) == OrderStatus.EXPIRED.value
                     ),
                     "fills_count": len(day_fills),
                     "traded_notional": day_notional,
@@ -856,9 +1026,7 @@ class PaperOperationsReportService:
                     "total_fees": day_fees,
                     "total_slippage_cost": day_slip,
                     "net_cash_flow": round_money(cash_flow_by_day[d_local]),
-                    "ending_cash": running_cash
-                    if running_cash is not None
-                    else snapshot.cash_balance,
+                    "ending_cash": running_cash if running_cash is not None else ZERO,
                     "ending_equity": daily_ending_equity.get(d_local),
                     "drawdown_pct": daily_ending_drawdown_pct.get(d_local),
                 }
@@ -871,11 +1039,12 @@ class PaperOperationsReportService:
         local_today = eval_now.astimezone(tz).date()
         today_start = datetime(local_today.year, local_today.month, local_today.day, tzinfo=tz)
         today_end = today_start + timedelta(days=1)
+        today_end_capped = min(today_end.astimezone(UTC), eval_now + timedelta(microseconds=1))
         today_realized_pnl, has_today_activity = self._portfolio.calculate_daily_realized_pnl(
             session,
             account_id,
             day_start_utc=today_start.astimezone(UTC),
-            day_end_utc=today_end.astimezone(UTC),
+            day_end_utc=today_end_capped,
         )
         unvalued_positions_count = as_of_unvalued
         gross_exposure_amount: Decimal | None = as_of_market_sum
@@ -961,7 +1130,11 @@ class PaperOperationsReportService:
         # 5. Data-Quality & Operational Warnings
         # ------------------------------------------------------------------
         warnings: list[dict[str, object]] = []
-        if policy is not None and policy.kill_switch_enabled:
+        if (
+            policy is not None
+            and policy.kill_switch_enabled
+            and (_ensure_utc(policy.updated_at) <= eval_now or as_of_utc is None)
+        ):
             warnings.append(
                 {
                     "severity": "HIGH",
@@ -1032,12 +1205,19 @@ class PaperOperationsReportService:
 
         for se in session_events:
             details = se.details_json or {}
-            if se.event_type in {"BAR_GAP_BLOCKED", "BAR_STALE", "BAR_DELAYED", "BAR_NO_LIQUIDITY"}:
+            if se.event_type in {
+                "BAR_GAP_BLOCKED",
+                "BAR_STALE",
+                "BAR_DELAYED",
+                "BAR_EOD_DISALLOWED",
+                "BAR_NO_LIQUIDITY",
+            }:
                 warnings.append(
                     {
                         "severity": (
                             "HIGH"
-                            if se.event_type in {"BAR_GAP_BLOCKED", "BAR_DELAYED"}
+                            if se.event_type
+                            in {"BAR_GAP_BLOCKED", "BAR_DELAYED", "BAR_EOD_DISALLOWED"}
                             else "MEDIUM"
                         ),
                         "category": se.event_type,
@@ -1114,10 +1294,13 @@ class PaperOperationsReportService:
                     }
                 )
 
-        # Latest reconciliation snapshot
+        # Latest reconciliation snapshot as of eval_now
         latest_recon = session.execute(
             select(ExecutionReconciliationRunModel)
-            .where(ExecutionReconciliationRunModel.account_id == account_id)
+            .where(
+                ExecutionReconciliationRunModel.account_id == account_id,
+                ExecutionReconciliationRunModel.occurred_at <= eval_now,
+            )
             .order_by(ExecutionReconciliationRunModel.occurred_at.desc())
             .limit(1)
         ).scalar_one_or_none()

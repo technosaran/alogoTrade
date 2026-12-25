@@ -784,32 +784,47 @@ class PaperTradingEngine:
         if bar_status in {"FUTURE_DATA", "INVALID_DATA"}:
             raise DomainValidationError(bar_reason)
         if not bar_ok:
-            evt_type = "BAR_DELAYED" if bar_status == "DELAYED_DATA" else "BAR_STALE"
-            exec_dec = "BLOCKED_DELAYED" if bar_status == "DELAYED_DATA" else "BLOCKED_STALE"
-            key_prefix = "DELAYED" if bar_status == "DELAYED_DATA" else "STALE"
-            stale_evt = PaperSessionEventModel(
-                paper_session_id=paper_sess.id,
-                event_type=evt_type,
-                bar_id=bar.id,
-                bar_timestamp=bar_ts,
-                idempotency_key=(
-                    f"{key_prefix}:{bar.id}:{bar_ts.isoformat()}:{eval_now.isoformat()}"
-                ),
-                orders_evaluated=0,
-                orders_filled=0,
-                orders_expired=0,
-                summary=bar_reason,
-                details_json={"status": bar_status, "as_of_utc": eval_now.isoformat()},
-                occurred_at=eval_now,
-            )
-            session.add(stale_evt)
-            session.flush()
+            if bar_status == "DELAYED_DATA":
+                evt_type = "BAR_DELAYED"
+                exec_dec = "BLOCKED_DELAYED"
+                key_prefix = "DELAYED"
+            elif bar_status == "EOD_DISALLOWED":
+                evt_type = "BAR_EOD_DISALLOWED"
+                exec_dec = "BLOCKED_EOD"
+                key_prefix = "EOD_DISALLOWED"
+            else:
+                evt_type = "BAR_STALE"
+                exec_dec = "BLOCKED_STALE"
+                key_prefix = "STALE"
+            block_key = f"{key_prefix}:{bar.id}:{bar_ts.isoformat()}"
+            existing_block = session.execute(
+                select(PaperSessionEventModel).where(
+                    PaperSessionEventModel.paper_session_id == paper_sess.id,
+                    PaperSessionEventModel.idempotency_key == block_key,
+                )
+            ).scalar_one_or_none()
+            if existing_block is None:
+                stale_evt = PaperSessionEventModel(
+                    paper_session_id=paper_sess.id,
+                    event_type=evt_type,
+                    bar_id=bar.id,
+                    bar_timestamp=bar_ts,
+                    idempotency_key=block_key,
+                    orders_evaluated=0,
+                    orders_filled=0,
+                    orders_expired=0,
+                    summary=bar_reason,
+                    details_json={"status": bar_status, "as_of_utc": eval_now.isoformat()},
+                    occurred_at=eval_now,
+                )
+                session.add(stale_evt)
+                session.flush()
             return BarProcessingResult(
                 session_id=paper_sess.id,
                 bar_id=bar.id,
                 bar_timestamp=bar_ts,
                 status=bar_status,
-                idempotent_replay=False,
+                idempotent_replay=existing_block is not None,
                 gap_detected=False,
                 orders_evaluated=0,
                 orders_filled=0,
@@ -915,54 +930,75 @@ class PaperTradingEngine:
                     PaperSessionEventModel.idempotency_key == gap_key,
                 )
             ).scalar_one_or_none()
-            if existing_gap_evt is None:
-                session.add(
-                    PaperSessionEventModel(
-                        paper_session_id=paper_sess.id,
-                        event_type="BAR_GAP_BLOCKED",
-                        bar_id=bar.id,
-                        bar_timestamp=bar_ts,
-                        idempotency_key=gap_key,
-                        orders_evaluated=blocked_evaluated,
-                        orders_filled=0,
-                        orders_expired=blocked_expired,
-                        summary=block_summary[:500],
-                        details_json={
-                            "gap_detected": True,
-                            "gap_detail": gap_detail,
-                            "gap_metadata": gap_metadata,
-                            "gap_policy": paper_sess.gap_policy,
-                            "execution_decision": "BLOCKED",
-                            "affected_order_ids": affected_order_ids,
-                            "order_outcomes": blocked_outcomes,
-                            "strategy_orders_submitted": 0,
-                        },
-                        occurred_at=eval_now,
-                    )
+            if existing_gap_evt is not None:
+                prior_details = existing_gap_evt.details_json or {}
+                raw_outcomes = prior_details.get("order_outcomes")
+                prior_outcomes = (
+                    list(raw_outcomes) if isinstance(raw_outcomes, list) else blocked_outcomes
                 )
-                self._audit.record(
-                    session,
-                    request_id=request_id,
-                    event_type="PAPER_BAR_GAP_BLOCKED",
-                    entity_type="paper_session",
-                    entity_id=str(paper_sess.id),
-                    actor="paper_engine",
-                    payload={
-                        "bar_id": bar.id,
-                        "bar_timestamp": bar_ts.isoformat(),
+                return BarProcessingResult(
+                    session_id=paper_sess.id,
+                    bar_id=bar.id,
+                    bar_timestamp=bar_ts,
+                    status="GAP_BLOCKED",
+                    idempotent_replay=True,
+                    gap_detected=True,
+                    orders_evaluated=existing_gap_evt.orders_evaluated,
+                    orders_filled=0,
+                    orders_expired=existing_gap_evt.orders_expired,
+                    strategy_orders_submitted=0,
+                    summary=existing_gap_evt.summary,
+                    order_outcomes=prior_outcomes,
+                    gap_policy=paper_sess.gap_policy,
+                    execution_decision="BLOCKED",
+                )
+            session.add(
+                PaperSessionEventModel(
+                    paper_session_id=paper_sess.id,
+                    event_type="BAR_GAP_BLOCKED",
+                    bar_id=bar.id,
+                    bar_timestamp=bar_ts,
+                    idempotency_key=gap_key,
+                    orders_evaluated=blocked_evaluated,
+                    orders_filled=0,
+                    orders_expired=blocked_expired,
+                    summary=block_summary[:500],
+                    details_json={
+                        "gap_detected": True,
+                        "gap_detail": gap_detail,
+                        "gap_metadata": gap_metadata,
                         "gap_policy": paper_sess.gap_policy,
-                        "gap_detail": gap_detail or "",
-                        "affected_orders": len(affected_order_ids),
+                        "execution_decision": "BLOCKED",
+                        "affected_order_ids": affected_order_ids,
+                        "order_outcomes": blocked_outcomes,
+                        "strategy_orders_submitted": 0,
                     },
                     occurred_at=eval_now,
                 )
-                session.flush()
+            )
+            self._audit.record(
+                session,
+                request_id=request_id,
+                event_type="PAPER_BAR_GAP_BLOCKED",
+                entity_type="paper_session",
+                entity_id=str(paper_sess.id),
+                actor="paper_engine",
+                payload={
+                    "bar_id": bar.id,
+                    "bar_timestamp": bar_ts.isoformat(),
+                    "gap_policy": paper_sess.gap_policy,
+                    "gap_detail": gap_detail or "",
+                    "affected_orders": len(affected_order_ids),
+                },
+                occurred_at=eval_now,
+            )
+            session.flush()
             return BarProcessingResult(
                 session_id=paper_sess.id,
                 bar_id=bar.id,
                 bar_timestamp=bar_ts,
                 status="GAP_BLOCKED",
-                idempotent_replay=existing_gap_evt is not None,
+                idempotent_replay=False,
                 gap_detected=True,
                 orders_evaluated=blocked_evaluated,
                 orders_filled=0,
@@ -980,6 +1016,17 @@ class PaperTradingEngine:
         order_outcomes: list[dict[str, object]] = []
 
         for ord_row in open_orders:
+            # 0. Defer orders whose cancellation is already in flight
+            if ord_row.status == OrderStatus.CANCEL_REQUESTED.value:
+                order_outcomes.append(
+                    {
+                        "order_id": str(ord_row.id),
+                        "outcome": "DEFERRED_CANCEL_IN_PROGRESS",
+                        "reason": "Order cancellation is pending recovery/finalization.",
+                    }
+                )
+                continue
+
             # 1. Exchange-calendar DAY expiry with inclusive boundary (>= expires_at_utc)
             if ord_row.time_in_force == TimeInForce.DAY.value and is_order_expired_at(
                 ord_row.expires_at_utc, bar_ts
@@ -996,6 +1043,7 @@ class PaperTradingEngine:
                     ),
                     request_id=request_id,
                     expired_at=bar_ts,
+                    allow_governed_caller=True,
                 )
                 orders_evaluated += 1
                 orders_expired += 1
@@ -1036,6 +1084,7 @@ class PaperTradingEngine:
                 fee_schedule=fee_schedule,
                 request_id=request_id,
                 evaluated_at=eval_now,
+                expected_timeframe=paper_sess.timeframe,
             )
             if not risk_decision.approved or risk_decision.validated_order is None:
                 if ord_row.reserved_cash_amount > ZERO:
@@ -1115,6 +1164,7 @@ class PaperTradingEngine:
                 order_outcomes.append(
                     {
                         "order_id": str(ord_row.id),
+                        "status": outcome.status,
                         "outcome": outcome.status,
                         "reason": outcome.reason,
                     }
@@ -1315,12 +1365,26 @@ class PaperTradingEngine:
         if decision.action == "BUY":
             if held_qty > ZERO:
                 return 0
+            existing_open_buy = session.execute(
+                select(OrderModel.id)
+                .where(
+                    OrderModel.account_id == account.id,
+                    OrderModel.instrument_id == instrument.id,
+                    OrderModel.side == OrderSide.BUY.value,
+                    OrderModel.status.notin_([s.value for s in TERMINAL_ORDER_STATUSES]),
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            if existing_open_buy is not None:
+                return 0
             target_alloc = min(decision.target_allocation_pct or Decimal("0.20"), Decimal("0.25"))
             budget = round_money(equity * target_alloc)
             usable = min(budget, avail_cash)
             if usable <= ZERO:
                 return 0
-            raw_qty = usable / current_bar.close
+            slip_cushion = paper_sess.slippage_bps / Decimal("10000")
+            est_unit_cost = current_bar.close * (Decimal("1") + slip_cushion + Decimal("0.005"))
+            raw_qty = usable / est_unit_cost
             qty = quantize_to_step(raw_qty, instrument.lot_size, rounding=ROUND_DOWN)
             if qty <= ZERO:
                 return 0
@@ -1351,7 +1415,7 @@ class PaperTradingEngine:
             reference_timeframe=paper_sess.timeframe,
             simulate_fill=False,  # Next-bar (t+1) execution only: zero same-bar lookahead
             request_id=request_id,
-            as_of_utc=as_of_utc,
+            as_of_utc=bar_ts,
             paper_session_id=paper_sess.id,
             eligible_after_ts=bar_ts,
             allow_governed_caller=True,
@@ -1371,9 +1435,11 @@ class PaperTradingEngine:
         paper_sess = session.get(PaperTradingSessionModel, paper_session_id)
         if paper_sess is None:
             raise ResourceNotFoundError(f"Paper trading session '{paper_session_id}' not found.")
+        eval_cutoff = _ensure_utc(as_of_utc) if as_of_utc is not None else datetime.now(UTC)
         stmt = select(OhlcvBarModel).where(
             OhlcvBarModel.instrument_id == paper_sess.instrument_id,
             OhlcvBarModel.timeframe == paper_sess.timeframe,
+            OhlcvBarModel.bar_timestamp <= eval_cutoff,
         )
         if paper_sess.last_processed_bar_ts is not None:
             stmt = stmt.where(OhlcvBarModel.bar_timestamp > paper_sess.last_processed_bar_ts)
@@ -1385,10 +1451,10 @@ class PaperTradingEngine:
                 session,
                 paper_session_id=paper_session_id,
                 bar_id=bar.id,
-                as_of_utc=as_of_utc,
+                as_of_utc=eval_cutoff,
                 request_id=request_id,
             )
             results.append(res)
-            if res.status in {"GAP_BLOCKED", "STALE_DATA"}:
+            if res.status in {"GAP_BLOCKED", "STALE_DATA", "DELAYED_DATA", "EOD_DISALLOWED"}:
                 break
         return results

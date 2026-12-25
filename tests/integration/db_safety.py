@@ -93,10 +93,10 @@ class IsolatedTestDatabase:
 def _normalized_target(db_url: str) -> tuple[str, int, str]:
     parsed = urlparse(db_url.strip())
     host = (parsed.hostname or "127.0.0.1").lower()
-    if host == "localhost":
+    if host in {"localhost", "::1"}:
         host = "127.0.0.1"
     port = parsed.port or 5432
-    db_name = parsed.path.lstrip("/")
+    db_name = parsed.path.lstrip("/").lower()
     return host, port, db_name
 
 
@@ -110,8 +110,12 @@ def _build_ephemeral_db_name(base_db: str) -> str:
     max_prefix = _MAX_PG_IDENT_LEN - len(suffix)
     if len(base_db) <= max_prefix:
         return f"{base_db}{suffix}"
-    trimmed = base_db[:max_prefix].rstrip("_")
-    return f"{trimmed or 'test'}{suffix}"
+    tokens = [tok for tok in base_db.lower().split("_") if tok in _ALLOWED_TEST_TOKENS]
+    marker = tokens[0] if tokens else "test"
+    marker_suffix = f"_{marker}{suffix}"
+    prefix_cap = _MAX_PG_IDENT_LEN - len(marker_suffix)
+    trimmed = base_db[:prefix_cap].rstrip("_")
+    return f"{trimmed or marker}{suffix}" if trimmed == marker else f"{trimmed}{marker_suffix}"
 
 
 def _extract_pg_sqlstate(exc: ProgrammingError) -> str | None:

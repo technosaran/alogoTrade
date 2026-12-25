@@ -1,4 +1,4 @@
-# Security Baseline (Phase 1 Remediation)
+# Security Baseline (Phases 0–6)
 
 ## Implemented Controls
 
@@ -6,7 +6,7 @@
 2. **Environment Isolation:** `.env` and secret key extensions (`*.pem`, `*.key`, `*.dump`) are excluded in `.gitignore`. Only `.env.example` with explicit placeholder values is tracked. Tracked files and full Git commit history are periodically verified free of credentials.
 3. **Permanent Live-Trading Kill-Switch:** `Settings` permanently rejects `LIVE_TRADING_ENABLED=true` and restricts `TRADING_MODE` to `"disabled"` or `"paper"`. Paper execution and pre-trade risk layers raise `LiveTradingDisabledError` (`HTTP 403`) on any `LIVE` environment request.
 4. **Restricted CORS:** Wildcard `*` is rejected by `Settings.validate_cors_origins`. Only explicit local frontend origins (`http://localhost:3000`, `http://127.0.0.1:3000`) are permitted by default, with `allow_credentials=False`.
-5. **Safe Error Handling & Log Redaction:** Global exception handlers sanitize `AppError`, `RequestValidationError`, `HTTPException` (including generic masking for `>= 500` errors), and unhandled `Exception` payloads. `StructuredJsonFormatter` automatically masks database DSN passwords, bearer tokens, and `password=/secret=/token=` patterns in logs and exception tracebacks.
+5. **Safe Error Handling & Log Redaction:** Global exception handlers sanitize `AppError`, `RequestValidationError`, `HTTPException` (including generic masking for `>= 500` errors), and unhandled `Exception` payloads. `StructuredJsonFormatter` automatically masks database DSN passwords, bearer tokens, and both unquoted and single/double-quoted `password=/secret=/api_key=/token=` patterns in logs, exception tracebacks, and cycle-runner outputs. Read-only `GET` endpoints perform no database mutations.
 6. **HTTP Security Headers & Request ID Validation:** Every backend response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `X-Request-ID` (strictly validated against `^[A-Za-z0-9._-]{1,64}$`; invalid headers are replaced with a fresh UUID). OpenAPI docs (`/docs`, `/redoc`, `/openapi.json`) are disabled when `APP_ENV=production`.
 7. **Container & Network Hardening:**
    - Local backend defaults to `127.0.0.1:8000` (not `0.0.0.0`).

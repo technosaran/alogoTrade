@@ -43,6 +43,72 @@ def _ensure_utc(value: datetime | None) -> datetime | None:
 
 
 class PreTradeRiskValidator:
+    """Fail-closed risk gate executed before every order enters the paper OMS."""
+
+    def _evaluate_concentration(
+        self,
+        session: Session,
+        *,
+        order: OrderModel,
+        account: PortfolioAccountModel,
+        instrument: InstrumentModel,
+        held_qty: Decimal,
+        order_qty: Decimal,
+        ref_price: Decimal,
+        max_position_pct: Decimal,
+        now_utc: datetime,
+    ) -> tuple[bool, str]:
+        terminal_values = [s.value for s in TERMINAL_ORDER_STATUSES]
+        open_buy_qty = Decimal(
+            session.execute(
+                select(
+                    func.coalesce(func.sum(OrderModel.quantity - OrderModel.filled_quantity), 0)
+                ).where(
+                    OrderModel.account_id == account.id,
+                    OrderModel.instrument_id == instrument.id,
+                    OrderModel.side == OrderSide.BUY.value,
+                    OrderModel.id != order.id,
+                    OrderModel.status.notin_(terminal_values),
+                )
+            ).scalar_one()
+        )
+        projected_value = round_money((held_qty + open_buy_qty + order_qty) * ref_price)
+        all_positions = list(
+            session.execute(
+                select(PositionModel).where(
+                    PositionModel.account_id == account.id,
+                    PositionModel.quantity > ZERO,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        inventory_value = ZERO
+        for open_pos in all_positions:
+            if open_pos.instrument_id == instrument.id:
+                inventory_value += round_money(open_pos.quantity * ref_price)
+                continue
+            pos_inst = session.get(InstrumentModel, open_pos.instrument_id)
+            if pos_inst is not None and pos_inst.currency.upper() != account.base_currency.upper():
+                continue
+            pos_bar = self._ingestion.get_latest_execution_bar(session, open_pos.instrument_id)
+            pos_ts = _ensure_utc(pos_bar.bar_timestamp) if pos_bar is not None else None
+            mark = (
+                pos_bar.close
+                if pos_bar is not None and pos_ts is not None and pos_ts <= now_utc
+                else open_pos.avg_entry_price
+            )
+            inventory_value += round_money(open_pos.quantity * mark)
+        account_equity_base = max(round_money(account.cash_balance + inventory_value), Decimal("1"))
+        max_allowed_value = round_money(account_equity_base * max_position_pct)
+        return (
+            projected_value <= max_allowed_value,
+            (
+                f"Projected position {projected_value} exceeds "
+                f"{max_position_pct} concentration cap ({max_allowed_value})."
+            ),
+        )
+
     """Evaluates and persists pre-trade risk decisions prior to any execution dispatch."""
 
     def __init__(
@@ -201,7 +267,7 @@ class PreTradeRiskValidator:
             "No persisted market data bar or limit/stop price available for risk valuation."
         )
 
-        if bar_status in {"FUTURE_DATA", "INVALID_DATA", "DELAYED_DATA"}:
+        if bar_status in {"FUTURE_DATA", "INVALID_DATA", "DELAYED_DATA", "EOD_DISALLOWED"}:
             price_error_detail = bar_reason
         elif order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
             if order.limit_price is not None and order.limit_price > ZERO:
@@ -283,56 +349,18 @@ class PreTradeRiskValidator:
 
             # Position concentration check against total cash + existing inventory
             if ref_price is not None:
-                open_buy_qty = Decimal(
-                    session.execute(
-                        select(
-                            func.coalesce(
-                                func.sum(OrderModel.quantity - OrderModel.filled_quantity), 0
-                            )
-                        ).where(
-                            OrderModel.account_id == account.id,
-                            OrderModel.instrument_id == instrument.id,
-                            OrderModel.side == OrderSide.BUY.value,
-                            OrderModel.id != order.id,
-                            OrderModel.status.notin_(terminal_values),
-                        )
-                    ).scalar_one()
+                conc_ok, conc_msg = self._evaluate_concentration(
+                    session,
+                    order=order,
+                    account=account,
+                    instrument=instrument,
+                    held_qty=held_qty,
+                    order_qty=order.quantity,
+                    ref_price=ref_price,
+                    max_position_pct=policy.max_position_pct,
+                    now_utc=now_utc,
                 )
-                projected_qty = held_qty + open_buy_qty + order.quantity
-                projected_value = round_money(projected_qty * ref_price)
-                all_positions = list(
-                    session.execute(
-                        select(PositionModel).where(
-                            PositionModel.account_id == account.id,
-                            PositionModel.quantity > ZERO,
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                inventory_value = ZERO
-                for open_pos in all_positions:
-                    if open_pos.instrument_id == instrument.id:
-                        inventory_value += round_money(open_pos.quantity * ref_price)
-                    else:
-                        pos_bar = self._ingestion.get_latest_execution_bar(
-                            session, open_pos.instrument_id
-                        )
-                        mark = pos_bar.close if pos_bar is not None else open_pos.avg_entry_price
-                        inventory_value += round_money(open_pos.quantity * mark)
-                account_equity_base = max(
-                    round_money(account.cash_balance + inventory_value),
-                    Decimal("1"),
-                )
-                max_allowed_value = round_money(account_equity_base * policy.max_position_pct)
-                record_check(
-                    "max_position_pct",
-                    projected_value <= max_allowed_value,
-                    (
-                        f"Projected position {projected_value} exceeds "
-                        f"{policy.max_position_pct} concentration cap ({max_allowed_value})."
-                    ),
-                )
+                record_check("max_position_pct", conc_ok, conc_msg)
             else:
                 record_check(
                     "max_position_pct", False, "Cannot evaluate concentration without price."
@@ -457,6 +485,7 @@ class PreTradeRiskValidator:
         fee_schedule: FeeSchedule,
         request_id: str,
         evaluated_at: datetime | None = None,
+        expected_timeframe: str | None = None,
     ) -> RiskDecision:
         """Re-run pre-trade risk gates before a resting paper order executes on a new bar.
 
@@ -495,12 +524,15 @@ class PreTradeRiskValidator:
             instrument.is_active,
             f"Instrument {instrument.exchange}:{instrument.symbol} is inactive.",
         )
+        record_check(
+            "currency_match",
+            account.base_currency.upper() == instrument.currency.upper(),
+            f"Account currency {account.base_currency} != instrument {instrument.currency}.",
+        )
 
         if policy.enforce_market_hours:
             cal_at = (
-                reference_bar.bar_timestamp.astimezone(UTC)
-                if reference_bar is not None and reference_bar.bar_timestamp.tzinfo is not None
-                else now_utc
+                _ensure_utc(reference_bar.bar_timestamp) if reference_bar is not None else now_utc
             )
             cal_status = self._calendars.evaluate_session(
                 session,
@@ -518,23 +550,25 @@ class PreTradeRiskValidator:
             instrument_timezone=instrument.timezone,
             as_of_utc=now_utc,
             settings=self._settings,
+            expected_timeframe=expected_timeframe,
         )
         ref_price: Decimal | None = None
         price_error_detail = (
             "No valid reference or limit price available to re-validate resting order."
         )
-        if bar_status in {"FUTURE_DATA", "INVALID_DATA", "DELAYED_DATA"}:
+        if bar_status in {"FUTURE_DATA", "INVALID_DATA", "DELAYED_DATA", "EOD_DISALLOWED"}:
             price_error_detail = bar_reason
         elif order.order_type in {OrderType.LIMIT.value, OrderType.STOP_LIMIT.value}:
             ref_price = order.limit_price
+        elif order.order_type == OrderType.STOP.value:
+            if order.stop_price is not None and order.stop_price > ZERO:
+                ref_price = (
+                    max(order.stop_price, reference_bar.close)
+                    if bar_ok and reference_bar is not None and reference_bar.close > ZERO
+                    else order.stop_price
+                )
         elif bar_ok and reference_bar is not None and reference_bar.close > ZERO:
             ref_price = reference_bar.close
-        elif (
-            order.order_type == OrderType.STOP.value
-            and order.stop_price is not None
-            and order.stop_price > ZERO
-        ):
-            ref_price = order.stop_price
 
         if ref_price is None or ref_price <= ZERO:
             record_check(
@@ -580,6 +614,30 @@ class PreTradeRiskValidator:
                     f"{effective_buying_power}, required={required_reserve}."
                 ),
             )
+            if ref_price is not None:
+                pos = session.execute(
+                    select(PositionModel).where(
+                        PositionModel.account_id == account.id,
+                        PositionModel.instrument_id == instrument.id,
+                    )
+                ).scalar_one_or_none()
+                held_qty = pos.quantity if pos is not None else ZERO
+                conc_ok, conc_msg = self._evaluate_concentration(
+                    session,
+                    order=order,
+                    account=account,
+                    instrument=instrument,
+                    held_qty=held_qty,
+                    order_qty=remaining_qty,
+                    ref_price=ref_price,
+                    max_position_pct=policy.max_position_pct,
+                    now_utc=now_utc,
+                )
+                record_check("max_position_pct", conc_ok, conc_msg)
+            else:
+                record_check(
+                    "max_position_pct", False, "Cannot evaluate concentration without price."
+                )
         else:
             pos = session.execute(
                 select(PositionModel).where(

@@ -29,7 +29,9 @@ Each run:
 3. Writes BOM-free `<dump>.sha256` with the SHA-256 hash.
 4. Prunes backups older than `RetentionDays` (`14`) only after preserving at least `MinKeep` (`5`) recent dumps.
 
-> **Scheduling:** On Windows, register a Task Scheduler job calling `powershell.exe -File scripts\backup_postgres.ps1` daily; on Linux/WSL, add a daily `cron` entry running `scripts/backup_postgres.sh`.
+> **Scheduling:**
+> - **Windows Task Scheduler (daily at 23:00):** `schtasks /Create /TN "PQTS-Daily-Backup" /SC DAILY /ST 23:00 /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Set-Location 'C:\path\to\personal-quant-trading-system'; .\scripts\backup_postgres.ps1 -ContainerName pqts-postgres\""`
+> - **Linux / WSL `cron` (daily at 23:00):** `0 23 * * * cd /path/to/personal-quant-trading-system && CONTAINER_NAME=pqts-postgres ./scripts/backup_postgres.sh >> /tmp/pqts-backup.log 2>&1`
 
 ## 3. Safe Restore Verification (Recommended Before Active Overwrite)
 Restore scripts automatically load `.env` when present, validate checksums, and enforce `ALTER DATABASE <TargetDatabase> SET timezone TO 'UTC';` on the target database. Always test restoration into a **separate scratch database** first so the active database stays untouched:
@@ -39,7 +41,7 @@ Restore scripts automatically load `.env` when present, validate checksums, and 
 ```
 
 ```bash
-./scripts/restore_postgres.sh --backup-file ./backups/quant_trading_20261221T160000Z.dump --target-db quant_trading_restore_verify
+./scripts/restore_postgres.sh --backup-file ./backups/quant_trading_20261221T160000Z.dump --target-db quant_trading_restore_verify --container pqts-postgres
 ```
 
 ## 4. Restoring Over an Active Database (Explicit Confirmation Required)

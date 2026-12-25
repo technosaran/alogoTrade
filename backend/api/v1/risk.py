@@ -1,6 +1,9 @@
 """Risk policy configuration API endpoints."""
 
+from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated
+import uuid
 
 from fastapi import APIRouter, Header
 from sqlalchemy import select
@@ -10,11 +13,12 @@ from backend.api.v1.schemas import RiskPolicyResponse, UpdateRiskPolicyRequest
 from backend.core.responses import ApiResponse, build_success_response
 from backend.governance.service import PromotionGovernanceService
 from backend.monitoring.audit import AuditService
-from backend.risk.policies import RiskPolicyService
+from backend.risk.policies import DEFAULT_RISK_POLICY_NAME, RiskPolicyService
 from backend.storage.models.governance import (
     PaperDeploymentSnapshotModel,
     StrategyPromotionModel,
 )
+from backend.storage.models.orders_and_audit import RiskPolicyModel
 
 router = APIRouter(prefix="/risk", tags=["risk"])
 
@@ -25,10 +29,32 @@ def get_active_risk_policy(
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[RiskPolicyResponse]:
-    """Return the currently active pre-trade risk policy."""
-    svc = RiskPolicyService()
-    svc.seed_default_policy(session)
-    policy = svc.get_active_policy(session)
+    """Return the currently active pre-trade risk policy strictly read-only."""
+    policy = session.execute(
+        select(RiskPolicyModel)
+        .where(RiskPolicyModel.is_active.is_(True))
+        .order_by(RiskPolicyModel.updated_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if policy is None:
+        return build_success_response(
+            data=RiskPolicyResponse(
+                id=uuid.UUID(int=0),
+                name=DEFAULT_RISK_POLICY_NAME,
+                max_order_notional=Decimal("100000"),
+                max_position_pct=Decimal("0.25"),
+                max_daily_loss=Decimal("10000"),
+                max_open_orders=20,
+                enforce_market_hours=True,
+                allow_short_selling=False,
+                daily_loss_scope="ACCOUNT",
+                kill_switch_enabled=False,
+                is_active=True,
+                updated_at=datetime.now(UTC),
+            ),
+            request_id=request_id,
+            version=settings.APP_VERSION,
+        )
     return build_success_response(
         data=RiskPolicyResponse.model_validate(policy, from_attributes=True),
         request_id=request_id,

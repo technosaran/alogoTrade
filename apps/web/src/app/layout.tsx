@@ -21,21 +21,24 @@ export default function RootLayout({
         <ThemeProvider>
           <div className="flex min-h-screen flex-col">
             <header className="border-b border-border bg-card/80 backdrop-blur">
-              <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
-                <div className="flex items-center gap-3">
-                  <span className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-primary text-xs font-bold text-primary-foreground">
+              <div className="mx-auto flex max-w-6xl flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:px-6">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary text-xs font-bold text-primary-foreground">
                     PQ
                   </span>
-                  <div>
-                    <h1 className="text-sm font-semibold sm:text-base">
+                  <div className="min-w-0">
+                    <h1 className="truncate text-sm font-semibold sm:text-base">
                       Personal Quant Trading System
                     </h1>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="truncate text-xs text-muted-foreground">
                       Local-First Research, Backtesting & Paper Engine
                     </p>
                   </div>
                 </div>
-                <nav aria-label="Primary Navigation" className="flex items-center gap-3 text-xs font-medium sm:gap-4 sm:text-sm">
+                <nav
+                  aria-label="Primary Navigation"
+                  className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-medium sm:text-sm"
+                >
                   <Link href="/" className="text-muted-foreground transition-colors hover:text-foreground">
                     Engine
                   </Link>

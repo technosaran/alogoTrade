@@ -855,6 +855,10 @@ class MarketDataQualityResponse(BaseModel):
     timeframe: str
     calendar_code: str
     calendar_verification_status: str
+    calendar_coverage_start: date | None = None
+    calendar_coverage_end: date | None = None
+    calendar_coverage_known: bool = True
+    calendar_row_present: bool = True
     bar_count: int
     earliest_timestamp: datetime | None
     latest_timestamp: datetime | None
@@ -1006,9 +1010,9 @@ class PaperOperationsReportResponse(BaseModel):
     realized_pnl: StrictDecimal
     unrealized_pnl: StrictDecimal | None
     equity_value: StrictDecimal | None
-    max_drawdown_amount: StrictDecimal
-    max_drawdown_pct: StrictDecimal
-    current_drawdown_pct: StrictDecimal
+    max_drawdown_amount: StrictDecimal | None
+    max_drawdown_pct: StrictDecimal | None
+    current_drawdown_pct: StrictDecimal | None
     risk_status: PaperRiskStatusResponse
     execution_quality: PaperExecutionQualityResponse
     equity_curve: list[PaperEquityPointResponse]

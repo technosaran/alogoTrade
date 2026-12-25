@@ -50,7 +50,8 @@ For each chronological bar `bar[t]`:
 # Unit & E2E checks (SQLite isolated)
 .\.venv\Scripts\python.exe -m pytest tests/unit tests/end_to_end -v
 
-# Live PostgreSQL migrations (0001..0006), triggers, concurrency, and integration tests
+# Live PostgreSQL migrations (0001..0016), triggers, concurrency, and integration tests
+$env:TEST_DATABASE_URL = "postgresql+psycopg://quant_test:<test_pw>@127.0.0.1:5433/quant_test"
 .\.venv\Scripts\python.exe -m pytest tests/integration -v
 
 # Frontend tests, lint, typecheck, production build

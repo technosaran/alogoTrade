@@ -16,6 +16,7 @@ from backend.market_data.calendars import (
     DEFAULT_CALENDARS,
     MarketCalendarService,
     detect_bar_interval_gap,
+    validate_timezone_name,
 )
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers import ProviderIngestionBatch
@@ -25,6 +26,12 @@ from backend.storage.models.market_data import IngestionRunModel, OhlcvBarModel
 
 SUPPORTED_BAR_TIMEFRAMES: frozenset[str] = frozenset({"1m", "5m", "15m", "1h", "1d"})
 INTRADAY_BAR_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "1h")
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def validate_execution_bar(
@@ -67,12 +74,8 @@ def validate_execution_bar(
             "Delayed EOD provider 'stooq_eod' cannot serve intraday execution timeframes.",
         )
 
-    now_utc = as_of_utc.astimezone(UTC)
-    bar_ts = (
-        bar.bar_timestamp.replace(tzinfo=UTC)
-        if bar.bar_timestamp.tzinfo is None
-        else bar.bar_timestamp.astimezone(UTC)
-    )
+    now_utc = _ensure_utc(as_of_utc)
+    bar_ts = _ensure_utc(bar.bar_timestamp)
     if bar_ts > now_utc:
         return (
             False,
@@ -334,9 +337,9 @@ class MarketDataIngestionService:
             OhlcvBarModel.timeframe == clean_tf,
         )
         if start is not None:
-            stmt = stmt.where(OhlcvBarModel.bar_timestamp >= start.astimezone(UTC))
+            stmt = stmt.where(OhlcvBarModel.bar_timestamp >= _ensure_utc(start))
         if end is not None:
-            stmt = stmt.where(OhlcvBarModel.bar_timestamp <= end.astimezone(UTC))
+            stmt = stmt.where(OhlcvBarModel.bar_timestamp <= _ensure_utc(end))
         stmt = stmt.order_by(OhlcvBarModel.bar_timestamp.asc()).limit(limit)
         return list(session.execute(stmt).scalars().all())
 
@@ -404,7 +407,9 @@ class MarketDataIngestionService:
             raise DomainValidationError(f"Unsupported timeframe '{timeframe}'.")
 
         instrument = self._instruments.get_instrument(session, instrument_id)
-        cal = session.get(TradingCalendarModel, instrument.calendar_code)
+        db_cal = session.get(TradingCalendarModel, instrument.calendar_code)
+        calendar_row_present = db_cal is not None
+        cal = db_cal
         if cal is None:
             default_spec = next(
                 (spec for spec in DEFAULT_CALENDARS if spec.code == instrument.calendar_code),
@@ -421,22 +426,13 @@ class MarketDataIngestionService:
                     session_close_local=default_spec.session_close_local,
                     trading_weekdays=list(default_spec.trading_weekdays),
                     version=default_spec.version,
-                    completeness_status="PARTIAL",
                     verification_status=default_spec.verification_status,
                     coverage_start_date=default_spec.coverage_start_date,
                     coverage_end_date=default_spec.coverage_end_date,
                     source_name="bundled_sample_default",
                 )
         bars = self.query_bars(session, instrument.id, timeframe=clean_tf, limit=2000)
-        eval_now = (
-            datetime.now(UTC)
-            if as_of_utc is None
-            else (
-                as_of_utc.replace(tzinfo=UTC)
-                if as_of_utc.tzinfo is None
-                else as_of_utc.astimezone(UTC)
-            )
-        )
+        eval_now = datetime.now(UTC) if as_of_utc is None else _ensure_utc(as_of_utc)
         cfg = settings or Settings(_env_file=None)
 
         warnings: list[str] = []
@@ -446,10 +442,40 @@ class MarketDataIngestionService:
         max_delay_minutes = max((b.delay_minutes for b in bars), default=0)
         is_adjusted_any = any(b.is_adjusted for b in bars)
 
+        if not calendar_row_present:
+            warnings.append(
+                f"Exchange calendar '{cal.code}' is not persisted in database; using read-only "
+                f"in-memory sample fallback ({cal.coverage_start_date}..{cal.coverage_end_date})."
+            )
         if cal.verification_status != "VERIFIED":
             warnings.append(
                 f"Exchange calendar '{cal.code}' is '{cal.verification_status}' "
                 "(not independently verified)."
+            )
+
+        cal_tz = validate_timezone_name(cal.timezone)
+        eval_local_date = eval_now.astimezone(cal_tz).date()
+        coverage_known = bool(
+            cal.coverage_start_date is not None
+            and cal.coverage_end_date is not None
+            and cal.coverage_start_date <= eval_local_date <= cal.coverage_end_date
+        )
+        for b in bars:
+            b_local_date = _ensure_utc(b.bar_timestamp).astimezone(cal_tz).date()
+            if (
+                cal.coverage_start_date is None
+                or cal.coverage_end_date is None
+                or b_local_date < cal.coverage_start_date
+                or b_local_date > cal.coverage_end_date
+            ):
+                coverage_known = False
+                break
+
+        if not coverage_known:
+            warnings.append(
+                f"Exchange calendar '{cal.code}' coverage "
+                f"({cal.coverage_start_date}..{cal.coverage_end_date}) does not cover evaluation "
+                f"or persisted bar dates; market-hours & gap detection fail closed."
             )
 
         if has_delayed_data:
@@ -462,23 +488,18 @@ class MarketDataIngestionService:
         gap_details: list[str] = []
         prev_ts: datetime | None = None
         for b in bars:
-            b_ts = (
-                b.bar_timestamp.replace(tzinfo=UTC)
-                if b.bar_timestamp.tzinfo is None
-                else b.bar_timestamp.astimezone(UTC)
+            b_ts = _ensure_utc(b.bar_timestamp)
+            has_gap, gap_reason, _ = detect_bar_interval_gap(
+                session,
+                cal=cal,
+                timeframe=clean_tf,
+                last_bar_ts=prev_ts,
+                current_bar_ts=b_ts,
             )
-            if prev_ts is not None:
-                has_gap, gap_reason, _ = detect_bar_interval_gap(
-                    session,
-                    cal=cal,
-                    timeframe=clean_tf,
-                    last_bar_ts=prev_ts,
-                    current_bar_ts=b_ts,
-                )
-                if has_gap:
-                    missing_interval_count += 1
-                    if gap_reason and len(gap_details) < 5:
-                        gap_details.append(gap_reason)
+            if has_gap:
+                missing_interval_count += 1
+                if gap_reason and len(gap_details) < 5:
+                    gap_details.append(gap_reason)
             prev_ts = b_ts
 
         if missing_interval_count > 0:
@@ -498,16 +519,8 @@ class MarketDataIngestionService:
         if not exec_ok:
             warnings.append(f"Latest bar execution check ({exec_status}): {exec_detail}")
 
-        earliest_ts = (
-            bars[0].bar_timestamp.replace(tzinfo=UTC)
-            if bars and bars[0].bar_timestamp.tzinfo is None
-            else (bars[0].bar_timestamp.astimezone(UTC) if bars else None)
-        )
-        latest_ts = (
-            latest_bar.bar_timestamp.replace(tzinfo=UTC)
-            if latest_bar is not None and latest_bar.bar_timestamp.tzinfo is None
-            else (latest_bar.bar_timestamp.astimezone(UTC) if latest_bar is not None else None)
-        )
+        earliest_ts = _ensure_utc(bars[0].bar_timestamp) if bars else None
+        latest_ts = _ensure_utc(latest_bar.bar_timestamp) if latest_bar is not None else None
 
         return {
             "instrument_id": instrument.id,
@@ -516,6 +529,10 @@ class MarketDataIngestionService:
             "timeframe": clean_tf,
             "calendar_code": cal.code,
             "calendar_verification_status": cal.verification_status,
+            "calendar_coverage_start": cal.coverage_start_date,
+            "calendar_coverage_end": cal.coverage_end_date,
+            "calendar_coverage_known": coverage_known,
+            "calendar_row_present": calendar_row_present,
             "bar_count": len(bars),
             "earliest_timestamp": earliest_ts,
             "latest_timestamp": latest_ts,

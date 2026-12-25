@@ -15,12 +15,13 @@ import argparse
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+import signal
 import sys
-import time
+import threading
 import uuid
 
+from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -392,7 +393,11 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL: --interval-seconds must be >= 5.", file=sys.stderr)
         return 2
 
-    settings = get_settings()
+    try:
+        settings = get_settings()
+    except ValidationError as exc:
+        print(f"FAIL: Invalid configuration: {sanitize_sensitive_text(str(exc))}", file=sys.stderr)
+        return 2
     if settings.LIVE_TRADING_ENABLED:
         print("FAIL: LIVE_TRADING_ENABLED must remain false.", file=sys.stderr)
         return 2
@@ -407,12 +412,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
 
+    stop_event = threading.Event()
+
+    def _request_stop(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _request_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _request_stop)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _request_stop)
+
     mgr = DatabaseManager(settings)
     cycles_done = 0
     exit_code = 0
     try:
         factory = mgr.get_session_factory()
-        while True:
+        while not stop_event.is_set():
             cycles_done += 1
             try:
                 out = execute_isolated_cycle(
@@ -428,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
                 err_cnt = int(str(out.get("errors_total", 0)))
                 if discrepancies > 0 or err_cnt > 0:
                     exit_code = 1
-            except (SQLAlchemyError, RuntimeError, OSError) as exc:
+            except Exception as exc:
                 exit_code = 1
                 print(
                     json.dumps(
@@ -445,7 +461,9 @@ def main(argv: list[str] | None = None) -> int:
                 break
             if args.max_cycles > 0 and cycles_done >= args.max_cycles:
                 break
-            time.sleep(args.interval_seconds)
+            stop_event.wait(timeout=args.interval_seconds)
+        if stop_event.is_set():
+            print(json.dumps({"status": "STOPPED_BY_OPERATOR", "cycles_completed": cycles_done}))
     except KeyboardInterrupt:
         print(json.dumps({"status": "STOPPED_BY_OPERATOR", "cycles_completed": cycles_done}))
     finally:

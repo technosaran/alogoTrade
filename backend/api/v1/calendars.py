@@ -1,6 +1,6 @@
 """Exchange trading calendar, verification provenance, and override API endpoints."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Query
@@ -15,9 +15,11 @@ from backend.api.v1.schemas import (
     CalendarVerificationHistoryResponse,
 )
 from backend.core.domain import MarketCalendarOverride
+from backend.core.exceptions import ResourceNotFoundError
 from backend.core.responses import ApiResponse, build_success_response
-from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.calendars import DEFAULT_CALENDARS, MarketCalendarService
 from backend.monitoring.audit import AuditService
+from backend.storage.models.calendars import TradingCalendarModel
 
 router = APIRouter(prefix="/calendars", tags=["calendars"])
 
@@ -28,10 +30,29 @@ def list_calendars(
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[list[CalendarSummaryResponse]]:
-    """List persisted exchange trading calendars and their verification provenance."""
+    """List persisted exchange trading calendars read-only (with sample fallback if empty)."""
     svc = MarketCalendarService()
-    svc.seed_defaults(session)
     rows = svc.list_calendars(session)
+    if not rows:
+        now_utc = datetime.now(UTC)
+        rows = [
+            TradingCalendarModel(
+                code=spec.code,
+                exchange=spec.exchange,
+                timezone=spec.timezone,
+                session_open_local=spec.session_open_local,
+                session_close_local=spec.session_close_local,
+                trading_weekdays=list(spec.trading_weekdays),
+                version=spec.version,
+                verification_status=spec.verification_status,
+                coverage_start_date=spec.coverage_start_date,
+                coverage_end_date=spec.coverage_end_date,
+                source_name="bundled_sample_default",
+                imported_at=now_utc,
+                updated_at=now_utc,
+            )
+            for spec in DEFAULT_CALENDARS
+        ]
     return build_success_response(
         data=[
             CalendarSummaryResponse(
@@ -76,8 +97,13 @@ def get_calendar_verification_history(
 ) -> ApiResponse[list[CalendarVerificationHistoryResponse]]:
     """Return immutable verification status history and provenance transitions for a calendar."""
     svc = MarketCalendarService()
-    svc.seed_defaults(session)
-    history = svc.list_verification_history(session, code, limit=limit)
+    try:
+        history = svc.list_verification_history(session, code, limit=limit)
+    except ResourceNotFoundError:
+        if any(spec.code == code.strip().upper() for spec in DEFAULT_CALENDARS):
+            history = []
+        else:
+            raise
     return build_success_response(
         data=[
             CalendarVerificationHistoryResponse(
@@ -119,8 +145,48 @@ def get_calendar_status(
 ) -> ApiResponse[CalendarStatusResponse]:
     """Evaluate whether an exchange calendar is open at the specified UTC timestamp."""
     svc = MarketCalendarService()
-    svc.seed_defaults(session)
     enforce_verified = require_verified or require_complete
+    if session.get(TradingCalendarModel, code.strip().upper()) is None:
+        default_spec = next(
+            (spec for spec in DEFAULT_CALENDARS if spec.code == code.strip().upper()),
+            None,
+        )
+        if default_spec is None:
+            raise ResourceNotFoundError(f"Trading calendar '{code}' not found.")
+        utc_ts = (
+            (at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC))
+            if at
+            else datetime.now(UTC)
+        )
+        return build_success_response(
+            data=CalendarStatusResponse(
+                calendar_code=default_spec.code,
+                exchange=default_spec.exchange,
+                timezone=default_spec.timezone,
+                calendar_version=default_spec.version,
+                evaluated_at_utc=utc_ts,
+                local_timestamp=utc_ts,
+                is_open=False,
+                reason=(
+                    f"Trading calendar '{default_spec.code}' is not seeded in database yet; "
+                    "failing closed read-only."
+                ),
+                session_open_local=None,
+                session_close_local=None,
+                override_name=None,
+                verification_status=default_spec.verification_status,
+                completeness_status=default_spec.verification_status,
+                coverage_known=False,
+                override_type=None,
+                source_name="bundled_sample_default",
+                verification_method=None,
+                verified_at=None,
+                verification_expires_at=None,
+                verified_for_market_hours=False,
+            ),
+            request_id=request_id,
+            version=settings.APP_VERSION,
+        )
     status_obj = svc.evaluate_session(
         session, code, at_utc=at, require_verified_coverage=enforce_verified
     )
