@@ -20,9 +20,11 @@ from backend.api.v1.schemas import (
 from backend.core.responses import ApiResponse, build_success_response
 from backend.execution.fees import FeeScheduleService
 from backend.execution.oms import OrderManagementService
+from backend.governance.service import PromotionGovernanceService
 from backend.market_data.calendars import MarketCalendarService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.models.orders_and_audit import OrderModel
+from backend.storage.models.paper_trading import PaperTradingSessionModel
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
@@ -65,11 +67,20 @@ def submit_order(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> JSONResponse:
     """Submit an idempotent paper order through Risk Validation -> Paper OMS."""
     MarketCalendarService().seed_defaults(session)
     FeeScheduleService().seed_defaults(session)
     RiskPolicyService().seed_default_policy(session)
+
+    if body.paper_session_id is not None:
+        target_sess = session.get(PaperTradingSessionModel, body.paper_session_id)
+        if target_sess is not None and target_sess.strategy_version_id is not None:
+            PromotionGovernanceService(settings=settings).validate_reviewer_authorization(
+                required_action="DEPLOYMENT_PAUSE",
+                provided_token=x_reviewer_token,
+            )
 
     oms = OrderManagementService(settings=settings)
     result = oms.submit_order(
@@ -172,13 +183,25 @@ def cancel_order(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[OrderResponse]:
     """Cancel an active or partially filled order and release unexecuted cash."""
+    existing = session.get(OrderModel, order_id)
+    allow_gov = False
+    if existing is not None and existing.paper_session_id is not None:
+        parent_sess = session.get(PaperTradingSessionModel, existing.paper_session_id)
+        if parent_sess is not None and parent_sess.strategy_version_id is not None:
+            PromotionGovernanceService(settings=settings).validate_reviewer_authorization(
+                required_action="DEPLOYMENT_PAUSE",
+                provided_token=x_reviewer_token,
+            )
+            allow_gov = True
     order = OrderManagementService(settings=settings).cancel_order(
         session,
         order_id=order_id,
         reason=body.reason,
         request_id=request_id,
+        allow_governed_caller=allow_gov,
     )
     return build_success_response(
         data=_serialize_order(order),
@@ -194,13 +217,25 @@ def expire_order(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[OrderResponse]:
     """Expire an open or partially filled order and release remaining reserved cash."""
+    existing = session.get(OrderModel, order_id)
+    allow_gov = False
+    if existing is not None and existing.paper_session_id is not None:
+        parent_sess = session.get(PaperTradingSessionModel, existing.paper_session_id)
+        if parent_sess is not None and parent_sess.strategy_version_id is not None:
+            PromotionGovernanceService(settings=settings).validate_reviewer_authorization(
+                required_action="DEPLOYMENT_PAUSE",
+                provided_token=x_reviewer_token,
+            )
+            allow_gov = True
     order = OrderManagementService(settings=settings).expire_order(
         session,
         order_id=order_id,
         reason=body.reason,
         request_id=request_id,
+        allow_governed_caller=allow_gov,
     )
     return build_success_response(
         data=_serialize_order(order),

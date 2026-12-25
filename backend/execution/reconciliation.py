@@ -954,6 +954,7 @@ class ExecutionReconciliationService:
                     reason="Recovery expired overdue DAY order after session close.",
                     request_id=request_id,
                     expired_at=now_utc,
+                    allow_governed_caller=True,
                 )
                 actions_taken.append(
                     {"action": "EXPIRED_OVERDUE_DAY_ORDER", "order_id": str(ord_row.id)}

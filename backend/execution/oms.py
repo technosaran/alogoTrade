@@ -163,6 +163,7 @@ class OrderManagementService:
         as_of_utc: datetime | None = None,
         paper_session_id: uuid.UUID | None = None,
         eligible_after_ts: datetime | None = None,
+        allow_governed_caller: bool = False,
     ) -> OrderSubmissionResult:
         """Validate, risk-check, reserve cash, and submit an idempotent paper order."""
         if environment == ExecutionEnvironment.LIVE or self._settings.LIVE_TRADING_ENABLED:
@@ -216,6 +217,12 @@ class OrderManagementService:
             if paper_sess.account_id != account.id or paper_sess.instrument_id != instrument.id:
                 raise DomainValidationError(
                     "Order account/instrument does not match target paper trading session."
+                )
+            if paper_sess.strategy_version_id is not None and not allow_governed_caller:
+                raise ConflictError(
+                    "Governed paper sessions only accept strategy-generated orders; "
+                    "direct manual order injection is forbidden.",
+                    code="GOVERNED_SESSION_PROTECTED",
                 )
             if paper_sess.status == PaperSessionStatus.STOPPED.value:
                 raise ConflictError(
@@ -405,6 +412,7 @@ class OrderManagementService:
                     ),
                     request_id=request_id,
                     expired_at=now_utc,
+                    allow_governed_caller=True,
                 )
 
         self._audit.record(
@@ -562,9 +570,18 @@ class OrderManagementService:
         reason: str = "User requested cancellation",
         request_id: str = "system",
         cancelled_at: datetime | None = None,
+        allow_governed_caller: bool = False,
     ) -> OrderModel:
         """Cancel an open/partially filled order and release unexecuted cash reserve."""
         order = self._lock_order(session, order_id)
+        if order.paper_session_id is not None and not allow_governed_caller:
+            parent_sess = session.get(PaperTradingSessionModel, order.paper_session_id)
+            if parent_sess is not None and parent_sess.strategy_version_id is not None:
+                raise ConflictError(
+                    "Orders in a governed paper session require governance authorization "
+                    "to cancel.",
+                    code="GOVERNED_SESSION_PROTECTED",
+                )
         if OrderStateMachine.is_terminal(order.status):
             raise ConflictError(
                 f"Cannot cancel order in terminal status {order.status}.",
@@ -616,9 +633,18 @@ class OrderManagementService:
         reason: str = "Session ended / Time-in-force expired",
         request_id: str = "system",
         expired_at: datetime | None = None,
+        allow_governed_caller: bool = False,
     ) -> OrderModel:
         """Expire an open/partially filled order and release unused cash reserve."""
         order = self._lock_order(session, order_id)
+        if order.paper_session_id is not None and not allow_governed_caller:
+            parent_sess = session.get(PaperTradingSessionModel, order.paper_session_id)
+            if parent_sess is not None and parent_sess.strategy_version_id is not None:
+                raise ConflictError(
+                    "Orders in a governed paper session require governance authorization "
+                    "to expire.",
+                    code="GOVERNED_SESSION_PROTECTED",
+                )
         if OrderStateMachine.is_terminal(order.status):
             raise ConflictError(
                 f"Cannot expire order in terminal status {order.status}.",

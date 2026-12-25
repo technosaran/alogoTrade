@@ -46,13 +46,23 @@ from tests.integration.db_safety import (
 
 
 def test_alembic_offline_sql_generation() -> None:
-    """Alembic offline mode runs cleanly without requiring an active DB server."""
+    """Alembic offline upgrade & 0016->0015 downgrade SQL runs without an active DB server."""
     alembic_cfg = Config("alembic.ini")
     alembic_cfg.set_main_option(
         "sqlalchemy.url",
         "postgresql+psycopg://quant_user:placeholder@127.0.0.1:5432/quant_trading",
     )
     command.heads(alembic_cfg)
+    command.upgrade(
+        alembic_cfg,
+        "0015_phase55_4_1_meta_guard:0016_phase55_5_complete_audit",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0016_phase55_5_complete_audit:0015_phase55_4_1_meta_guard",
+        sql=True,
+    )
 
 
 def test_live_postgresql_connectivity() -> None:
@@ -87,6 +97,8 @@ def _run_live_postgresql_suite(db_url: str) -> None:
 
     alembic_cfg = Config("alembic.ini")
     alembic_cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, "0015_phase55_4_1_meta_guard")
     command.upgrade(alembic_cfg, "head")
     command.downgrade(alembic_cfg, "base")
     command.upgrade(alembic_cfg, "head")
@@ -2037,11 +2049,175 @@ def _verify_least_privilege_runtime_role_postgres(
                 "INSERT INTO governance_internal.tx_audit_marks (actor) VALUES ('forged')",
                 "UPDATE paper_deployment_snapshots SET deployment_status = 'ACTIVE' "
                 "WHERE deployment_status = 'ARCHIVED'",
+                "UPDATE strategy_versions SET is_locked = false",
+                "SET search_path = pg_temp, public",
+                "CREATE TEMP TABLE strategy_promotions (id uuid)",
+                "CREATE TABLE public.evil_unpriv (id int)",
+                "ALTER ROLE CURRENT_USER WITH SUPERUSER",
+                "SELECT public.grant_quant_runtime_privileges('postgres')",
+                "UPDATE journal_entries SET description = 'tampered'",
+                "DELETE FROM journal_entries",
+                "UPDATE ledger_postings SET amount = 0",
+                "DELETE FROM ledger_postings",
+                "UPDATE paper_session_events SET summary = 'tampered'",
+                "DELETE FROM paper_session_events",
+                "DELETE FROM execution_reconciliation_runs",
+                "UPDATE order_state_transitions SET reason = 'tampered'",
+                "DELETE FROM order_state_transitions",
+                "UPDATE corporate_actions SET ratio_or_amount = 0",
+                "DELETE FROM corporate_actions",
+                "DELETE FROM order_fills",
+                "DELETE FROM risk_evaluations",
+                "DELETE FROM historical_datasets",
+                "DELETE FROM historical_dataset_bars",
+                "DELETE FROM backtest_runs",
+                "DELETE FROM backtest_orders",
+                "DELETE FROM backtest_trades",
+                "DELETE FROM backtest_equity_points",
+                "DELETE FROM research_experiments",
+                "DELETE FROM walk_forward_windows",
+                "DELETE FROM optimization_trials",
+                "DELETE FROM robustness_results",
+                "DELETE FROM portfolio_research_runs",
+                "DELETE FROM strategy_comparison_runs",
+                "DELETE FROM strategy_versions",
+                "DELETE FROM validation_runs",
+                "DELETE FROM paper_deployment_snapshots",
             ):
                 with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                     lp_conn.execute(text(privileged_sql))
                     lp_conn.commit()
                 lp_conn.rollback()
+
+            # Unpaired promotion_audit_events / audit_events INSERT attacks without real transition
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                lp_conn.execute(
+                    text(
+                        "INSERT INTO promotion_audit_events ("
+                        "promotion_id, strategy_version_id, from_state, to_state, "
+                        "action, actor, request_id, reason, evidence_json, occurred_at"
+                        ") SELECT id, strategy_version_id, 'ELIGIBLE_FOR_REVIEW', "
+                        "'APPROVED_FOR_PAPER', 'HUMAN_APPROVED', 'pg-pm', 'req-forge', "
+                        "'forged unpaired pae', '{}'::jsonb, NOW() "
+                        "FROM strategy_promotions WHERE id = :pid"
+                    ),
+                    {"pid": str(p_lp.id)},
+                )
+                lp_conn.commit()
+            lp_conn.rollback()
+
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                lp_conn.execute(
+                    text(
+                        "INSERT INTO audit_events ("
+                        "id, request_id, event_type, entity_type, entity_id, actor, "
+                        "payload, occurred_at"
+                        ") VALUES (:aid, 'req-forge', 'PROMOTION_HUMAN_APPROVED', "
+                        "'strategy_promotion', :pid, 'pg-pm', "
+                        "CAST(:pl AS jsonb), NOW())"
+                    ),
+                    {
+                        "aid": str(uuid.uuid4()),
+                        "pid": str(p_lp.id),
+                        "pl": (
+                            f'{{"promotion_id":"{p_lp.id}",'
+                            '"from_state":"ELIGIBLE_FOR_REVIEW",'
+                            '"to_state":"APPROVED_FOR_PAPER"}'
+                        ),
+                    },
+                )
+                lp_conn.commit()
+            lp_conn.rollback()
+
+            # Direct INSERT PENDING -> UPDATE PASSED validation_runs forgery must fail
+            forged_vr_id = str(uuid.uuid4())
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                lp_conn.execute(
+                    text(
+                        "INSERT INTO validation_runs ("
+                        "id, strategy_version_id, strategy_id, version_number, "
+                        "config_hash_sha256, backtest_run_id, dataset_id, "
+                        "dataset_checksum_sha256, quant_engine_version, "
+                        "reference_validation_version, test_suite_id, "
+                        "tolerance_profile_json, validation_status, failed_check_count, "
+                        "total_check_count, results_summary_json, validated_by, "
+                        "validation_timestamp, created_at"
+                        ") SELECT "
+                        ":vid, id, strategy_id, version_number, config_hash_sha256, "
+                        "backtest_run_id, dataset_id, dataset_checksum_sha256, "
+                        "'p2', 'v2', 'suite', '{}'::jsonb, 'PENDING', 0, 0, "
+                        "'{}'::jsonb, 'system:independent_verifier', now(), now() "
+                        "FROM strategy_versions WHERE id = :svid"
+                    ),
+                    {"vid": forged_vr_id, "svid": str(sv_lp.id)},
+                )
+                lp_conn.execute(
+                    text(
+                        "UPDATE validation_runs SET validation_status = 'PASSED', "
+                        "total_check_count = 1, results_summary_json = '{\"checks\":[]}'::jsonb "
+                        "WHERE id = :vid"
+                    ),
+                    {"vid": forged_vr_id},
+                )
+                lp_conn.commit()
+            lp_conn.rollback()
+
+            # Tampered PaperDeploymentSnapshot INSERT under lp_role must fail
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                lp_conn.execute(
+                    text(
+                        "INSERT INTO paper_deployment_snapshots ("
+                        "id, snapshot_version, strategy_version_id, promotion_id, "
+                        "account_id, instrument_id, instrument_universe_json, parameters_json, "
+                        "risk_config_json, starting_paper_capital, calendar_code, "
+                        "calendar_verification_status, fee_schedule_code, "
+                        "execution_assumptions_json, dataset_id, dataset_version, "
+                        "dataset_checksum_sha256, session_config_json, "
+                        "snapshot_checksum_sha256, deployment_status, approved_by, "
+                        "approved_at, created_at, updated_at"
+                        ") SELECT :sid, 99, :svid, :pid, account_id, instrument_id, "
+                        "instrument_universe_json, parameters_json, "
+                        '\'{"allow_short_selling":true,"leverage":"1.0"}\'::jsonb, '
+                        "starting_paper_capital, calendar_code, calendar_verification_status, "
+                        "fee_schedule_code, execution_assumptions_json, dataset_id, "
+                        "dataset_version, dataset_checksum_sha256, session_config_json, "
+                        "snapshot_checksum_sha256, 'ACTIVE', 'pg-pm', now(), now(), now() "
+                        "FROM paper_deployment_snapshots WHERE promotion_id = :pid LIMIT 1"
+                    ),
+                    {"sid": str(uuid.uuid4()), "svid": str(sv_lp.id), "pid": str(p_lp.id)},
+                )
+                lp_conn.commit()
+            lp_conn.rollback()
+
+            # All 6 reviewer fields & post-revocation restore blocked under lp_role
+            for rev_sql in (
+                "UPDATE strategy_promotions SET current_state = 'APPROVED_FOR_PAPER', "
+                "approval_decision = 'APPROVED' WHERE id = :pid",
+                "UPDATE strategy_promotions SET reviewer_id = 'forged-pm' WHERE id = :pid",
+                "UPDATE strategy_promotions SET reviewer_role = NULL WHERE id = :pid",
+                "UPDATE strategy_promotions SET approval_timestamp = NOW() WHERE id = :pid",
+                "UPDATE strategy_promotions SET approval_notes = 'forged' WHERE id = :pid",
+                "UPDATE strategy_promotions SET rejection_reason = 'clean' WHERE id = :pid",
+                "UPDATE strategy_promotions SET approved_risk_config_json = '{}'::jsonb "
+                "WHERE id = :pid",
+            ):
+                with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                    lp_conn.execute(text(rev_sql), {"pid": str(p_lp.id)})
+                    lp_conn.commit()
+                lp_conn.rollback()
+
+            # SAVEPOINT/ROLLBACK TO SAVEPOINT leaves outer tx clean and forged row rejected
+            lp_conn.execute(text("BEGIN"))
+            lp_conn.execute(text("SAVEPOINT sp_attack"))
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                lp_conn.execute(
+                    text(
+                        "UPDATE strategy_promotions SET reviewer_id = 'sp-forger' WHERE id = :pid"
+                    ),
+                    {"pid": str(p_lp.id)},
+                )
+            lp_conn.execute(text("ROLLBACK TO SAVEPOINT sp_attack"))
+            lp_conn.commit()
 
             # Direct INSERT of PASSED into validation_runs must fail BEFORE INSERT guard
             with pytest.raises((IntegrityError, InternalError, ProgrammingError)):

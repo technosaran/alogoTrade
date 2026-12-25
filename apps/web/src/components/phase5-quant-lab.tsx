@@ -159,16 +159,28 @@ export function Phase5QuantLab({
   const [portMethod, setPortMethod] = React.useState<
     "EQUAL_WEIGHT" | "INVERSE_VOLATILITY" | "MIN_VARIANCE" | "RISK_PARITY" | "MAX_SHARPE"
   >("RISK_PARITY");
-  const [portResult, setPortResult] = React.useState<PortfolioAnalysisResult | null>(null);
+  const [portResultState, setPortResultState] = React.useState<{
+    scope: string;
+    data: PortfolioAnalysisResult;
+  } | null>(null);
   const [execResultState, setExecResultState] = React.useState<{
     scope: string;
     data: ResearchExperimentItem;
   } | null>(null);
-  const [multiCompResult, setMultiCompResult] = React.useState<MultiComparisonResult | null>(null);
+  const [multiCompResultState, setMultiCompResultState] = React.useState<{
+    scope: string;
+    data: MultiComparisonResult;
+  } | null>(null);
+  const [overfitSourcePref, setOverfitSourcePref] = React.useState<
+    "AUTO" | "WALK_FORWARD" | "OPTIMIZATION"
+  >("AUTO");
 
-  const datasetScopeKey = `${selectedDatasetId}::${selectedStrategyId}`;
+  const datasetScopeKey = `${selectedDatasetId}::${selectedStrategyId}::${gapPolicy}::${JSON.stringify(strategyParams)}`;
   const runScopeKey = selectedRun?.id ?? "";
-  const overfitScopeKey = `${runScopeKey}::${datasetScopeKey}`;
+  const compareScopeKey = (
+    compareIds.length >= 2 ? compareIds : backtests.slice(0, 2).map((b) => b.id)
+  ).join(",");
+  const overfitScopeKey = `${runScopeKey}::${datasetScopeKey}::${overfitSourcePref}`;
 
   const wfResult = wfResultState?.scope === datasetScopeKey ? wfResultState.data : null;
   const optResult = optResultState?.scope === datasetScopeKey ? optResultState.data : null;
@@ -177,6 +189,8 @@ export function Phase5QuantLab({
   const mcResult = mcResultState?.scope === runScopeKey ? mcResultState.data : null;
   const bootResult = bootResultState?.scope === runScopeKey ? bootResultState.data : null;
   const overfitResult = overfitResultState?.scope === overfitScopeKey ? overfitResultState.data : null;
+  const portResult = portResultState?.scope === `${compareScopeKey}::${portMethod}` ? portResultState.data : null;
+  const multiCompResult = multiCompResultState?.scope === compareScopeKey ? multiCompResultState.data : null;
 
   const activeStrategy = strategies.find((s) => s.strategy_id === selectedStrategyId) ?? null;
   const defaultNumericParam =
@@ -203,6 +217,17 @@ export function Phase5QuantLab({
       active = false;
     };
   }, []);
+
+  const hasActiveJobs = experiments.some(
+    (e) => e.status === "PENDING" || e.status === "RUNNING" || e.status === "CANCEL_REQUESTED",
+  );
+  React.useEffect(() => {
+    if (!hasActiveJobs) return;
+    const timer = window.setInterval(() => {
+      void refreshExperiments();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveJobs, refreshExperiments]);
 
   function parsedParams(): Record<string, unknown> {
     const out: Record<string, unknown> = {};
@@ -403,12 +428,19 @@ export function Phase5QuantLab({
     }
     setBusy(true);
     setLabError(null);
-    const srcId = wfResult?.experiment.id ?? optResult?.experiment.id;
     const res = await runOverfittingDiagnostics({
       name: "Overfitting & DSR Audit",
-      source_experiment_id: srcId,
+      source_experiment_id:
+        overfitSourcePref === "WALK_FORWARD"
+          ? wfResult?.experiment.id
+          : overfitSourcePref === "OPTIMIZATION"
+            ? optResult?.experiment.id
+            : (optResult?.experiment.id ?? wfResult?.experiment.id),
       backtest_run_id: selectedRun?.id,
-      num_trials_tested: optResult?.trials.length ?? 1,
+      num_trials_tested:
+        overfitSourcePref === "WALK_FORWARD"
+          ? Number((wfResult?.experiment.config?.candidate_count as number | undefined) ?? 1)
+          : (optResult?.trials.length ?? 1),
     });
     if (res.ok && res.payload?.data) {
       setOverfitResultState({ scope: overfitScopeKey, data: res.payload.data });
@@ -433,7 +465,10 @@ export function Phase5QuantLab({
       optimization_method: portMethod,
     });
     if (res.ok && res.payload?.data) {
-      setPortResult(res.payload.data);
+      setPortResultState({
+        scope: `${compareScopeKey}::${portMethod}`,
+        data: res.payload.data,
+      });
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Portfolio analysis failed.");
@@ -478,7 +513,10 @@ export function Phase5QuantLab({
       require_matching_assumptions: true,
     });
     if (res.ok && res.payload?.data) {
-      setMultiCompResult(res.payload.data);
+      setMultiCompResultState({
+        scope: compareScopeKey,
+        data: res.payload.data,
+      });
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Multi-criteria comparison failed.");
@@ -887,6 +925,20 @@ export function Phase5QuantLab({
                 <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunSensitivity()}>
                   Sensitivity
                 </Button>
+                <select
+                  aria-label="Overfitting Source Experiment"
+                  value={overfitSourcePref}
+                  onChange={(e) =>
+                    setOverfitSourcePref(
+                      e.target.value as "AUTO" | "WALK_FORWARD" | "OPTIMIZATION",
+                    )
+                  }
+                  className="rounded-md border border-border bg-background px-2 py-1 text-xs"
+                >
+                  <option value="AUTO">Source: Auto (Opt first)</option>
+                  <option value="OPTIMIZATION">Source: Optimization</option>
+                  <option value="WALK_FORWARD">Source: Walk-Forward</option>
+                </select>
                 <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunOverfitting()}>
                   Overfitting / DSR
                 </Button>

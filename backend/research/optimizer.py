@@ -407,6 +407,7 @@ class StrategyOptimizationService:
             assumptions_json={
                 "engine_version": ENGINE_VERSION,
                 "execution_model_version": EXECUTION_MODEL_VERSION,
+                "initial_capital": format_decimal(round_money(initial_capital)),
                 "slippage_bps": format_decimal(slippage_bps),
                 "volume_impact_bps": format_decimal(volume_impact_bps),
                 "spread_bps": format_decimal(spread_bps),
@@ -414,6 +415,18 @@ class StrategyOptimizationService:
                 "max_participation_rate": format_decimal(max_participation_rate),
                 "fee_schedule_id": ctx.fee_schedule.schedule_id,
                 "gap_policy": ctx.gap_policy,
+                "start_timestamp": ctx.bars[0].timestamp.isoformat() if ctx.bars else None,
+                "end_timestamp": ctx.bars[-1].timestamp.isoformat() if ctx.bars else None,
+                "risk_config": serialize_json_value(
+                    {
+                        "max_position_pct": risk_config.max_position_pct,
+                        "max_order_notional": risk_config.max_order_notional,
+                        "max_daily_loss": risk_config.max_daily_loss,
+                        "max_drawdown_pct": risk_config.max_drawdown_pct,
+                    }
+                    if risk_config is not None
+                    else {}
+                ),
                 "oos_isolation_policy": (
                     "All trials are trained and ranked strictly on train+validation splits; "
                     "OOS holdout is evaluated once solely for the single winning configuration."

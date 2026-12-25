@@ -82,7 +82,10 @@ export function GovernanceWorkspace() {
   const [promotions, setPromotions] = React.useState<StrategyPromotionItem[]>([]);
   const [deployments, setDeployments] = React.useState<PaperDeploymentSnapshotItem[]>([]);
   const [auditEvents, setAuditEvents] = React.useState<PromotionAuditEventItem[]>([]);
-  const [monitoring, setMonitoring] = React.useState<DeploymentMonitoringPayload | null>(null);
+  const [monitoringState, setMonitoringState] = React.useState<{
+    snapshotId: string;
+    data: DeploymentMonitoringPayload;
+  } | null>(null);
 
   // Version capture inputs
   const [selectedBacktestId, setSelectedBacktestId] = React.useState("");
@@ -149,6 +152,12 @@ export function GovernanceWorkspace() {
     if (audRes.ok && audRes.payload?.data) {
       setAuditEvents(audRes.payload.data);
     }
+    const failures = [btRes, expRes, accRes, riskRes, svRes, valRes, prRes, depRes, audRes]
+      .filter((r) => !r.ok)
+      .map((r) => r.payload?.error?.message ?? r.networkError ?? "Request failed");
+    if (failures.length > 0) {
+      setErrorBanner(`Partial governance workspace refresh failure: ${failures[0]}`);
+    }
     setLoading(false);
   }, []);
 
@@ -208,8 +217,16 @@ export function GovernanceWorkspace() {
     }
     let active = true;
     void fetchDeploymentMonitoring(selectedSnapshotId).then((res) => {
-      if (active && res.ok && res.payload?.data) {
-        setMonitoring(res.payload.data);
+      if (!active) return;
+      if (res.ok && res.payload?.data) {
+        setMonitoringState({ snapshotId: selectedSnapshotId, data: res.payload.data });
+      } else {
+        setMonitoringState(null);
+        setErrorBanner(
+          res.payload?.error?.message ??
+            res.networkError ??
+            "Failed to load deployment monitoring metrics.",
+        );
       }
     });
     return () => {
@@ -217,7 +234,10 @@ export function GovernanceWorkspace() {
     };
   }, [selectedSnapshotId, refreshTick]);
 
-  const activeMonitoring = selectedSnapshotId ? monitoring : null;
+  const activeMonitoring =
+    selectedSnapshotId && monitoringState?.snapshotId === selectedSnapshotId
+      ? monitoringState.data
+      : null;
 
   const activePromo = promotions.find((p) => p.id === selectedPromotionId) ?? null;
   const activeVersion =
@@ -409,7 +429,11 @@ export function GovernanceWorkspace() {
     setStatusBanner(`Simulated paper deployment ${action} succeeded.`);
     await loadAll();
     const mon = await fetchDeploymentMonitoring(snapshotId);
-    if (mon.ok && mon.payload?.data) setMonitoring(mon.payload.data);
+    if (mon.ok && mon.payload?.data) {
+      setMonitoringState({ snapshotId, data: mon.payload.data });
+    } else {
+      setMonitoringState(null);
+    }
   }
 
   async function handleArchive(promoId: string) {

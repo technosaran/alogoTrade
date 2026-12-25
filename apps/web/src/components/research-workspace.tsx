@@ -134,12 +134,16 @@ export function ResearchWorkspace() {
   const [comparison, setComparison] = React.useState<BacktestComparisonResult | null>(null);
   const [compareError, setCompareError] = React.useState<string | null>(null);
 
+  const activeRunReqRef = React.useRef(0);
+
   const loadRunDetails = React.useCallback(async (run: BacktestRunItem) => {
+    const reqSeq = ++activeRunReqRef.current;
     setSelectedRun(run);
     const [tradesRes, eqRes] = await Promise.all([
       fetchBacktestTrades(run.id),
       fetchBacktestEquityCurve(run.id),
     ]);
+    if (activeRunReqRef.current !== reqSeq) return;
     setRunTrades(tradesRes.payload?.data ?? []);
     setRunEquity(eqRes.payload?.data ?? []);
   }, []);
@@ -1144,7 +1148,9 @@ export function ResearchWorkspace() {
       {/* 6. Trade History */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">6. Trade History</CardTitle>
+          <CardTitle className="text-base">
+            6. Trade History ({runTrades.length} shown{runTrades.length >= 200 ? " — capped at 200" : ""})
+          </CardTitle>
           <CardDescription>
             Closed round-trip fills with entry/exit timestamps, fees, slippage, and net P&amp;L.
           </CardDescription>

@@ -537,6 +537,8 @@ class PromotionGovernanceService:
 
         if portfolio_experiment_id is not None:
             risk_cfg["portfolio_experiment_id"] = str(portfolio_experiment_id)
+        else:
+            risk_cfg.pop("portfolio_experiment_id", None)
 
         for exp_id, exp_label, expected_type in (
             (walk_forward_experiment_id, "walk_forward_experiment_id", "WALK_FORWARD"),
@@ -556,6 +558,7 @@ class PromotionGovernanceService:
                     )
 
         clean_actor = auth_actor
+        self._acquire_governance_lock(session)
         next_ver_num = (
             session.execute(
                 select(func.coalesce(func.max(StrategyVersionModel.version_number), 0)).where(
@@ -1095,10 +1098,7 @@ class PromotionGovernanceService:
         dataset = session.get(HistoricalDatasetModel, sv.dataset_id)
         if dataset is None or dataset.checksum_sha256 != sv.dataset_checksum_sha256:
             raise ConflictError("Dataset missing or checksum changed since version capture.")
-        if (
-            bool((promo.eligibility_policy_json or {}).get("require_valid_dataset", True))
-            and dataset.status != "VALID"
-        ):
+        if dataset.status != "VALID":
             raise ConflictError(
                 f"Cannot promote version using invalidated/non-VALID dataset ({dataset.status})."
             )
@@ -1545,7 +1545,10 @@ class PromotionGovernanceService:
                 request_id=request_id,
             )
             started_sess = self._paper_engine.start_session(
-                session, paper_sess.id, request_id=request_id
+                session,
+                paper_sess.id,
+                request_id=request_id,
+                allow_governed_caller=True,
             )
         except IntegrityError as exc:
             raise ConflictError(
@@ -2274,10 +2277,16 @@ class PromotionGovernanceService:
         if sv is not None:
             self._verify_strategy_version_hash(sv)
         eff_port_id = portfolio_experiment_id
-        if eff_port_id is None and sv is not None:
+        if sv is not None:
             raw_pid = (sv.risk_config_json or {}).get("portfolio_experiment_id")
-            if raw_pid:
-                eff_port_id = uuid.UUID(str(raw_pid))
+            linked_pid = uuid.UUID(str(raw_pid)) if raw_pid else None
+            if eff_port_id is not None and eff_port_id != linked_pid:
+                raise DomainValidationError(
+                    "Requested portfolio_experiment_id does not match the StrategyVersion's "
+                    "immutable linked portfolio_experiment_id."
+                )
+            if eff_port_id is None:
+                eff_port_id = linked_pid
         return self._verifier.run_validation(
             session,
             strategy_version_id,

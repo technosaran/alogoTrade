@@ -254,6 +254,30 @@ def upgrade() -> None:
         AS $$
         BEGIN
             IF OLD.validation_status = 'PENDING' THEN
+                IF OLD.strategy_version_id IS DISTINCT FROM NEW.strategy_version_id
+                    OR OLD.strategy_id IS DISTINCT FROM NEW.strategy_id
+                    OR OLD.version_number IS DISTINCT FROM NEW.version_number
+                    OR OLD.config_hash_sha256 IS DISTINCT FROM NEW.config_hash_sha256
+                    OR OLD.backtest_run_id IS DISTINCT FROM NEW.backtest_run_id
+                    OR OLD.dataset_id IS DISTINCT FROM NEW.dataset_id
+                    OR OLD.dataset_checksum_sha256 IS DISTINCT FROM NEW.dataset_checksum_sha256
+                    OR OLD.quant_engine_version IS DISTINCT FROM NEW.quant_engine_version
+                    OR OLD.reference_validation_version IS DISTINCT FROM (
+                        NEW.reference_validation_version
+                    )
+                    OR OLD.test_suite_id IS DISTINCT FROM NEW.test_suite_id
+                    OR OLD.tolerance_profile_json IS DISTINCT FROM NEW.tolerance_profile_json
+                    OR OLD.validated_by IS DISTINCT FROM NEW.validated_by
+                    OR OLD.created_at IS DISTINCT FROM NEW.created_at
+                    OR (
+                        OLD.idempotency_key IS NOT NULL
+                        AND OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key
+                    )
+                THEN
+                    RAISE EXCEPTION
+                        'ValidationRun identity and configuration cannot mutate during execution.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
                 IF NEW.validation_status NOT IN ('PENDING', 'PASSED', 'FAILED') THEN
                     RAISE EXCEPTION 'Forbidden PENDING validation_runs transition: PENDING -> %.',
                         NEW.validation_status
@@ -263,11 +287,59 @@ def upgrade() -> None:
                     IF NEW.validated_by IS DISTINCT FROM 'system:independent_verifier'
                         OR NEW.failed_check_count IS DISTINCT FROM 0
                         OR COALESCE(NEW.total_check_count, 0) < 1
+                        OR NEW.failure_reason IS NOT NULL
+                        OR NEW.invalidated_reason IS NOT NULL
+                        OR NEW.invalidated_at IS NOT NULL
                         OR NEW.results_summary_json IS NULL
                         OR pg_catalog.jsonb_typeof(NEW.results_summary_json) <> 'object'
+                        OR NOT (NEW.results_summary_json ? 'checks')
+                        OR pg_catalog.jsonb_typeof(NEW.results_summary_json->'checks') <> 'array'
+                        OR pg_catalog.jsonb_array_length(NEW.results_summary_json->'checks')
+                            IS DISTINCT FROM NEW.total_check_count
+                        OR NOT (NEW.results_summary_json ? 'dependency_fingerprints')
+                        OR pg_catalog.jsonb_typeof(
+                            NEW.results_summary_json->'dependency_fingerprints'
+                        ) <> 'object'
+                        OR NOT (NEW.results_summary_json ? 'execution_context')
+                        OR pg_catalog.jsonb_typeof(
+                            NEW.results_summary_json->'execution_context'
+                        ) <> 'object'
+                        OR NEW.results_summary_json->>'reference_validation_version'
+                            IS DISTINCT FROM NEW.reference_validation_version
+                        OR NEW.results_summary_json->>'test_suite_id'
+                            IS DISTINCT FROM NEW.test_suite_id
+                        OR EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.jsonb_array_elements(
+                                NEW.results_summary_json->'checks'
+                            ) elem
+                            WHERE pg_catalog.jsonb_typeof(elem) <> 'object'
+                                OR COALESCE((elem->>'passed')::boolean, false) IS NOT TRUE
+                        )
                     THEN
                         RAISE EXCEPTION
-                            'PASSED validation_runs transition requires valid system counts.'
+                            'PASSED validation_runs transition requires valid system counts '
+                            'and structured check evidence.'
+                            USING ERRCODE = 'check_violation';
+                    END IF;
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM public.strategy_versions sv
+                        JOIN public.backtest_runs br ON br.id = NEW.backtest_run_id
+                        JOIN public.historical_datasets hd ON hd.id = NEW.dataset_id
+                        WHERE sv.id = NEW.strategy_version_id
+                            AND sv.config_hash_sha256 = NEW.config_hash_sha256
+                            AND sv.backtest_run_id = NEW.backtest_run_id
+                            AND sv.dataset_id = NEW.dataset_id
+                            AND sv.dataset_checksum_sha256 = NEW.dataset_checksum_sha256
+                            AND br.status = 'SUCCEEDED'
+                            AND br.dataset_checksum_sha256 = NEW.dataset_checksum_sha256
+                            AND hd.status = 'VALID'
+                            AND hd.checksum_sha256 = NEW.dataset_checksum_sha256
+                    ) THEN
+                        RAISE EXCEPTION
+                            'PASSED validation_runs requires aligned StrategyVersion, '
+                            'VALID dataset, and SUCCEEDED backtest.'
                             USING ERRCODE = 'check_violation';
                     END IF;
                 END IF;
@@ -288,28 +360,142 @@ def upgrade() -> None:
                     OR OLD.failed_check_count IS DISTINCT FROM NEW.failed_check_count
                     OR OLD.total_check_count IS DISTINCT FROM NEW.total_check_count
                     OR OLD.results_summary_json IS DISTINCT FROM NEW.results_summary_json
+                    OR OLD.failure_reason IS DISTINCT FROM NEW.failure_reason
                     OR OLD.validated_by IS DISTINCT FROM NEW.validated_by
                     OR OLD.validation_timestamp IS DISTINCT FROM NEW.validation_timestamp
                     OR OLD.created_at IS DISTINCT FROM NEW.created_at
+                    OR (
+                        OLD.idempotency_key IS NOT NULL
+                        AND OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key
+                    )
                 THEN
                     RAISE EXCEPTION 'Finalized ValidationRun evidence (%) is immutable.',
                         TG_TABLE_NAME
                         USING ERRCODE = 'check_violation';
                 END IF;
-                IF NEW.validation_status IS DISTINCT FROM OLD.validation_status
-                    AND NOT (
+                IF NEW.validation_status IS DISTINCT FROM OLD.validation_status THEN
+                    IF NOT (
                         OLD.validation_status = 'PASSED'
                         AND NEW.validation_status = 'INVALIDATED'
-                    )
+                    ) THEN
+                        RAISE EXCEPTION 'Forbidden validation_runs transition: % -> %.',
+                            OLD.validation_status, NEW.validation_status
+                            USING ERRCODE = 'check_violation';
+                    END IF;
+                    IF NEW.invalidated_at IS NULL
+                        OR NEW.invalidated_reason IS NULL
+                        OR pg_catalog.char_length(pg_catalog.btrim(NEW.invalidated_reason)) < 3
+                    THEN
+                        RAISE EXCEPTION
+                            'Validation invalidation requires non-empty reason and timestamp.'
+                            USING ERRCODE = 'check_violation';
+                    END IF;
+                ELSIF OLD.invalidated_reason IS DISTINCT FROM NEW.invalidated_reason
+                    OR OLD.invalidated_at IS DISTINCT FROM NEW.invalidated_at
                 THEN
-                    RAISE EXCEPTION 'Forbidden validation_runs transition: % -> %.',
-                        OLD.validation_status, NEW.validation_status
+                    RAISE EXCEPTION 'Invalidation metadata cannot change without invalidation.',
                         USING ERRCODE = 'check_violation';
                 END IF;
             END IF;
             RETURN NEW;
         END;
         $$ LANGUAGE plpgsql;
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.guard_paper_snapshot_insert()
+        RETURNS trigger
+        SET search_path = pg_catalog
+        AS $$
+        DECLARE
+            v_promo_state text;
+            v_promo_sv uuid;
+            v_created_by text;
+            v_has_val boolean := false;
+        BEGIN
+            IF NEW.deployment_status IS DISTINCT FROM 'APPROVED_READY'
+                OR NEW.paper_session_id IS NOT NULL
+                OR COALESCE(NEW.starting_paper_capital, 0) <= 0
+                OR NEW.snapshot_checksum_sha256 IS NULL
+                OR pg_catalog.char_length(NEW.snapshot_checksum_sha256) <> 64
+                OR NEW.approved_by IS NULL
+                OR pg_catalog.char_length(pg_catalog.btrim(NEW.approved_by)) < 2
+                OR pg_catalog.lower(pg_catalog.btrim(NEW.approved_by)) IN (
+                    'auto', 'automation', 'bot', 'system', 'scheduler', 'cron', 'anonymous'
+                )
+            THEN
+                RAISE EXCEPTION
+                    'New PaperDeploymentSnapshot must initialize APPROVED_READY with valid '
+                    'checksum, positive capital, and non-bot approver.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF NEW.risk_config_json IS NULL
+                OR pg_catalog.jsonb_typeof(NEW.risk_config_json) <> 'object'
+                OR COALESCE(
+                    NEW.risk_config_json->'allow_short_selling',
+                    'false'::jsonb
+                ) NOT IN ('false'::jsonb, '"false"'::jsonb, '"False"'::jsonb)
+                OR COALESCE(NEW.risk_config_json->>'leverage', '') NOT IN ('1', '1.0')
+            THEN
+                RAISE EXCEPTION
+                    'PaperDeploymentSnapshot requires 1x long-only risk_config_json.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            SELECT current_state, strategy_version_id INTO v_promo_state, v_promo_sv
+            FROM public.strategy_promotions
+            WHERE id = NEW.promotion_id;
+            IF NOT FOUND
+                OR v_promo_sv IS DISTINCT FROM NEW.strategy_version_id
+                OR v_promo_state NOT IN (
+                    'ELIGIBLE_FOR_REVIEW', 'APPROVED_FOR_PAPER', 'PAPER_PAUSED'
+                )
+            THEN
+                RAISE EXCEPTION
+                    'PaperDeploymentSnapshot requires aligned promotion in review/approved state.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            SELECT created_by INTO v_created_by
+            FROM public.strategy_versions
+            WHERE id = NEW.strategy_version_id;
+            IF NOT FOUND
+                OR pg_catalog.lower(pg_catalog.btrim(v_created_by))
+                    = pg_catalog.lower(pg_catalog.btrim(NEW.approved_by))
+            THEN
+                RAISE EXCEPTION 'Self-approved PaperDeploymentSnapshot is forbidden.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            SELECT EXISTS (
+                SELECT 1
+                FROM public.validation_runs
+                WHERE strategy_version_id = NEW.strategy_version_id
+                    AND validation_status = 'PASSED'
+                    AND failed_check_count = 0
+                    AND validated_by = 'system:independent_verifier'
+            ) INTO v_has_val;
+            IF NOT v_has_val THEN
+                RAISE EXCEPTION
+                    'PaperDeploymentSnapshot requires PASSED system validation run.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        """
+        DROP TRIGGER IF EXISTS trg_paper_snapshots_guard_insert
+            ON public.paper_deployment_snapshots;
+        CREATE TRIGGER trg_paper_snapshots_guard_insert
+        BEFORE INSERT ON public.paper_deployment_snapshots
+        FOR EACH ROW EXECUTE FUNCTION public.guard_paper_snapshot_insert();
         """
     )
 
@@ -347,8 +533,20 @@ def upgrade() -> None:
                 OR OLD.idempotency_request_hash IS DISTINCT FROM NEW.idempotency_request_hash
                 OR OLD.created_at IS DISTINCT FROM NEW.created_at
                 OR (
+                    OLD.idempotency_key IS NOT NULL
+                    AND OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key
+                )
+                OR (
                     OLD.paper_session_id IS NOT NULL
                     AND NEW.paper_session_id IS DISTINCT FROM OLD.paper_session_id
+                )
+                OR (
+                    OLD.paper_session_id IS NULL
+                    AND NEW.paper_session_id IS NOT NULL
+                    AND NOT (
+                        OLD.deployment_status = 'APPROVED_READY'
+                        AND NEW.deployment_status = 'ACTIVE'
+                    )
                 )
             THEN
                 RAISE EXCEPTION 'PaperDeploymentSnapshot (%) configuration is immutable.',
@@ -367,6 +565,10 @@ def upgrade() -> None:
                 ) THEN
                     RAISE EXCEPTION 'Forbidden deployment_status transition: % -> %.',
                         OLD.deployment_status, NEW.deployment_status
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                IF NEW.deployment_status = 'ACTIVE' AND NEW.paper_session_id IS NULL THEN
+                    RAISE EXCEPTION 'ACTIVE deployment snapshot must bind a paper_session_id.'
                         USING ERRCODE = 'check_violation';
                 END IF;
             END IF;
@@ -403,7 +605,11 @@ def upgrade() -> None:
                         USING ERRCODE = 'check_violation';
                 END IF;
             ELSIF NEW.action = 'SUBMITTED_FOR_VALIDATION' THEN
-                IF NEW.to_state <> 'RESEARCH_VALIDATION_PENDING' THEN
+                IF NEW.from_state NOT IN (
+                        'DRAFT', 'RESEARCH_REJECTED', 'ELIGIBLE_FOR_REVIEW', 'PAPER_ARCHIVED'
+                    )
+                    OR NEW.to_state <> 'RESEARCH_VALIDATION_PENDING'
+                THEN
                     RAISE EXCEPTION 'Invalid state transition for SUBMITTED_FOR_VALIDATION.'
                         USING ERRCODE = 'check_violation';
                 END IF;
@@ -464,7 +670,16 @@ def upgrade() -> None:
                         USING ERRCODE = 'check_violation';
                 END IF;
             ELSIF NEW.action = 'ARCHIVED' THEN
-                IF NEW.to_state <> 'PAPER_ARCHIVED' THEN
+                IF NEW.from_state NOT IN (
+                        'DRAFT',
+                        'RESEARCH_REJECTED',
+                        'APPROVED_FOR_PAPER',
+                        'PAPER_ACTIVE',
+                        'PAPER_PAUSED',
+                        'PAPER_REJECTED'
+                    )
+                    OR NEW.to_state <> 'PAPER_ARCHIVED'
+                THEN
                     RAISE EXCEPTION 'Invalid state transition for ARCHIVED.'
                         USING ERRCODE = 'check_violation';
                 END IF;
@@ -768,6 +983,7 @@ def upgrade() -> None:
                     OR pg_catalog.lower(pg_catalog.btrim(NEW.reviewer_id)) IN (
                         'auto', 'automation', 'bot', 'system', 'scheduler', 'cron', 'anonymous'
                     )
+                    OR NEW.reviewer_role IS NULL
                     OR NEW.reviewer_role NOT IN ('PORTFOLIO_MANAGER', 'RISK_REVIEWER')
                     OR NEW.approval_timestamp IS NULL
                     OR NEW.approval_notes IS NULL
@@ -824,7 +1040,7 @@ def upgrade() -> None:
                         NEW.approved_risk_config_json->'allow_short_selling',
                         'false'::jsonb
                     ) NOT IN ('false'::jsonb, '"false"'::jsonb, '"False"'::jsonb)
-                    OR NEW.approved_risk_config_json->>'leverage' NOT IN ('1', '1.0')
+                    OR COALESCE(NEW.approved_risk_config_json->>'leverage', '') NOT IN ('1', '1.0')
                 THEN
                     RAISE EXCEPTION
                         'Approval requires valid 1x long-only approved_risk_config_json.'
@@ -842,6 +1058,7 @@ def upgrade() -> None:
                     OR pg_catalog.lower(pg_catalog.btrim(NEW.reviewer_id)) IN (
                         'auto', 'automation', 'bot', 'system', 'scheduler', 'cron', 'anonymous'
                     )
+                    OR NEW.reviewer_role IS NULL
                     OR NEW.reviewer_role NOT IN (
                         'PORTFOLIO_MANAGER', 'RISK_REVIEWER', 'RESEARCH_OWNER'
                     )
@@ -871,6 +1088,7 @@ def upgrade() -> None:
                     OR pg_catalog.lower(pg_catalog.btrim(NEW.reviewer_id)) IN (
                         'auto', 'automation', 'bot', 'system', 'scheduler', 'cron', 'anonymous'
                     )
+                    OR NEW.reviewer_role IS NULL
                     OR NEW.reviewer_role NOT IN ('PORTFOLIO_MANAGER', 'RISK_REVIEWER')
                     OR NEW.rejection_reason IS NULL
                     OR pg_catalog.char_length(pg_catalog.btrim(NEW.rejection_reason)) < 3
@@ -1124,6 +1342,243 @@ def upgrade() -> None:
 
     op.execute(
         """
+        CREATE OR REPLACE FUNCTION public.track_strategy_promotion_tx()
+        RETURNS trigger
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $$
+        DECLARE
+            v_from_state text := NULL;
+        BEGIN
+            IF TG_OP = 'UPDATE' THEN
+                IF NEW.current_state IS NOT DISTINCT FROM OLD.current_state THEN
+                    RETURN NULL;
+                END IF;
+                v_from_state := OLD.current_state;
+            END IF;
+
+            INSERT INTO governance_internal.tx_audit_marks (
+                top_xid,
+                source,
+                promotion_id,
+                strategy_version_id,
+                actor,
+                from_state,
+                to_state
+            ) VALUES (
+                pg_catalog.pg_current_xact_id(),
+                'strategy_promotions',
+                NEW.id::text,
+                NEW.strategy_version_id::text,
+                COALESCE(NEW.reviewer_id, 'system'),
+                v_from_state,
+                NEW.current_state
+            );
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute("REVOKE ALL ON FUNCTION public.track_strategy_promotion_tx() FROM PUBLIC;")
+    op.execute(
+        """
+        DROP TRIGGER IF EXISTS trg_strategy_promotions_track_tx ON public.strategy_promotions;
+        CREATE TRIGGER trg_strategy_promotions_track_tx
+        AFTER INSERT OR UPDATE ON public.strategy_promotions
+        FOR EACH ROW EXECUTE FUNCTION public.track_strategy_promotion_tx();
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.track_paper_snapshot_tx()
+        RETURNS trigger
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $$
+        BEGIN
+            INSERT INTO governance_internal.tx_audit_marks (
+                top_xid,
+                source,
+                promotion_id,
+                strategy_version_id,
+                actor,
+                to_state
+            ) VALUES (
+                pg_catalog.pg_current_xact_id(),
+                'paper_deployment_snapshots',
+                NEW.promotion_id::text,
+                NEW.strategy_version_id::text,
+                NEW.approved_by,
+                NEW.deployment_status
+            );
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute("REVOKE ALL ON FUNCTION public.track_paper_snapshot_tx() FROM PUBLIC;")
+    op.execute(
+        """
+        DROP TRIGGER IF EXISTS trg_paper_snapshots_track_tx
+            ON public.paper_deployment_snapshots;
+        CREATE TRIGGER trg_paper_snapshots_track_tx
+        AFTER INSERT ON public.paper_deployment_snapshots
+        FOR EACH ROW EXECUTE FUNCTION public.track_paper_snapshot_tx();
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.verify_promotion_audit_event_commit_coherence()
+        RETURNS trigger
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $$
+        DECLARE
+            cur_xid xid8 := pg_catalog.pg_current_xact_id();
+            has_promo_tx boolean := false;
+            has_rev_snap boolean := false;
+        BEGIN
+            SELECT EXISTS (
+                SELECT 1
+                FROM governance_internal.tx_audit_marks m
+                WHERE m.top_xid = cur_xid
+                    AND m.source = 'strategy_promotions'
+                    AND m.promotion_id = NEW.promotion_id::text
+                    AND m.from_state IS NOT DISTINCT FROM NEW.from_state
+                    AND m.to_state = NEW.to_state
+            ) INTO has_promo_tx;
+
+            IF has_promo_tx THEN
+                RETURN NULL;
+            END IF;
+
+            IF NEW.action = 'SNAPSHOT_REVISED'
+                AND NEW.from_state = 'APPROVED_FOR_PAPER'
+                AND NEW.to_state = 'APPROVED_FOR_PAPER'
+            THEN
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM governance_internal.tx_audit_marks m
+                    JOIN public.strategy_promotions sp
+                        ON sp.id = NEW.promotion_id
+                    WHERE m.top_xid = cur_xid
+                        AND m.source = 'paper_deployment_snapshots'
+                        AND m.promotion_id = NEW.promotion_id::text
+                        AND m.to_state = 'APPROVED_READY'
+                        AND sp.current_state = 'APPROVED_FOR_PAPER'
+                ) INTO has_rev_snap;
+                IF has_rev_snap THEN
+                    RETURN NULL;
+                END IF;
+            END IF;
+
+            RAISE EXCEPTION
+                'Unpaired promotion_audit_events (%) insert without matching transition.',
+                NEW.action
+                USING ERRCODE = 'check_violation';
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        "REVOKE ALL ON FUNCTION public.verify_promotion_audit_event_commit_coherence() FROM PUBLIC;"
+    )
+    op.execute(
+        """
+        DROP TRIGGER IF EXISTS trg_promotion_audit_events_commit_coherence
+            ON public.promotion_audit_events;
+        CREATE CONSTRAINT TRIGGER trg_promotion_audit_events_commit_coherence
+        AFTER INSERT ON public.promotion_audit_events
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION public.verify_promotion_audit_event_commit_coherence();
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.verify_system_audit_event_commit_coherence()
+        RETURNS trigger
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $$
+        DECLARE
+            cur_xid xid8 := pg_catalog.pg_current_xact_id();
+            pid text := NEW.payload->>'promotion_id';
+            fstate text := NEW.payload->>'from_state';
+            tstate text := NEW.payload->>'to_state';
+            has_promo_tx boolean := false;
+            has_rev_snap boolean := false;
+        BEGIN
+            IF NEW.entity_type NOT IN ('strategy_promotion', 'strategy_version')
+                OR NOT (
+                    NEW.event_type = 'STRATEGY_VERSION_CREATED'
+                    OR NEW.event_type LIKE 'PROMOTION\\_%' ESCAPE '\\'
+                )
+            THEN
+                RETURN NULL;
+            END IF;
+
+            SELECT EXISTS (
+                SELECT 1
+                FROM governance_internal.tx_audit_marks m
+                WHERE m.top_xid = cur_xid
+                    AND m.source = 'strategy_promotions'
+                    AND m.promotion_id = pid
+                    AND (
+                        NEW.event_type = 'STRATEGY_VERSION_CREATED'
+                        OR (
+                            m.from_state IS NOT DISTINCT FROM fstate
+                            AND m.to_state = tstate
+                        )
+                    )
+            ) INTO has_promo_tx;
+
+            IF has_promo_tx THEN
+                RETURN NULL;
+            END IF;
+
+            IF NEW.event_type = 'PROMOTION_SNAPSHOT_REVISED'
+                AND fstate = 'APPROVED_FOR_PAPER'
+                AND tstate = 'APPROVED_FOR_PAPER'
+            THEN
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM governance_internal.tx_audit_marks m
+                    WHERE m.top_xid = cur_xid
+                        AND m.source = 'paper_deployment_snapshots'
+                        AND m.promotion_id = pid
+                        AND m.to_state = 'APPROVED_READY'
+                ) INTO has_rev_snap;
+                IF has_rev_snap THEN
+                    RETURN NULL;
+                END IF;
+            END IF;
+
+            RAISE EXCEPTION
+                'Unpaired governance audit_events (%) insert without matching transition.',
+                NEW.event_type
+                USING ERRCODE = 'check_violation';
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        "REVOKE ALL ON FUNCTION public.verify_system_audit_event_commit_coherence() FROM PUBLIC;"
+    )
+    op.execute(
+        """
+        DROP TRIGGER IF EXISTS trg_audit_events_commit_coherence ON public.audit_events;
+        CREATE CONSTRAINT TRIGGER trg_audit_events_commit_coherence
+        AFTER INSERT ON public.audit_events
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION public.verify_system_audit_event_commit_coherence();
+        """
+    )
+
+    op.execute(
+        """
         CREATE OR REPLACE FUNCTION public.grant_quant_runtime_privileges(target_role text)
         RETURNS void
         SET search_path = pg_catalog
@@ -1166,8 +1621,22 @@ def upgrade() -> None:
                 target_role
             );
             EXECUTE pg_catalog.format('REVOKE CREATE ON SCHEMA public FROM %I', target_role);
+            EXECUTE pg_catalog.format('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
             EXECUTE pg_catalog.format(
                 'REVOKE TRUNCATE, TRIGGER, REFERENCES ON ALL TABLES IN SCHEMA public FROM %I',
+                target_role
+            );
+            EXECUTE pg_catalog.format(
+                'ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC'
+            );
+            EXECUTE pg_catalog.format(
+                'ALTER DEFAULT PRIVILEGES IN SCHEMA public '
+                'GRANT SELECT, INSERT, UPDATE ON TABLES TO %I',
+                target_role
+            );
+            EXECUTE pg_catalog.format(
+                'ALTER DEFAULT PRIVILEGES IN SCHEMA public '
+                'GRANT USAGE, SELECT ON SEQUENCES TO %I',
                 target_role
             );
 
@@ -1179,7 +1648,16 @@ def upgrade() -> None:
                 'audit_events',
                 'order_state_transitions',
                 'corporate_actions',
-                'promotion_audit_events'
+                'promotion_audit_events',
+                'order_fills',
+                'risk_evaluations',
+                'calendar_verification_history',
+                'historical_datasets',
+                'historical_dataset_bars',
+                'backtest_runs',
+                'backtest_orders',
+                'backtest_trades',
+                'backtest_equity_points'
             ] LOOP
                 IF pg_catalog.to_regclass('public.' || tbl) IS NOT NULL THEN
                     EXECUTE pg_catalog.format(
@@ -1199,7 +1677,13 @@ def upgrade() -> None:
                 'strategy_versions',
                 'validation_runs',
                 'strategy_promotions',
-                'paper_deployment_snapshots'
+                'paper_deployment_snapshots',
+                'research_experiments',
+                'walk_forward_windows',
+                'optimization_trials',
+                'robustness_results',
+                'portfolio_research_runs',
+                'strategy_comparison_runs'
             ] LOOP
                 IF pg_catalog.to_regclass('public.' || tbl) IS NOT NULL THEN
                     EXECUTE pg_catalog.format(
@@ -1253,10 +1737,537 @@ def downgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
 
+    op.execute("DROP TRIGGER IF EXISTS trg_audit_events_commit_coherence ON public.audit_events;")
+    op.execute("DROP FUNCTION IF EXISTS public.verify_system_audit_event_commit_coherence();")
+    op.execute(
+        "DROP TRIGGER IF EXISTS trg_promotion_audit_events_commit_coherence "
+        "ON public.promotion_audit_events;"
+    )
+    op.execute("DROP FUNCTION IF EXISTS public.verify_promotion_audit_event_commit_coherence();")
+    op.execute(
+        "DROP TRIGGER IF EXISTS trg_paper_snapshots_track_tx ON public.paper_deployment_snapshots;"
+    )
+    op.execute("DROP FUNCTION IF EXISTS public.track_paper_snapshot_tx();")
+    op.execute(
+        "DROP TRIGGER IF EXISTS trg_strategy_promotions_track_tx ON public.strategy_promotions;"
+    )
+    op.execute("DROP FUNCTION IF EXISTS public.track_strategy_promotion_tx();")
+    op.execute(
+        "DROP TRIGGER IF EXISTS trg_paper_snapshots_guard_insert "
+        "ON public.paper_deployment_snapshots;"
+    )
+    op.execute("DROP FUNCTION IF EXISTS public.guard_paper_snapshot_insert();")
     op.execute("DROP TRIGGER IF EXISTS trg_validation_runs_guard_insert ON public.validation_runs;")
     op.execute("DROP FUNCTION IF EXISTS public.guard_validation_run_insert();")
     op.execute("DROP SCHEMA IF EXISTS governance_internal CASCADE;")
-    op.execute("DROP FUNCTION IF EXISTS public.grant_quant_runtime_privileges(text);")
+    # Restore 0015 helper functions & grant_quant_runtime_privileges so downgrade->0015 works.
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.guard_strategy_promotion_state_transition()
+        RETURNS trigger AS $$
+        DECLARE
+            v_created_by text;
+            v_val_id uuid;
+            v_val_ok boolean;
+        BEGIN
+            IF OLD.id IS DISTINCT FROM NEW.id
+                OR OLD.strategy_version_id IS DISTINCT FROM NEW.strategy_version_id
+                OR OLD.created_at IS DISTINCT FROM NEW.created_at
+                OR (
+                    OLD.idempotency_key IS NOT NULL
+                    AND OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key
+                )
+            THEN
+                RAISE EXCEPTION 'strategy_promotions immutable identity fields cannot change.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF OLD.approval_decision = 'REVOKED' THEN
+                IF (
+                    NEW.current_state IS DISTINCT FROM OLD.current_state
+                    AND NOT (
+                        OLD.current_state = 'PAPER_REJECTED'
+                        AND NEW.current_state = 'PAPER_ARCHIVED'
+                    )
+                )
+                    OR OLD.eligibility_status IS DISTINCT FROM NEW.eligibility_status
+                    OR OLD.eligibility_policy_json IS DISTINCT FROM NEW.eligibility_policy_json
+                    OR OLD.eligibility_report_json IS DISTINCT FROM NEW.eligibility_report_json
+                    OR OLD.reviewer_id IS DISTINCT FROM NEW.reviewer_id
+                    OR OLD.reviewer_role IS DISTINCT FROM NEW.reviewer_role
+                    OR OLD.approval_timestamp IS DISTINCT FROM NEW.approval_timestamp
+                    OR OLD.approval_decision IS DISTINCT FROM NEW.approval_decision
+                    OR OLD.approval_notes IS DISTINCT FROM NEW.approval_notes
+                    OR OLD.rejection_reason IS DISTINCT FROM NEW.rejection_reason
+                    OR OLD.validation_evidence_json IS DISTINCT FROM NEW.validation_evidence_json
+                    OR OLD.approved_risk_config_json IS DISTINCT FROM NEW.approved_risk_config_json
+                THEN
+                    RAISE EXCEPTION
+                        'Revoked approval record and history cannot be altered.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF NEW.current_state IS NOT DISTINCT FROM OLD.current_state THEN
+                IF OLD.eligibility_status IS DISTINCT FROM NEW.eligibility_status
+                    OR OLD.eligibility_policy_json IS DISTINCT FROM NEW.eligibility_policy_json
+                    OR OLD.eligibility_report_json IS DISTINCT FROM NEW.eligibility_report_json
+                    OR OLD.reviewer_id IS DISTINCT FROM NEW.reviewer_id
+                    OR OLD.reviewer_role IS DISTINCT FROM NEW.reviewer_role
+                    OR OLD.approval_timestamp IS DISTINCT FROM NEW.approval_timestamp
+                    OR OLD.approval_decision IS DISTINCT FROM NEW.approval_decision
+                    OR OLD.approval_notes IS DISTINCT FROM NEW.approval_notes
+                    OR OLD.rejection_reason IS DISTINCT FROM NEW.rejection_reason
+                    OR OLD.validation_evidence_json IS DISTINCT FROM NEW.validation_evidence_json
+                    OR OLD.approved_risk_config_json IS DISTINCT FROM NEW.approved_risk_config_json
+                    OR OLD.idempotency_key IS DISTINCT FROM NEW.idempotency_key
+                THEN
+                    RAISE EXCEPTION
+                        'Approval/eligibility metadata cannot be modified without valid transition.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF NOT (
+                (OLD.current_state = 'DRAFT' AND NEW.current_state IN (
+                    'RESEARCH_VALIDATION_PENDING', 'PAPER_REJECTED', 'PAPER_ARCHIVED'
+                ))
+                OR (OLD.current_state = 'RESEARCH_VALIDATION_PENDING' AND NEW.current_state IN (
+                    'ELIGIBLE_FOR_REVIEW', 'RESEARCH_REJECTED'
+                ))
+                OR (OLD.current_state = 'RESEARCH_REJECTED' AND NEW.current_state IN (
+                    'RESEARCH_VALIDATION_PENDING', 'PAPER_ARCHIVED'
+                ))
+                OR (OLD.current_state = 'ELIGIBLE_FOR_REVIEW' AND NEW.current_state IN (
+                    'APPROVED_FOR_PAPER', 'PAPER_REJECTED', 'RESEARCH_VALIDATION_PENDING'
+                ))
+                OR (OLD.current_state = 'APPROVED_FOR_PAPER' AND NEW.current_state IN (
+                    'PAPER_ACTIVE', 'PAPER_PAUSED', 'PAPER_REJECTED', 'PAPER_ARCHIVED'
+                ))
+                OR (OLD.current_state = 'PAPER_ACTIVE' AND NEW.current_state IN (
+                    'PAPER_PAUSED', 'PAPER_ARCHIVED'
+                ))
+                OR (OLD.current_state = 'PAPER_PAUSED' AND NEW.current_state IN (
+                    'PAPER_ACTIVE', 'APPROVED_FOR_PAPER', 'PAPER_REJECTED', 'PAPER_ARCHIVED'
+                ))
+                OR (OLD.current_state = 'PAPER_REJECTED' AND NEW.current_state IN (
+                    'PAPER_ARCHIVED'
+                ))
+                OR (OLD.current_state = 'PAPER_ARCHIVED' AND NEW.current_state IN (
+                    'RESEARCH_VALIDATION_PENDING'
+                ))
+            ) THEN
+                RAISE EXCEPTION 'Forbidden promotion state transition: % -> %.',
+                    OLD.current_state, NEW.current_state
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF NEW.current_state = 'RESEARCH_VALIDATION_PENDING' THEN
+                IF OLD.eligibility_status IS DISTINCT FROM NEW.eligibility_status
+                    OR OLD.eligibility_policy_json IS DISTINCT FROM NEW.eligibility_policy_json
+                    OR OLD.eligibility_report_json IS DISTINCT FROM NEW.eligibility_report_json
+                    OR OLD.reviewer_id IS DISTINCT FROM NEW.reviewer_id
+                    OR OLD.reviewer_role IS DISTINCT FROM NEW.reviewer_role
+                    OR OLD.approval_timestamp IS DISTINCT FROM NEW.approval_timestamp
+                    OR OLD.approval_decision IS DISTINCT FROM NEW.approval_decision
+                    OR OLD.approval_notes IS DISTINCT FROM NEW.approval_notes
+                    OR OLD.rejection_reason IS DISTINCT FROM NEW.rejection_reason
+                    OR OLD.validation_evidence_json IS DISTINCT FROM NEW.validation_evidence_json
+                    OR OLD.approved_risk_config_json IS DISTINCT FROM NEW.approved_risk_config_json
+                THEN
+                    RAISE EXCEPTION 'Cannot mutate promotion metadata on validation submission.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF OLD.current_state = 'RESEARCH_VALIDATION_PENDING'
+                AND NEW.current_state IN ('ELIGIBLE_FOR_REVIEW', 'RESEARCH_REJECTED')
+            THEN
+                IF NEW.current_state = 'ELIGIBLE_FOR_REVIEW'
+                    AND NEW.eligibility_status NOT IN ('ELIGIBLE', 'REVIEW_REQUIRED')
+                THEN
+                    RAISE EXCEPTION 'ELIGIBLE_FOR_REVIEW requires ELIGIBLE or REVIEW_REQUIRED.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                IF NEW.current_state = 'RESEARCH_REJECTED'
+                    AND NEW.eligibility_status <> 'BLOCKED'
+                THEN
+                    RAISE EXCEPTION 'RESEARCH_REJECTED requires eligibility_status=BLOCKED.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                IF NEW.eligibility_policy_json IS NULL
+                    OR NEW.eligibility_report_json IS NULL
+                    OR NEW.validation_evidence_json IS NULL
+                    OR NEW.reviewer_id IS NOT NULL
+                    OR NEW.reviewer_role IS NOT NULL
+                    OR NEW.approval_timestamp IS NOT NULL
+                    OR NEW.approval_decision IS NOT NULL
+                    OR NEW.approval_notes IS NOT NULL
+                    OR NEW.rejection_reason IS NOT NULL
+                    OR NEW.approved_risk_config_json IS NOT NULL
+                THEN
+                    RAISE EXCEPTION 'Eligibility evaluation cannot set or retain approval metadata.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF OLD.current_state = 'ELIGIBLE_FOR_REVIEW'
+                AND NEW.current_state = 'APPROVED_FOR_PAPER'
+            THEN
+                IF OLD.eligibility_status NOT IN ('ELIGIBLE', 'REVIEW_REQUIRED')
+                    OR OLD.eligibility_status IS DISTINCT FROM NEW.eligibility_status
+                    OR OLD.eligibility_policy_json IS DISTINCT FROM NEW.eligibility_policy_json
+                    OR OLD.eligibility_report_json IS DISTINCT FROM NEW.eligibility_report_json
+                THEN
+                    RAISE EXCEPTION 'Approval requires valid unchanged eligibility state.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                IF NEW.approval_decision IS DISTINCT FROM 'APPROVED'
+                    OR NEW.reviewer_id IS NULL
+                    OR pg_catalog.char_length(pg_catalog.btrim(NEW.reviewer_id)) < 2
+                    OR NEW.reviewer_role NOT IN ('PORTFOLIO_MANAGER', 'RISK_REVIEWER')
+                    OR NEW.approval_timestamp IS NULL
+                    OR NEW.approval_notes IS NULL
+                    OR pg_catalog.char_length(pg_catalog.btrim(NEW.approval_notes)) = 0
+                    OR NEW.rejection_reason IS NOT NULL
+                THEN
+                    RAISE EXCEPTION 'Approval requires reviewer, role, decision, timestamp, notes.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+
+                SELECT created_by INTO v_created_by FROM strategy_versions
+                WHERE id = NEW.strategy_version_id;
+                IF NOT FOUND OR lower(btrim(v_created_by)) = lower(btrim(NEW.reviewer_id)) THEN
+                    RAISE EXCEPTION 'Self-approval forbidden at database level.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+
+                IF NEW.validation_evidence_json IS NULL
+                    OR NOT (NEW.validation_evidence_json ? 'validation_run_id')
+                THEN
+                    RAISE EXCEPTION 'Approval requires persisted independent validation_run_id.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                BEGIN
+                    v_val_id := (NEW.validation_evidence_json->>'validation_run_id')::uuid;
+                EXCEPTION WHEN invalid_text_representation THEN
+                    RAISE EXCEPTION 'Invalid validation_run_id UUID in validation_evidence_json.'
+                        USING ERRCODE = 'check_violation';
+                END;
+
+                SELECT TRUE INTO v_val_ok FROM validation_runs
+                WHERE id = v_val_id AND strategy_version_id = NEW.strategy_version_id
+                    AND validation_status = 'PASSED' AND failed_check_count = 0
+                    AND validated_by = 'system:independent_verifier';
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Referenced independent validation run is missing or failed.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+
+                IF NEW.approved_risk_config_json IS NULL
+                    OR jsonb_typeof(NEW.approved_risk_config_json) <> 'object'
+                    OR COALESCE(
+                        NEW.approved_risk_config_json->'allow_short_selling',
+                        'false'::jsonb
+                    ) NOT IN ('false'::jsonb, '"false"'::jsonb, '"False"'::jsonb)
+                    OR NEW.approved_risk_config_json->>'leverage' NOT IN ('1', '1.0')
+                THEN
+                    RAISE EXCEPTION
+                        'Approval requires valid 1x long-only approved_risk_config_json.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF OLD.current_state IN ('DRAFT', 'ELIGIBLE_FOR_REVIEW')
+                AND NEW.current_state = 'PAPER_REJECTED'
+            THEN
+                IF NEW.approval_decision IS DISTINCT FROM 'REJECTED'
+                    OR NEW.reviewer_id IS NULL
+                    OR pg_catalog.char_length(pg_catalog.btrim(NEW.reviewer_id)) < 2
+                    OR NEW.reviewer_role NOT IN (
+                        'PORTFOLIO_MANAGER', 'RISK_REVIEWER', 'RESEARCH_OWNER'
+                    )
+                    OR NEW.approval_timestamp IS NULL
+                    OR NEW.rejection_reason IS NULL
+                    OR pg_catalog.char_length(pg_catalog.btrim(NEW.rejection_reason)) = 0
+                    OR NEW.approved_risk_config_json IS NOT NULL
+                THEN
+                    RAISE EXCEPTION
+                        'Rejection requires REJECTED decision, reviewer metadata, and reason.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF OLD.current_state IN ('APPROVED_FOR_PAPER', 'PAPER_PAUSED')
+                AND NEW.current_state = 'PAPER_REJECTED'
+            THEN
+                IF OLD.approval_decision IS DISTINCT FROM 'APPROVED'
+                    OR NEW.approval_decision IS DISTINCT FROM 'REVOKED'
+                    OR NEW.reviewer_id IS NULL
+                    OR pg_catalog.char_length(pg_catalog.btrim(NEW.reviewer_id)) < 2
+                    OR NEW.reviewer_role NOT IN ('PORTFOLIO_MANAGER', 'RISK_REVIEWER')
+                    OR NEW.rejection_reason IS NULL
+                    OR pg_catalog.char_length(pg_catalog.btrim(NEW.rejection_reason)) < 3
+                THEN
+                    RAISE EXCEPTION
+                        'Revocation requires REVOKED decision and intact approval history.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            IF NEW.current_state <> 'PAPER_ARCHIVED'
+                AND OLD.approval_decision IS DISTINCT FROM 'APPROVED'
+            THEN
+                RAISE EXCEPTION 'Operational paper transition requires prior APPROVED decision.'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.verify_strategy_promotion_commit_coherence()
+        RETURNS trigger AS $$
+        DECLARE
+            pae_events jsonb;
+            ae_events jsonb;
+            expected_action text;
+            require_reviewer_actor boolean := false;
+            has_pae boolean := false;
+            has_ae boolean := false;
+            has_snap boolean := false;
+            sv_locked boolean := false;
+            final_promo_state text;
+            live_snap_count integer := 0;
+        BEGIN
+            pae_events := COALESCE(
+                NULLIF(current_setting('alogotrade.tx_pae_events', true), ''), '[]'
+            )::jsonb;
+            ae_events := COALESCE(
+                NULLIF(current_setting('alogotrade.tx_ae_events', true), ''), '[]'
+            )::jsonb;
+
+            IF TG_OP = 'INSERT' THEN
+                SELECT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(pae_events) elem
+                    WHERE elem->>'promotion_id' = NEW.id::text
+                        AND elem->'from_state' = 'null'::jsonb
+                        AND elem->>'to_state' = 'DRAFT'
+                        AND elem->>'action' = 'VERSION_CREATED'
+                ) INTO has_pae;
+                SELECT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(ae_events) elem
+                    WHERE elem->>'entity_type' = 'strategy_version'
+                        AND elem->>'event_type' = 'STRATEGY_VERSION_CREATED'
+                        AND elem->>'payload_promo_id' = NEW.id::text
+                ) INTO has_ae;
+                IF NOT has_pae OR NOT has_ae THEN
+                    RAISE EXCEPTION 'Promotion creation requires immutable audit events in same tx.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NULL;
+            END IF;
+
+            IF NEW.current_state IS NOT DISTINCT FROM OLD.current_state THEN
+                RETURN NULL;
+            END IF;
+            IF NEW.current_state = 'RESEARCH_VALIDATION_PENDING' THEN
+                expected_action := 'SUBMITTED_FOR_VALIDATION';
+            ELSIF OLD.current_state = 'RESEARCH_VALIDATION_PENDING'
+                AND NEW.current_state IN ('ELIGIBLE_FOR_REVIEW', 'RESEARCH_REJECTED')
+            THEN
+                expected_action := 'ELIGIBILITY_EVALUATED';
+            ELSIF OLD.current_state = 'ELIGIBLE_FOR_REVIEW'
+                AND NEW.current_state = 'APPROVED_FOR_PAPER'
+            THEN
+                expected_action := 'HUMAN_APPROVED';
+                require_reviewer_actor := true;
+            ELSIF OLD.current_state IN ('DRAFT', 'ELIGIBLE_FOR_REVIEW')
+                AND NEW.current_state = 'PAPER_REJECTED'
+            THEN
+                expected_action := 'HUMAN_REJECTED';
+                require_reviewer_actor := true;
+            ELSIF OLD.current_state IN ('APPROVED_FOR_PAPER', 'PAPER_PAUSED')
+                AND NEW.current_state = 'PAPER_REJECTED'
+            THEN
+                expected_action := 'HUMAN_REVOKED';
+                require_reviewer_actor := true;
+            ELSIF OLD.current_state = 'APPROVED_FOR_PAPER'
+                AND NEW.current_state = 'PAPER_ACTIVE'
+            THEN
+                expected_action := 'PAPER_ACTIVATED';
+            ELSIF OLD.current_state = 'PAPER_ACTIVE' AND NEW.current_state = 'PAPER_PAUSED' THEN
+                expected_action := 'PAPER_PAUSED';
+            ELSIF OLD.current_state = 'PAPER_PAUSED' AND NEW.current_state = 'PAPER_ACTIVE' THEN
+                expected_action := 'PAPER_RESUMED';
+            ELSIF OLD.current_state = 'PAPER_PAUSED'
+                AND NEW.current_state = 'APPROVED_FOR_PAPER'
+            THEN
+                expected_action := 'SNAPSHOT_REVISED';
+            ELSIF NEW.current_state = 'PAPER_ARCHIVED' THEN
+                expected_action := 'ARCHIVED';
+            ELSE
+                RAISE EXCEPTION 'Unmapped promotion transition: % -> %.',
+                    OLD.current_state, NEW.current_state USING ERRCODE = 'check_violation';
+            END IF;
+
+            SELECT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(pae_events) elem
+                WHERE elem->>'promotion_id' = NEW.id::text
+                    AND elem->>'from_state' = OLD.current_state
+                    AND elem->>'to_state' = NEW.current_state
+                    AND elem->>'action' = expected_action
+                    AND (NOT require_reviewer_actor OR elem->>'actor' = NEW.reviewer_id)
+            ) INTO has_pae;
+            SELECT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(ae_events) elem
+                WHERE elem->>'entity_type' = 'strategy_promotion'
+                    AND elem->>'entity_id' = NEW.id::text
+                    AND elem->>'event_type' = ('PROMOTION_' || expected_action)
+                    AND elem->>'from_state' = OLD.current_state
+                    AND elem->>'to_state' = NEW.current_state
+                    AND (NOT require_reviewer_actor OR elem->>'actor' = NEW.reviewer_id)
+            ) INTO has_ae;
+            IF NOT has_pae OR NOT has_ae THEN
+                RAISE EXCEPTION
+                    'Transition (% -> %) blocked without matching governance and audit events.',
+                    OLD.current_state, NEW.current_state USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF OLD.current_state = 'ELIGIBLE_FOR_REVIEW'
+                AND NEW.current_state = 'APPROVED_FOR_PAPER'
+            THEN
+                SELECT current_state INTO final_promo_state FROM strategy_promotions
+                WHERE id = NEW.id;
+                SELECT EXISTS (
+                    SELECT 1 FROM paper_deployment_snapshots
+                    WHERE promotion_id = NEW.id
+                        AND strategy_version_id = NEW.strategy_version_id
+                        AND approved_by = NEW.reviewer_id
+                        AND starting_paper_capital > 0
+                        AND char_length(snapshot_checksum_sha256) = 64
+                        AND (
+                            deployment_status IN ('APPROVED_READY', 'ACTIVE', 'PAUSED')
+                            OR (
+                                final_promo_state IN ('PAPER_REJECTED', 'PAPER_ARCHIVED')
+                                AND deployment_status = 'ARCHIVED'
+                            )
+                        )
+                ) INTO has_snap;
+                SELECT is_locked INTO sv_locked FROM strategy_versions
+                WHERE id = NEW.strategy_version_id;
+                IF NOT has_snap OR COALESCE(sv_locked, false) = false THEN
+                    RAISE EXCEPTION
+                        'Approval requires locked strategy_version and valid deployment snapshot.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+            END IF;
+
+            IF expected_action = 'HUMAN_REVOKED' THEN
+                SELECT count(*) INTO live_snap_count FROM paper_deployment_snapshots
+                WHERE promotion_id = NEW.id
+                    AND deployment_status IN ('APPROVED_READY', 'ACTIVE', 'PAUSED');
+                IF live_snap_count > 0 THEN
+                    RAISE EXCEPTION
+                        'Revoked promotion cannot leave non-archived deployment snapshots.'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+            END IF;
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION grant_quant_runtime_privileges(target_role text)
+        RETURNS void AS $$
+        DECLARE
+            is_super boolean;
+            tbl text;
+        BEGIN
+            SELECT rolsuper INTO is_super FROM pg_roles WHERE rolname = target_role;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Target role (%) does not exist.', target_role
+                    USING ERRCODE = 'undefined_object';
+            END IF;
+            IF is_super THEN
+                RAISE EXCEPTION 'Runtime role (%) must not be a PostgreSQL superuser.', target_role
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', target_role);
+            EXECUTE format(
+                'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I',
+                target_role
+            );
+            EXECUTE format(
+                'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I',
+                target_role
+            );
+            EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', target_role);
+            EXECUTE format(
+                'REVOKE TRUNCATE, TRIGGER, REFERENCES ON ALL TABLES IN SCHEMA public FROM %I',
+                target_role
+            );
+
+            FOREACH tbl IN ARRAY ARRAY[
+                'journal_entries',
+                'ledger_postings',
+                'paper_session_events',
+                'execution_reconciliation_runs',
+                'audit_events',
+                'order_state_transitions',
+                'corporate_actions',
+                'promotion_audit_events'
+            ] LOOP
+                IF to_regclass('public.' || tbl) IS NOT NULL THEN
+                    EXECUTE format(
+                        'REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER ON TABLE %I FROM %I',
+                        tbl, target_role
+                    );
+                    EXECUTE format('GRANT SELECT, INSERT ON TABLE %I TO %I', tbl, target_role);
+                END IF;
+            END LOOP;
+
+            FOREACH tbl IN ARRAY ARRAY[
+                'strategy_versions',
+                'validation_runs',
+                'strategy_promotions',
+                'paper_deployment_snapshots'
+            ] LOOP
+                IF to_regclass('public.' || tbl) IS NOT NULL THEN
+                    EXECUTE format(
+                        'REVOKE DELETE, TRUNCATE, TRIGGER ON TABLE %I FROM %I',
+                        tbl, target_role
+                    );
+                END IF;
+            END LOOP;
+
+            IF to_regclass('public.strategy_versions') IS NOT NULL THEN
+                EXECUTE format(
+                    'REVOKE UPDATE ON TABLE strategy_versions FROM %I',
+                    target_role
+                );
+                EXECUTE format(
+                    'GRANT UPDATE (is_locked, lifecycle_status) ON TABLE strategy_versions TO %I',
+                    target_role
+                );
+            END IF;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    op.execute("REVOKE ALL ON FUNCTION grant_quant_runtime_privileges(text) FROM PUBLIC;")
     # Re-run Phase 5.5.4.1 helper restore: keep existing triggers functional for downgrade path.
     op.execute(
         """

@@ -312,6 +312,8 @@ def verify_persisted_validation_evidence(
         reasons.append("Backtest run ID mismatch.")
     if val_run.dataset_id != version.dataset_id or dataset.id != version.dataset_id:
         reasons.append("Dataset ID mismatch.")
+    if dataset.status != "VALID":
+        reasons.append(f"Dataset status is '{dataset.status}' (must be 'VALID').")
     if (
         val_run.dataset_checksum_sha256 != version.dataset_checksum_sha256
         or dataset.checksum_sha256 != version.dataset_checksum_sha256
@@ -914,8 +916,10 @@ class IndependentValidationService:
             prod_real_gross = _opt_dec(metrics.get("realized_gross_pnl"))
             prod_real_net = _opt_dec(metrics.get("realized_net_pnl"))
             prod_tx_costs = _opt_dec(metrics.get("total_transaction_costs"))
-            ref_real_gross = sum((t.gross_pnl for t in trade_rows), ZERO)
-            ref_real_net = sum((t.net_pnl for t in trade_rows), ZERO)
+            div_amt = _opt_dec(metrics.get("dividends_received")) or ZERO
+            splits_cnt = int(str(metrics.get("splits_applied_count", 0) or 0))
+            ref_real_gross = sum((t.gross_pnl for t in trade_rows), ZERO) + div_amt
+            ref_real_net = sum((t.net_pnl for t in trade_rows), ZERO) + div_amt
             ref_trade_fees = sum((t.fees_and_taxes for t in trade_rows), ZERO)
 
             if backtest.finished_with_open_position:
@@ -926,6 +930,23 @@ class IndependentValidationService:
             else:
                 open_qty_ok = final_pt.position_quantity == ZERO
 
+            realized_pnl_match_ok = (
+                (
+                    prod_real_gross is not None
+                    and abs(prod_real_gross - ref_real_gross) <= Decimal("0.01")
+                    and prod_real_net is not None
+                    and abs(prod_real_net - ref_real_net) <= Decimal("0.01")
+                )
+                if splits_cnt == 0
+                else (
+                    prod_real_gross is not None
+                    and prod_real_net is not None
+                    and prod_real_gross >= ref_real_gross - Decimal("0.01")
+                    and prod_real_net >= ref_real_net - Decimal("0.01")
+                    and prod_real_net <= prod_real_gross + Decimal("0.01")
+                )
+            )
+
             recon_ok = (
                 bar_eq_identity_ok
                 and abs(final_eq - backtest.final_equity) <= Decimal("0.01")
@@ -933,10 +954,7 @@ class IndependentValidationService:
                 and abs(prod_rec_diff) <= Decimal("0.01")
                 and prod_net_pnl is not None
                 and abs((init_cap + prod_net_pnl) - final_eq) <= Decimal("0.01")
-                and prod_real_gross is not None
-                and abs(prod_real_gross - ref_real_gross) <= Decimal("0.01")
-                and prod_real_net is not None
-                and abs(prod_real_net - ref_real_net) <= Decimal("0.01")
+                and realized_pnl_match_ok
                 and prod_tx_costs is not None
                 and (
                     abs(prod_tx_costs - ref_trade_fees) <= Decimal("0.01")
@@ -1048,54 +1066,113 @@ class IndependentValidationService:
                 .scalars()
                 .all()
             )
+            wf_sum_pre = dict(wf_exp.summary_json or {}) if wf_exp is not None else {}
+            wf_ds_start_u = self._parse_iso_utc(dataset.start_timestamp)
+            wf_ds_end_u = self._parse_iso_utc(dataset.end_timestamp)
             wf_ok = (
                 wf_exp is not None
+                and wf_exp.experiment_type == "WALK_FORWARD"
                 and wf_exp.status == "COMPLETED"
                 and wf_exp.strategy_id == sv.strategy_id
                 and wf_exp.dataset_id == sv.dataset_id
                 and wf_exp.dataset_checksum_sha256 == sv.dataset_checksum_sha256
                 and bool(wf_wins)
-                and (wf_exp.summary_json or {}).get("windows_count") == len(wf_wins)
-                and not bool((wf_exp.summary_json or {}).get("selection_used_oos", True))
+                and wf_sum_pre.get("windows_count") == len(wf_wins)
+                and not bool(wf_sum_pre.get("selection_used_oos", True))
             )
-            wf_detail = f"Verified {len(wf_wins)} chronological non-overlapping OOS windows."
-            if wf_ok:
+            wf_detail = f"Verified {len(wf_wins)} chronological walk-forward OOS windows."
+            if wf_ok and wf_exp is not None:
+                overlap_dedup = bool(wf_sum_pre.get("overlap_double_counting_prevented"))
+                raw_periods = wf_sum_pre.get("included_oos_periods")
                 prev_oos_end: datetime | None = None
                 comp_eq = 1.0
                 oos_sharpes: list[float] = []
                 for w in wf_wins:
-                    if not (
-                        w.train_start
-                        <= w.train_end
-                        < w.val_start
-                        <= w.val_end
-                        < w.oos_start
-                        <= w.oos_end
+                    w_tr_s = self._parse_iso_utc(w.train_start)
+                    w_tr_e = self._parse_iso_utc(w.train_end)
+                    w_va_s = self._parse_iso_utc(w.val_start)
+                    w_va_e = self._parse_iso_utc(w.val_end)
+                    w_oo_s = self._parse_iso_utc(w.oos_start)
+                    w_oo_e = self._parse_iso_utc(w.oos_end)
+                    if (
+                        w_tr_s is None
+                        or w_tr_e is None
+                        or w_va_s is None
+                        or w_va_e is None
+                        or w_oo_s is None
+                        or w_oo_e is None
+                        or not (w_tr_s <= w_tr_e < w_va_s <= w_va_e < w_oo_s <= w_oo_e)
                     ):
                         wf_ok = False
                         wf_detail = f"Window {w.window_index} leaked across train/val/oos boundary."
                         break
-                    if prev_oos_end is not None and w.oos_start <= prev_oos_end:
+                    if wf_ds_start_u is not None and w_tr_s < wf_ds_start_u:
                         wf_ok = False
-                        wf_detail = f"Window {w.window_index} overlaps prior OOS window."
+                        wf_detail = f"Window {w.window_index} precedes dataset start timestamp."
                         break
-                    prev_oos_end = w.oos_end
-                    if w.oos_net_return_pct is not None:
-                        comp_eq *= 1.0 + (float(w.oos_net_return_pct) / 100.0)
-                    sh_w = _opt_float((w.oos_metrics_json or {}).get("sharpe_ratio"))
-                    if sh_w is not None:
-                        oos_sharpes.append(sh_w)
-                if wf_ok and wf_exp is not None:
-                    wf_sum = dict(wf_exp.summary_json or {})
-                    prod_wf_ret = _opt_float(wf_sum.get("oos_compounded_return_pct"))
+                    if wf_ds_end_u is not None and w_oo_e > wf_ds_end_u:
+                        wf_ok = False
+                        wf_detail = f"Window {w.window_index} exceeds dataset end timestamp."
+                        break
+                    if (
+                        w.oos_initial_equity is not None
+                        and w.oos_final_equity is not None
+                        and w.oos_net_return_pct is not None
+                        and w.oos_initial_equity > ZERO
+                    ):
+                        exp_w_ret = float(
+                            ((w.oos_final_equity - w.oos_initial_equity) / w.oos_initial_equity)
+                            * Decimal("100")
+                        )
+                        if abs(exp_w_ret - float(w.oos_net_return_pct)) > 0.02:
+                            wf_ok = False
+                            wf_detail = (
+                                f"Window {w.window_index} OOS return disagrees with equity delta."
+                            )
+                            break
+                    if prev_oos_end is not None and w_oo_s <= prev_oos_end:
+                        if not (overlap_dedup and isinstance(raw_periods, list)):
+                            wf_ok = False
+                            wf_detail = f"Window {w.window_index} overlaps prior OOS window."
+                            break
+                    prev_oos_end = w_oo_e
+                    if not (overlap_dedup and isinstance(raw_periods, list)):
+                        if w.oos_net_return_pct is not None:
+                            comp_eq *= 1.0 + (float(w.oos_net_return_pct) / 100.0)
+                        sh_w = _opt_float((w.oos_metrics_json or {}).get("sharpe_ratio"))
+                        if sh_w is not None:
+                            oos_sharpes.append(sh_w)
+                if wf_ok and overlap_dedup and isinstance(raw_periods, list):
+                    prev_seg_end: datetime | None = None
+                    for seg in raw_periods:
+                        if not isinstance(seg, dict):
+                            wf_ok = False
+                            wf_detail = "Malformed included_oos_periods entry."
+                            break
+                        s_dt = self._parse_iso_utc(seg.get("oos_start"))
+                        e_dt = self._parse_iso_utc(seg.get("oos_end"))
+                        if s_dt is None or e_dt is None or s_dt > e_dt:
+                            wf_ok = False
+                            wf_detail = "Invalid timestamps in included_oos_periods."
+                            break
+                        if prev_seg_end is not None and s_dt <= prev_seg_end:
+                            wf_ok = False
+                            wf_detail = "Deduplicated included_oos_periods still overlap."
+                            break
+                        prev_seg_end = e_dt
+                        seg_ret = _opt_float(seg.get("segment_return_pct"))
+                        if seg_ret is not None:
+                            comp_eq *= 1.0 + (seg_ret / 100.0)
+                if wf_ok:
+                    prod_wf_ret = _opt_float(wf_sum_pre.get("oos_compounded_return_pct"))
                     ref_wf_ret = (comp_eq - 1.0) * 100.0
-                    if prod_wf_ret is None or abs(prod_wf_ret - ref_wf_ret) > 0.02:
+                    if prod_wf_ret is None or abs(prod_wf_ret - ref_wf_ret) > 0.05:
                         wf_ok = False
                         wf_detail = (
                             f"OOS compounded return mismatch: "
                             f"prod={prod_wf_ret}, ref={ref_wf_ret:.4f}."
                         )
-                    prod_mean_sh = _opt_float(wf_sum.get("mean_oos_sharpe"))
+                    prod_mean_sh = _opt_float(wf_sum_pre.get("mean_oos_sharpe"))
                     if oos_sharpes:
                         ref_mean_sh = statistics.fmean(oos_sharpes)
                         if prod_mean_sh is None or abs(prod_mean_sh - ref_mean_sh) > 0.02:
@@ -1176,7 +1253,7 @@ class IndependentValidationService:
                 )
             ).scalar_one_or_none()
             sens_sum = dict(sens_exp.summary_json or {}) if sens_exp else {}
-            sens_ok = (
+            sens_base_ok = (
                 sens_exp is not None
                 and sens_exp.status == "COMPLETED"
                 and sens_exp.experiment_type == "ROBUSTNESS"
@@ -1185,15 +1262,76 @@ class IndependentValidationService:
                 and sens_exp.dataset_checksum_sha256 == sv.dataset_checksum_sha256
                 and sens_rob is not None
                 and dict(sens_rob.results_json or {}) == sens_sum
-                and int(str(sens_sum.get("valid_points_count", 0) or 0)) >= 1
             )
-            record(
-                "sensitivity_verification",
-                sens_ok,
-                "Linked parameter sensitivity experiment verified against dataset and results."
-                if sens_ok
-                else "Linked sensitivity experiment missing, incomplete, or checksum-mismatched.",
+            sens_detail = (
+                "Linked parameter sensitivity experiment verified against dataset and points."
             )
+            sens_ok = sens_base_ok
+            if sens_base_ok:
+                raw_pts = sens_sum.get("points")
+                if not isinstance(raw_pts, list) or not raw_pts:
+                    sens_ok = False
+                    sens_detail = "Sensitivity points array is missing or empty."
+                else:
+                    valid_scores_s: list[float] = []
+                    base_scores_s: list[float] = []
+                    for pt_s in raw_pts:
+                        if not isinstance(pt_s, dict):
+                            sens_ok = False
+                            sens_detail = "Malformed sensitivity point entry."
+                            break
+                        if pt_s.get("status") == "COMPLETED":
+                            sc_f = self._parse_strict_finite(pt_s.get("score"))
+                            if sc_f is not None:
+                                valid_scores_s.append(sc_f)
+                                if bool(pt_s.get("is_baseline")):
+                                    base_scores_s.append(sc_f)
+                    if sens_ok:
+                        if not valid_scores_s or sens_sum.get("valid_points_count") != len(
+                            valid_scores_s
+                        ):
+                            sens_ok = False
+                            sens_detail = (
+                                "Sensitivity valid_points_count mismatches "
+                                "persisted COMPLETED points."
+                            )
+                        else:
+                            ref_mean_s = statistics.fmean(valid_scores_s)
+                            ref_min_s = min(valid_scores_s)
+                            ref_max_s = max(valid_scores_s)
+                            ref_pos_frac = sum(1 for v in valid_scores_s if v > 0.0) / len(
+                                valid_scores_s
+                            )
+                            ref_fragile = ref_pos_frac < 0.50 or (
+                                bool(base_scores_s)
+                                and ref_mean_s > 0.0
+                                and base_scores_s[0] > (2.0 * ref_mean_s)
+                            )
+                            p_mean_s = _opt_float(sens_sum.get("neighborhood_mean_score"))
+                            p_min_s = _opt_float(sens_sum.get("neighborhood_min_score"))
+                            p_max_s = _opt_float(sens_sum.get("neighborhood_max_score"))
+                            p_pos_s = _opt_float(sens_sum.get("positive_fraction"))
+                            if (
+                                p_mean_s is None
+                                or p_min_s is None
+                                or p_max_s is None
+                                or p_pos_s is None
+                                or abs(p_mean_s - ref_mean_s) > 0.01
+                                or abs(p_min_s - ref_min_s) > 0.01
+                                or abs(p_max_s - ref_max_s) > 0.01
+                                or abs(p_pos_s - ref_pos_frac) > 0.01
+                                or bool(sens_sum.get("fragile")) != ref_fragile
+                            ):
+                                sens_ok = False
+                                sens_detail = (
+                                    "Sensitivity summary statistics or fragile flag disagree "
+                                    "with independent recomputation from points."
+                                )
+            else:
+                sens_detail = (
+                    "Linked sensitivity experiment missing, incomplete, or checksum-mismatched."
+                )
+            record("sensitivity_verification", sens_ok, sens_detail)
 
         # 12. Portfolio Research independent covariance, correlation, PSD, FX, & vol verification
         if eff_port_id is not None:
@@ -1640,8 +1778,18 @@ class IndependentValidationService:
         backtest: BacktestRunModel,
         bar_returns: list[float],
     ) -> tuple[bool, str]:
-        if ov_exp is None or ov_exp.status != "COMPLETED" or ov_rob is None:
+        if (
+            ov_exp is None
+            or ov_exp.status != "COMPLETED"
+            or ov_exp.experiment_type != "ROBUSTNESS"
+            or ov_rob is None
+        ):
             return False, "Linked Overfitting experiment missing or incomplete."
+        if (
+            ov_exp.dataset_checksum_sha256 is not None
+            and ov_exp.dataset_checksum_sha256 != backtest.dataset_checksum_sha256
+        ):
+            return False, "Overfitting experiment dataset checksum mismatches backtest."
 
         res_ov = dict(ov_rob.results_json or {})
         assump = dict(ov_rob.assumptions_json or {})
@@ -1656,7 +1804,14 @@ class IndependentValidationService:
         src_id_str = cfg.get("source_experiment_id")
         if src_id_str:
             src_exp = session.get(ResearchExperimentModel, uuid.UUID(str(src_id_str)))
-            if src_exp is not None and src_exp.experiment_type == "OPTIMIZATION":
+            if src_exp is None or src_exp.status != "COMPLETED":
+                return False, "Overfitting source research experiment missing or incomplete."
+            if (
+                src_exp.dataset_checksum_sha256 is not None
+                and src_exp.dataset_checksum_sha256 != backtest.dataset_checksum_sha256
+            ):
+                return False, "Overfitting source experiment dataset checksum mismatches backtest."
+            if src_exp.experiment_type == "OPTIMIZATION":
                 opt_trials = list(
                     session.execute(
                         select(OptimizationTrialModel).where(
@@ -1672,6 +1827,22 @@ class IndependentValidationService:
                         if sr_val is not None:
                             trial_sharpes_ann.append(sr_val)
 
+        # Verify IS vs OOS decay & warning flag consistency if both returns present
+        is_ret_p = _opt_float(res_ov.get("in_sample_return_pct"))
+        oos_ret_p = _opt_float(res_ov.get("out_of_sample_return_pct"))
+        if is_ret_p is not None and oos_ret_p is not None and is_ret_p > 0.0:
+            ref_decay = ((is_ret_p - oos_ret_p) / abs(is_ret_p)) * 100.0
+            prod_decay = _opt_float(res_ov.get("is_vs_oos_decay_pct"))
+            if prod_decay is None or abs(prod_decay - ref_decay) > 0.05:
+                return (
+                    False,
+                    f"IS->OOS decay mismatch (prod={prod_decay}, ref={ref_decay:.4f}).",
+                )
+            if (ref_decay > 50.0 or oos_ret_p < 0.0) and not bool(
+                res_ov.get("overfitting_warning_triggered")
+            ):
+                return False, "Severe IS->OOS decay must trigger overfitting_warning_triggered."
+
         # 1. Independently recompute DSR
         eff_trials = int(str(res_ov.get("effective_trials_tested", 0) or 0))
         ppy_raw_dsr = assump.get("periods_per_year")
@@ -1680,6 +1851,9 @@ class IndependentValidationService:
             if ppy_raw_dsr is not None
             else _indep_periods_per_year(backtest.timeframe, backtest.session_minutes_per_day)
         )
+        rf_ann_dsr = _opt_float(assump.get("risk_free_rate"))
+        if rf_ann_dsr is None:
+            rf_ann_dsr = float(backtest.risk_free_rate)
         n_obs = len(bar_returns)
         if ppy_dsr is None or ov_rob.backtest_run_id != backtest.id or n_obs < 20 or eff_trials < 2:
             if dsr_d.get("status") != "Unavailable" or not str(dsr_d.get("reason", "")).strip():
@@ -1694,7 +1868,8 @@ class IndependentValidationService:
                 if dsr_d.get("status") != "Unavailable":
                     return False, "Zero-variance DSR must be Unavailable."
             else:
-                sr_non_ann = float(np.mean(arr_r)) / sd_r
+                rf_period_dsr = ((1.0 + rf_ann_dsr) ** (1.0 / ppy_dsr)) - 1.0
+                sr_non_ann = (float(np.mean(arr_r)) - rf_period_dsr) / sd_r
                 sr_ann = sr_non_ann * math.sqrt(ppy_dsr)
                 skew = float(stats.skew(arr_r, bias=False)) if n_obs > 3 else 0.0
                 kurt = (
@@ -1760,7 +1935,10 @@ class IndependentValidationService:
             pbo_mat = np.asarray(raw_mat, dtype=np.float64)
             raw_parts = assump.get("cscv_partitions")
             parts_arg = int(str(raw_parts)) if raw_parts is not None else None
-            std_tol = _opt_float(assump.get("cscv_std_tolerance")) or 1e-12
+            raw_std_tol = assump.get("cscv_std_tolerance")
+            std_tol = _opt_float(raw_std_tol) if raw_std_tol is not None else 1e-12
+            if std_tol is None or std_tol <= 0.0:
+                return False, "Invalid negative or non-positive cscv_std_tolerance."
             ref_pbo_res = _recompute_cscv_pbo_independent(
                 pbo_mat, num_partitions=parts_arg, std_tol=std_tol
             )
@@ -1996,6 +2174,7 @@ class IndependentValidationService:
         base_ccy = str(cons.get("currency", "")).strip().upper()
         common_tf = str(cons.get("timeframe", "")).strip()
         expected_cal = str(cons.get("calendar_code", "")).strip().upper()
+        expected_tz = str(cons.get("timezone", "")).strip()
         est_ratio = self._parse_strict_finite(cons.get("estimation_ratio"))
         if not base_ccy or not common_tf or not expected_cal:
             return False, "Portfolio missing currency, timeframe, or calendar_code metadata."
@@ -2038,12 +2217,14 @@ class IndependentValidationService:
                 return False, "FX provenance dataset does not reference an FX instrument."
             if (
                 fx_ds.timeframe != common_tf
+                or fx_inst.calendar_code.strip().upper() != expected_cal
+                or (expected_tz and fx_inst.timezone.strip() != expected_tz)
                 or (fx_inst.quote_currency or "").upper() != base_ccy
                 or (fx_inst.base_currency or "").upper() != src_ccy
             ):
                 return (
                     False,
-                    "FX dataset direction/timeframe does not match portfolio provenance.",
+                    "FX dataset direction/calendar/timeframe does not match portfolio provenance.",
                 )
             fx_bars = list(
                 session.execute(
@@ -2222,7 +2403,7 @@ class IndependentValidationService:
 
         if seen_tfs != {common_tf} or seen_cals != {expected_cal}:
             return False, "Portfolio sleeve timeframe/calendar mismatch against constraints."
-        if sv.backtest_run_id in bt_ids and sv.dataset_id not in seen_datasets:
+        if sv.dataset_id not in seen_datasets:
             return False, "StrategyVersion dataset missing from portfolio sleeves."
 
         common_ts = sorted(set.intersection(*(set(m.keys()) for m in sleeve_maps)))
@@ -2365,22 +2546,32 @@ class IndependentValidationService:
                 "Portfolio annualized_volatility_pct must be Unavailable when cov is unannualized.",
             )
 
-        # Verify in-sample & OOS total return, drawdown, and unannualized/annualized window metrics
+        # Verify in-sample & OOS total return, drawdown, Sharpe, and equal-weight baseline
         oos_mat = np.asarray(
             [[sleeve_maps[j][ts] for j in range(n_sleeves)] for ts in common_ts[split_idx:]],
             dtype=np.float64,
         )
-        for win_mat, win_metrics_raw, win_label in (
-            (est_mat, pr_run.in_sample_metrics_json or {}, "in_sample"),
+        rf_ann_p = self._parse_strict_finite(cons.get("risk_free_rate")) or 0.0
+        ppy_f_p = self._parse_strict_finite(raw_ppy)
+        eq_w_ref = np.full(n_sleeves, 1.0 / n_sleeves, dtype=np.float64)
+        for win_mat, win_w, win_metrics_raw, win_label in (
+            (est_mat, w_vec, pr_run.in_sample_metrics_json or {}, "in_sample"),
             (
                 oos_mat,
+                w_vec,
                 (pr_run.oos_metrics_json or {}).get("optimized_portfolio") or {},
                 "out_of_sample",
+            ),
+            (
+                oos_mat,
+                eq_w_ref,
+                (pr_run.oos_metrics_json or {}).get("equal_weight_baseline") or {},
+                "equal_weight_oos",
             ),
         ):
             if not isinstance(win_metrics_raw, dict):
                 return False, f"Portfolio {win_label} metrics missing."
-            p_rets_w = win_mat @ w_vec
+            p_rets_w = win_mat @ win_w
             eq_curve_w = np.cumprod(1.0 + p_rets_w)
             ref_ret_w = (float(eq_curve_w[-1]) - 1.0) * 100.0
             full_eq_w = np.concatenate([[1.0], eq_curve_w])
@@ -2399,6 +2590,44 @@ class IndependentValidationService:
                     f"Portfolio {win_label} return/drawdown mismatch "
                     f"(ret={prod_ret_w}/{ref_ret_w:.4f}, dd={prod_mdd_w}/{ref_mdd_w:.4f}).",
                 )
+            if cov_scale_flag != "PER_BAR_UNANNUALIZED" and ppy_f_p is not None and ppy_f_p > 0.0:
+                sd_w = float(np.std(p_rets_w, ddof=1))
+                prod_sh_w = self._parse_strict_finite(win_metrics_raw.get("sharpe_ratio"))
+                if sd_w > 1e-12:
+                    rf_per_w = ((1.0 + rf_ann_p) ** (1.0 / ppy_f_p)) - 1.0
+                    ref_sh_w = ((float(np.mean(p_rets_w)) - rf_per_w) / sd_w) * math.sqrt(ppy_f_p)
+                    if prod_sh_w is None or abs(prod_sh_w - ref_sh_w) > 0.02:
+                        return (
+                            False,
+                            f"Portfolio {win_label} Sharpe mismatch "
+                            f"(prod={prod_sh_w}, ref={ref_sh_w:.4f}).",
+                        )
+                elif prod_sh_w is not None:
+                    return False, f"Portfolio {win_label} zero-vol Sharpe must be Unavailable."
+
+        # Verify concentration HHI, effective_num_sleeves, & diversification_ratio on cov_ref
+        ref_hhi = float(np.sum(w_vec**2))
+        ref_eff_n = (1.0 / ref_hhi) if ref_hhi > 0 else float(n_sleeves)
+        stds_ref_vec = np.sqrt(np.clip(np.diag(cov_ref), 1e-12, None))
+        ref_div_ratio = float(w_vec @ stds_ref_vec) / p_vol_ref if p_vol_ref > 1e-12 else 1.0
+        prod_hhi = self._parse_strict_finite(
+            (pr_run.in_sample_metrics_json or {}).get("concentration_hhi")
+        )
+        prod_eff_n = self._parse_strict_finite(
+            (pr_run.in_sample_metrics_json or {}).get("effective_num_sleeves")
+        )
+        prod_div = self._parse_strict_finite(
+            (pr_run.in_sample_metrics_json or {}).get("diversification_ratio")
+        )
+        if (
+            prod_hhi is None
+            or abs(prod_hhi - ref_hhi) > 0.01
+            or prod_eff_n is None
+            or abs(prod_eff_n - ref_eff_n) > 0.02
+            or prod_div is None
+            or abs(prod_div - ref_div_ratio) > 0.02
+        ):
+            return False, "Portfolio HHI, effective_num_sleeves, or diversification_ratio mismatch."
 
         if p_vol_ref > 1e-12:
             rc_abs_ref = w_vec * ((cov_ref @ w_vec) / p_vol_ref)
@@ -2442,6 +2671,41 @@ class IndependentValidationService:
             if min_w <= (1.0 / n_sleeves) + 1e-6 and (1.0 / n_sleeves) <= max_w + 1e-6:
                 if not bool(np.allclose(w_vec, np.full(n_sleeves, 1.0 / n_sleeves), atol=0.002)):
                     return False, "EQUAL_WEIGHT weights deviate from 1/N."
+        elif opt_m == "INVERSE_VOLATILITY":
+            raw_inv = (1.0 / stds_ref_vec) / float(np.sum(1.0 / stds_ref_vec))
+            lo_nu = float(np.min(raw_inv - max_w)) - 1.0
+            hi_nu = float(np.max(raw_inv - min_w)) + 1.0
+            for _ in range(100):
+                mid = 0.5 * (lo_nu + hi_nu)
+                if float(np.sum(np.clip(raw_inv - mid, min_w, max_w))) > 1.0:
+                    lo_nu = mid
+                else:
+                    hi_nu = mid
+            inv_proj = np.clip(raw_inv - 0.5 * (lo_nu + hi_nu), min_w, max_w)
+            if not bool(np.allclose(w_vec, inv_proj, atol=0.005)):
+                return False, "INVERSE_VOLATILITY weights deviate from inverse-volatility optimum."
+        elif opt_m == "MAX_SHARPE":
+            mean_ann_ref = np.mean(est_mat, axis=0) * ppy_p
+            rf_eff_p = (
+                ((((1.0 + rf_ann_p) ** (1.0 / ppy_f_p)) - 1.0) * ppy_f_p)
+                if cov_scale_flag != "PER_BAR_UNANNUALIZED"
+                and ppy_f_p is not None
+                and ppy_f_p > 0.0
+                else rf_ann_p
+            )
+            excess_ann = mean_ann_ref - rf_eff_p
+            cur_sh = float(w_vec @ excess_ann) / max(p_vol_ref, 1e-12)
+            for i in range(n_sleeves):
+                for j in range(n_sleeves):
+                    if i != j and w_vec[i] > min_w + 0.01 and w_vec[j] < max_w - 0.01:
+                        step = min(0.01, float(w_vec[i] - min_w), float(max_w - w_vec[j]))
+                        cand = w_vec.copy()
+                        cand[i] -= step
+                        cand[j] += step
+                        c_vol = math.sqrt(max(1e-12, float(cand @ cov_ref @ cand)))
+                        cand_sh = float(cand @ excess_ann) / c_vol
+                        if cand_sh > cur_sh + 1e-3:
+                            return False, "MAX_SHARPE weights fail feasible Sharpe optimality."
         elif opt_m == "RISK_PARITY":
             interior_rc = [
                 float(rc_vec[i])

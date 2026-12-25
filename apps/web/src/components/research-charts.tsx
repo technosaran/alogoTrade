@@ -227,16 +227,26 @@ export function WalkForwardWindowChart({
           />
           {windows.map((w, idx) => {
             const xBase = 24 + idx * colW;
-            const vVal = w.val_return_pct ?? 0;
-            const oVal = w.oos_return_pct ?? 0;
-            const vH = Math.abs(vVal) * scale;
-            const oH = Math.abs(oVal) * scale;
-            const vY = vVal >= 0 ? zeroY - vH : zeroY;
-            const oY = oVal >= 0 ? zeroY - oH : zeroY;
+            const vH = w.val_return_pct !== null ? Math.abs(w.val_return_pct) * scale : 0;
+            const oH = w.oos_return_pct !== null ? Math.abs(w.oos_return_pct) * scale : 0;
+            const vY = (w.val_return_pct ?? 0) >= 0 ? zeroY - vH : zeroY;
+            const oY = (w.oos_return_pct ?? 0) >= 0 ? zeroY - oH : zeroY;
             return (
               <g key={w.window_index}>
-                <rect x={xBase} y={vY} width="12" height={Math.max(2, vH)} fill="#3b82f6" />
-                <rect x={xBase + 15} y={oY} width="12" height={Math.max(2, oH)} fill="#10b981" />
+                {w.val_return_pct === null ? (
+                  <text x={xBase + 1} y={zeroY - 4} fontSize="8" fill="#64748b">
+                    N/A
+                  </text>
+                ) : (
+                  <rect x={xBase} y={vY} width="12" height={Math.max(2, vH)} fill="#3b82f6" />
+                )}
+                {w.oos_return_pct === null ? (
+                  <text x={xBase + 15} y={zeroY + 10} fontSize="8" fill="#64748b">
+                    N/A
+                  </text>
+                ) : (
+                  <rect x={xBase + 15} y={oY} width="12" height={Math.max(2, oH)} fill="#10b981" />
+                )}
                 <text x={xBase + 6} y="166" fontSize="10" fill="#94a3b8">
                   W{w.window_index}
                 </text>
@@ -284,10 +294,22 @@ export function SensitivityBarChart({
           strokeDasharray="3,3"
         />
         {points.map((pt, idx) => {
-          const val = pt.score ?? 0;
+          const x = 28 + idx * stepX;
+          if (pt.score === null) {
+            return (
+              <g key={`${pt.label}-${idx}`}>
+                <text x={x} y={zeroY - 4} fontSize="9" fill="#64748b">
+                  Unavailable
+                </text>
+                <text x={x + 2} y="156" fontSize="10" fill="#94a3b8">
+                  {pt.label}
+                </text>
+              </g>
+            );
+          }
+          const val = pt.score;
           const h = Math.abs(val) * scale;
           const y = val >= 0 ? zeroY - h : zeroY;
-          const x = 28 + idx * stepX;
           const fill = pt.is_baseline ? "#f59e0b" : val >= 0 ? "#10b981" : "#ef4444";
           return (
             <g key={`${pt.label}-${idx}`}>

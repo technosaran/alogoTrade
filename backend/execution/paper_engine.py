@@ -355,6 +355,25 @@ class PaperTradingEngine:
         if eff_part <= ZERO or eff_part > Decimal("1"):
             raise DomainValidationError("max_participation_rate must be in (0, 1].")
 
+        if strategy_version_id is None:
+            conflicting_snap = session.execute(
+                select(PaperDeploymentSnapshotModel.id)
+                .where(
+                    PaperDeploymentSnapshotModel.account_id == account.id,
+                    PaperDeploymentSnapshotModel.instrument_id == instrument.id,
+                    PaperDeploymentSnapshotModel.deployment_status.in_(
+                        ("APPROVED_READY", "ACTIVE", "PAUSED")
+                    ),
+                )
+                .limit(1)
+            ).first()
+            if conflicting_snap is not None:
+                raise ConflictError(
+                    "Account and instrument are currently allocated to an approved or active "
+                    "governed deployment; ungoverned sessions on the same pair are forbidden.",
+                    code="GOVERNED_ALLOCATION_CONFLICT",
+                )
+
         now_utc = datetime.now(UTC)
         paper_sess = PaperTradingSessionModel(
             name=clean_name,
@@ -419,11 +438,16 @@ class PaperTradingEngine:
         paper_session_id: uuid.UUID,
         *,
         request_id: str = "system",
+        allow_governed_caller: bool = False,
     ) -> PaperTradingSessionModel:
         """Start a newly created paper trading session."""
         self._assert_paper_runtime_safe()
         self._assert_active_risk_policy_clear(session)
         paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.strategy_version_id is not None and not allow_governed_caller:
+            raise ConflictError(
+                "Governed paper sessions must be started via governance deployment activation."
+            )
         if paper_sess.status == PaperSessionStatus.STOPPED.value:
             raise ConflictError("Stopped paper trading session cannot be restarted.")
         if paper_sess.status == PaperSessionStatus.PAUSED.value:
@@ -601,6 +625,7 @@ class PaperTradingEngine:
                     reason=f"Session stopped: {reason}",
                     request_id=request_id,
                     cancelled_at=now_utc,
+                    allow_governed_caller=allow_governed_caller,
                 )
                 cancelled_ids.append(str(ord_row.id))
 
@@ -849,6 +874,7 @@ class PaperTradingEngine:
                         ),
                         request_id=request_id,
                         expired_at=bar_ts,
+                        allow_governed_caller=True,
                     )
                     blocked_evaluated += 1
                     blocked_expired += 1
@@ -1100,6 +1126,7 @@ class PaperTradingEngine:
                     reason="IOC order remainder expired on evaluation bar.",
                     request_id=request_id,
                     expired_at=bar_ts,
+                    allow_governed_caller=True,
                 )
                 orders_expired += 1
 
@@ -1407,6 +1434,18 @@ class PaperTradingEngine:
         held_qty = pos.quantity if pos is not None else ZERO
         avail_cash = round_money(account.cash_balance - account.reserved_cash)
         equity = round_money(account.cash_balance + (held_qty * current_bar.close))
+        if paper_sess.strategy_version_id is not None:
+            gov_snap = session.execute(
+                select(PaperDeploymentSnapshotModel)
+                .where(PaperDeploymentSnapshotModel.paper_session_id == paper_sess.id)
+                .order_by(PaperDeploymentSnapshotModel.snapshot_version.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if gov_snap is not None:
+                pos_mv = round_money(held_qty * current_bar.close)
+                remaining_alloc = max(ZERO, round_money(gov_snap.starting_paper_capital - pos_mv))
+                avail_cash = min(avail_cash, remaining_alloc)
+                equity = min(equity, gov_snap.starting_paper_capital)
 
         strategy = StrategyRegistry.create(paper_sess.strategy_id, paper_sess.strategy_params)
         decision = strategy.evaluate_bar(
@@ -1464,6 +1503,7 @@ class PaperTradingEngine:
             as_of_utc=as_of_utc,
             paper_session_id=paper_sess.id,
             eligible_after_ts=bar_ts,
+            allow_governed_caller=True,
         )
         return 0 if res.idempotent_replay else 1
 

@@ -155,6 +155,8 @@ def _load_and_apply_fx_conversions(
     target_currency: str | None,
     fx_dataset_by_currency: dict[str, uuid.UUID] | None,
     common_timeframe: str,
+    common_calendar_code: str,
+    common_timezone: str,
 ) -> tuple[list[_SleeveMetadata], str, str, list[dict[str, object]], list[str]]:
     """Convert non-base sleeves strictly via persisted AssetClass.FX datasets; never invent FX."""
     currencies = sorted({m.currency for m in sleeves_meta})
@@ -202,12 +204,19 @@ def _load_and_apply_fx_conversions(
 
         if m.currency not in fx_returns_cache:
             fx_ds, fx_inst, fx_bars = ds_svc.load_market_bars(session, fx_ds_id)
-            if fx_ds.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
-                fx_ds.rejected_count > 0
-            ):
+            if fx_ds.status not in {"VALID", "INCOMPLETE_GAPS"} or fx_ds.rejected_count > 0:
                 raise DomainValidationError(
                     f"FX conversion dataset '{fx_ds.id}' has status '{fx_ds.status}' "
                     "and cannot be used."
+                )
+            if (
+                fx_inst.calendar_code.strip().upper() != common_calendar_code
+                or fx_inst.timezone.strip() != common_timezone
+            ):
+                raise DomainValidationError(
+                    f"FX dataset '{fx_ds.id}' calendar/timezone "
+                    f"({fx_inst.calendar_code}/{fx_inst.timezone}) does not match portfolio "
+                    f"sleeves ({common_calendar_code}/{common_timezone})."
                 )
             if fx_inst.asset_class.strip().upper() != AssetClass.FX.value:
                 raise DomainValidationError(
@@ -738,6 +747,8 @@ class PortfolioResearchService:
             target_currency=target_currency,
             fx_dataset_by_currency=fx_dataset_by_currency,
             common_timeframe=common_timeframe,
+            common_calendar_code=common_calendar_code,
+            common_timezone=common_timezone,
         )
         warnings.extend(fx_warnings)
 
@@ -875,6 +886,11 @@ class PortfolioResearchService:
         stds_ann = np.sqrt(np.clip(diag_ann, 1e-12, None))
         mean_ann = np.mean(est_mat, axis=0) * cov_scale
         rf_f = float(risk_free_rate)
+        rf_opt_f = (
+            ((((1.0 + rf_f) ** (1.0 / periods_per_year)) - 1.0) * periods_per_year)
+            if periods_per_year is not None and periods_per_year > 0.0
+            else rf_f
+        )
 
         bounds = [(min_w_f, max_w_f) for _ in range(n_assets)]
         sum_constraint = {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}
@@ -935,19 +951,19 @@ class PortfolioResearchService:
         else:  # MAX_SHARPE
             sharpe_scale = max(
                 1.0,
-                float(np.max(np.abs(mean_ann - rf_f)))
+                float(np.max(np.abs(mean_ann - rf_opt_f)))
                 / math.sqrt(max(1e-12, float(np.mean(diag_ann)))),
             )
 
             def _neg_sharpe(w: np.ndarray) -> float:
                 p_ret = float(w @ mean_ann)
                 p_vol = math.sqrt(max(1e-12, float(w @ cov_ann @ w)))
-                return -((p_ret - rf_f) / p_vol) / sharpe_scale
+                return -((p_ret - rf_opt_f) / p_vol) / sharpe_scale
 
             def _neg_sharpe_jac(w: np.ndarray) -> np.ndarray:
                 p_var = float(w @ cov_ann @ w)
                 p_vol = math.sqrt(max(1e-12, p_var))
-                excess = float(w @ mean_ann) - rf_f
+                excess = float(w @ mean_ann) - rf_opt_f
                 cov_w = (cov_ann @ w) if p_var > 1e-12 else np.zeros(n_assets, dtype=float)
                 grad = -((mean_ann * p_vol) - (excess * (cov_w / p_vol))) / (p_vol * p_vol)
                 return np.asarray(grad / sharpe_scale, dtype=float)

@@ -71,7 +71,8 @@ def _extract_run_assumptions(run: BacktestRunModel) -> dict[str, object]:
     """Extract all material backtest assumption fields for transparent comparability checks."""
     raw_assumptions = run.assumptions or {}
     spread_raw = raw_assumptions.get("spread_bps", "0")
-    delay_raw = raw_assumptions.get("execution_delay_bars", 0)
+    delay_raw = raw_assumptions.get("execution_delay_bars")
+    delay_val = int(str(delay_raw if delay_raw is not None else 0))
     ca_raw = run.corporate_actions or []
     return {
         "instrument_id": str(run.instrument_id),
@@ -87,7 +88,7 @@ def _extract_run_assumptions(run: BacktestRunModel) -> dict[str, object]:
         "slippage_bps": format_decimal(round_money(run.slippage_bps)),
         "spread_bps": format_decimal(round_money(Decimal(str(spread_raw)))),
         "volume_impact_bps": format_decimal(round_money(run.volume_impact_bps)),
-        "execution_delay_bars": int(str(delay_raw)),
+        "execution_delay_bars": delay_val,
         "max_participation_rate": format_decimal(round_money(run.max_participation_rate)),
         "execution_dataset_id": str(run.execution_dataset_id) if run.execution_dataset_id else None,
         "session_minutes_per_day": run.session_minutes_per_day,
@@ -176,6 +177,10 @@ class MultiCriteriaComparisonService:
             run = session.get(BacktestRunModel, rid)
             if run is None:
                 raise ResourceNotFoundError(f"Backtest run '{rid}' not found.")
+            if run.status != "SUCCEEDED":
+                raise DomainValidationError(
+                    f"Backtest run '{rid}' has status '{run.status}' (must be SUCCEEDED)."
+                )
             runs.append(run)
 
         ref = runs[0]

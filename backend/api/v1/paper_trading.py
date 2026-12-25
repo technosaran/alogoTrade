@@ -3,7 +3,7 @@
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Header, Query, status
 
 from backend.api.deps import AppSettings, DbSession, RequestId
 from backend.api.v1.schemas import (
@@ -22,6 +22,7 @@ from backend.core.responses import ApiResponse, build_success_response
 from backend.execution.fees import FeeScheduleService
 from backend.execution.paper_engine import BarProcessingResult, PaperTradingEngine
 from backend.execution.reconciliation import ExecutionReconciliationService, ReconciliationReport
+from backend.governance.service import PromotionGovernanceService
 from backend.market_data.calendars import MarketCalendarService
 from backend.risk.policies import RiskPolicyService
 from backend.storage.models.paper_trading import (
@@ -282,11 +283,18 @@ def process_session_market_bar(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[BarProcessingResponse]:
     """Idempotently evaluate resting orders and optional strategy signals on a market bar."""
     MarketCalendarService().seed_defaults(session)
     FeeScheduleService().seed_defaults(session)
     RiskPolicyService().seed_default_policy(session)
+    existing_sess = session.get(PaperTradingSessionModel, session_id)
+    if existing_sess is not None and existing_sess.strategy_version_id is not None:
+        PromotionGovernanceService(settings=settings).validate_reviewer_authorization(
+            required_action="DEPLOYMENT_PAUSE",
+            provided_token=x_reviewer_token,
+        )
     result = PaperTradingEngine(settings=settings).process_market_bar_event(
         session,
         paper_session_id=session_id,
@@ -312,11 +320,18 @@ def process_pending_session_bars(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[list[BarProcessingResponse]]:
     """Chronologically process all newer persisted bars for a RUNNING paper session."""
     MarketCalendarService().seed_defaults(session)
     FeeScheduleService().seed_defaults(session)
     RiskPolicyService().seed_default_policy(session)
+    existing_sess = session.get(PaperTradingSessionModel, session_id)
+    if existing_sess is not None and existing_sess.strategy_version_id is not None:
+        PromotionGovernanceService(settings=settings).validate_reviewer_authorization(
+            required_action="DEPLOYMENT_PAUSE",
+            provided_token=x_reviewer_token,
+        )
     results = PaperTradingEngine(settings=settings).process_pending_bars(
         session,
         paper_session_id=session_id,

@@ -188,7 +188,7 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 3. Recreate `.env` using credentials from your encrypted password manager and start PostgreSQL.
 4. Decrypt your latest SSD backup: `gpg --decrypt -o quant_trading.dump quant_trading_<TIMESTAMP>.dump.gpg`.
 5. Verify SHA-256 checksum matches `.sha256`, then run `.\scripts\restore_postgres.ps1 -BackupFile .\quant_trading.dump -TargetDatabase quant_trading -ContainerName pqts-postgres`.
-6. Apply any schema updates (`.\.venv\Scripts\python.exe -m alembic upgrade head`), recreate `quant_app_role`, start backend + web UI, and run `/reconciliation/{account_id}` to confirm `BALANCED`.
+6. Apply any schema updates (`.\.venv\Scripts\python.exe -m alembic upgrade head`), recreate `quant_app` (`.\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app` since `--no-privileges` restore drops non-default role ACLs), re-verify PUBLIC/TEMP revocations, start backend + web UI, and run `/reconciliation/{account_id}` to confirm `BALANCED`.
 
 ---
 
@@ -211,7 +211,7 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 1. **No Automated Broker or Real-Time Data Feed:** Free adapters are local CSV (`local_csv`) and optional delayed daily Stooq EOD (`stooq_eod`). Delayed daily data is never valid for intraday live execution.
 2. **OHLC-Only Bar Simulation Limits:** Candles lack tick sequence; partial fills estimate liquidity using `bar.volume * max_participation_rate`, and ambiguous `STOP_LIMIT` bars stay resting (`AMBIGUOUS_PATH`) rather than assuming favorable intrabar pullbacks.
 3. **Unverified Holiday Schedules & Corporate Actions:** Bundled 2026 calendars ship as `SAMPLE_DEFAULT`, and manual calendar imports remain `USER_ATTESTED`. Corporate actions are manual (`UNVERIFIED_MANUAL`).
-4. **Database Role Assumption:** PostgreSQL cluster superusers or table owners can still alter triggers (`ALTER TABLE ... DISABLE TRIGGER`); run runtime API services under non-owner `quant_app_role`.
+4. **Database Role Assumption:** PostgreSQL cluster superusers or table owners can still alter triggers (`ALTER TABLE ... DISABLE TRIGGER`); run runtime API services under non-owner `quant_app` provisioned by `scripts/provision_app_role.py` (using `grant_quant_runtime_privileges`, which sets `ALTER DEFAULT PRIVILEGES`, revokes `PUBLIC`/`TEMP` creation, and restricts immutable/evidence tables). Note that default privileges apply only to tables subsequently created by the exact migration owner role that ran `grant_quant_runtime_privileges`.
 5. **Single-Process Local Operation:** No external job scheduler or broker gateway daemon is active; bar processing (`/process-bar` / `/process-pending`) is triggered explicitly via API/UI or local scripts.
 
 ---
@@ -240,7 +240,7 @@ Keep the four verification tiers strictly distinct:
      ```
 3. **Crash / Restart Scope & Local Operational Drills:**
    - Both `test_crash_recovery_integration.py` and local workstation drills kill an active `uvicorn` OS process (`SIGKILL` / `TerminateProcess`) while PostgreSQL persists state; this proves **process-crash recovery against a durable PostgreSQL server**, NOT immunity from physical workstation power loss or OS disk-write-cache loss.
-   - Local drills also verified `quant_app_role` (`NOSUPERUSER`) + `ALTER DEFAULT PRIVILEGES`, PowerShell & Git Bash `pg_dump`/`pg_restore`, SHA-256 verification, explicit `-ConfirmOverwrite` on a scratch database, and direct `ExecutionReconciliationService` verification on restored databases.
+   - Local drills on earlier revisions verified `quant_app_role` (`NOSUPERUSER`), PowerShell & Git Bash `pg_dump`/`pg_restore`, SHA-256 verification, explicit `-ConfirmOverwrite` on a scratch database, and direct `ExecutionReconciliationService` verification on restored databases; any subsequent migration/ACL updates require re-running `provision_app_role.py` and PG CI checks.
 4. **User Actions Still Required Before Active Local Use:**
    - Create `.env` from `.env.example` with local-only credentials and `TRADING_MODE=paper` (`LIVE_TRADING_ENABLED=false`).
    - Start your active local PostgreSQL database, run `init.sql` (`UTC`), run `alembic upgrade head`, and provision `quant_app_role` + `ALTER DEFAULT PRIVILEGES`.

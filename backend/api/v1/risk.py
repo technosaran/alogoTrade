@@ -75,8 +75,14 @@ def update_active_risk_policy(
     )
     clearing_kill_switch = current.kill_switch_enabled and not body.kill_switch_enabled
     weakening_market_hours = current.enforce_market_hours and not body.enforce_market_hours
+    weakening_limits = (
+        body.max_order_notional > current.max_order_notional
+        or body.max_position_pct > current.max_position_pct
+        or body.max_daily_loss > current.max_daily_loss
+        or body.max_open_orders > current.max_open_orders
+    )
     auth_actor = "system_operator"
-    if clearing_kill_switch or (weakening_market_hours and has_live_governed):
+    if clearing_kill_switch or ((weakening_market_hours or weakening_limits) and has_live_governed):
         gov = PromotionGovernanceService(settings=settings)
         auth_actor, _ = gov.validate_reviewer_authorization(
             required_action="DEPLOYMENT_PAUSE",

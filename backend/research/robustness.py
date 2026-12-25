@@ -129,6 +129,7 @@ def _compute_deflated_sharpe_ratio(
     *,
     num_trials: int,
     periods_per_year: float = 252.0,
+    risk_free_rate: float = 0.0,
     trial_sharpe_ratios_ann: Sequence[float] | None = None,
 ) -> dict[str, object]:
     """Compute analytical Deflated Sharpe Ratio (Bailey & Lopez de Prado) conservatively."""
@@ -180,7 +181,8 @@ def _compute_deflated_sharpe_ratio(
         }
 
     mean_r = float(np.mean(returns))
-    sr_non_ann = mean_r / std
+    rf_period = ((1.0 + risk_free_rate) ** (1.0 / periods_per_year)) - 1.0
+    sr_non_ann = (mean_r - rf_period) / std
     sr_ann = sr_non_ann * math.sqrt(periods_per_year)
     skew = float(stats.skew(returns, bias=False)) if n_obs > 3 else 0.0
     # Fisher excess kurtosis -> standard kurtosis = excess + 3
@@ -878,9 +880,27 @@ class RobustnessAnalysisService:
         confidence_level: Decimal = Decimal("0.95"),
         block_size: int = 1,
         random_seed: int = 42,
+        idempotency_key: str | None = None,
         request_id: str = "bootstrap",
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
         """Compute percentile bootstrap confidence intervals with dependence diagnostics."""
+        if idempotency_key:
+            existing = session.execute(
+                select(ResearchExperimentModel).where(
+                    ResearchExperimentModel.idempotency_key == idempotency_key
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                rob_ex = session.execute(
+                    select(RobustnessResultModel).where(
+                        RobustnessResultModel.experiment_id == existing.id
+                    )
+                ).scalar_one_or_none()
+                if rob_ex is None:
+                    raise ConflictError(
+                        f"idempotency_key '{idempotency_key}' points to incomplete bootstrap run."
+                    )
+                return existing, rob_ex
         if random_seed < 0:
             raise DomainValidationError("random_seed must be non-negative (>= 0).")
         if resamples < 100 or resamples > 10_000:
@@ -1104,6 +1124,7 @@ class RobustnessAnalysisService:
             warnings_json=warnings,
             progress_completed=1,
             progress_total=1,
+            idempotency_key=idempotency_key,
             started_at=now_utc,
             completed_at=now_utc,
             created_at=now_utc,
@@ -1459,39 +1480,113 @@ class RobustnessAnalysisService:
                     else:
                         try:
                             assump = src_exp.assumptions_json or {}
+                            raw_st = assump.get("start_timestamp")
+                            raw_et = assump.get("end_timestamp")
+                            opt_st = (
+                                datetime.fromisoformat(str(raw_st).replace("Z", "+00:00"))
+                                if raw_st
+                                else None
+                            )
+                            opt_et = (
+                                datetime.fromisoformat(str(raw_et).replace("Z", "+00:00"))
+                                if raw_et
+                                else None
+                            )
+                            raw_rc = assump.get("risk_config")
+                            opt_rc: BacktestRiskConfig | None = None
+                            if isinstance(raw_rc, dict) and raw_rc:
+                                opt_rc = BacktestRiskConfig(
+                                    max_position_pct=Decimal(
+                                        str(raw_rc.get("max_position_pct", "0.95"))
+                                    ),
+                                    max_order_notional=Decimal(
+                                        str(raw_rc.get("max_order_notional", "10000000.00"))
+                                    ),
+                                    max_daily_loss=Decimal(
+                                        str(raw_rc.get("max_daily_loss", "10000000.00"))
+                                    ),
+                                    max_drawdown_pct=Decimal(
+                                        str(raw_rc.get("max_drawdown_pct", "0.95"))
+                                    ),
+                                )
                             sim_ctx = load_simulation_context(
                                 session,
                                 dataset_id=src_exp.dataset_id,
+                                start_timestamp=opt_st,
+                                end_timestamp=opt_et,
                                 gap_policy=str(assump.get("gap_policy", "REJECT_INCOMPLETE")),
                                 fee_schedule_code=str(assump.get("fee_schedule_id"))
                                 if assump.get("fee_schedule_id")
                                 else None,
                             )
-                            # Evaluate strictly on IS bars (never touch holdout OOS bars)
-                            is_bars = sim_ctx.bars[: min(len(sim_ctx.bars), is_bar_count)]
-                            if len(is_bars) >= 21:
+                            # Evaluate train & val separately across purge_bars (matches optimizer)
+                            wu_b = int(str(cfg.get("warmup_bars", 0)))
+                            tr_slice = sim_ctx.bars[: min(len(sim_ctx.bars), tr_b)]
+                            val_start_idx = tr_b + pg_b
+                            val_end_idx = min(len(sim_ctx.bars), tr_b + pg_b + va_b)
+                            val_ctx_start = max(0, val_start_idx - wu_b)
+                            val_slice = sim_ctx.bars[val_ctx_start:val_end_idx]
+                            init_cap = Decimal(str(assump.get("initial_capital", "100000.00")))
+                            slip = Decimal(str(assump.get("slippage_bps", "5")))
+                            vol_imp = Decimal(str(assump.get("volume_impact_bps", "0")))
+                            sprd = Decimal(str(assump.get("spread_bps", "0")))
+                            delay_b = int(str(assump.get("execution_delay_bars", 0) or 0))
+                            part_rate = Decimal(str(assump.get("max_participation_rate", "0.10")))
+                            if len(tr_slice) >= 5 and (val_end_idx - val_start_idx) >= 3:
                                 mat_rows: list[list[float]] = []
                                 for t in completed_trials:
-                                    sim_t = self._engine.simulate_in_memory(
+                                    sim_tr = self._engine.simulate_in_memory(
                                         spec=sim_ctx.spec,
                                         timeframe=sim_ctx.timeframe,
-                                        bars=is_bars,
+                                        bars=tr_slice,
                                         fee_schedule=sim_ctx.fee_schedule,
                                         session_minutes=sim_ctx.session_minutes,
                                         strategy_id=src_exp.strategy_id,
                                         strategy_params=dict(t.params_json),
-                                        initial_capital=Decimal("100000.00"),
-                                        slippage_bps=Decimal(str(assump.get("slippage_bps", "5"))),
+                                        initial_capital=init_cap,
+                                        slippage_bps=slip,
+                                        volume_impact_bps=vol_imp,
+                                        spread_bps=sprd,
+                                        execution_delay_bars=delay_b,
+                                        max_participation_rate=part_rate,
+                                        risk_config=opt_rc,
                                         gap_policy=sim_ctx.gap_policy,
+                                        corporate_actions=sim_ctx.corporate_actions,
+                                        eval_start_bar_index=0,
+                                    )
+                                    sim_val = self._engine.simulate_in_memory(
+                                        spec=sim_ctx.spec,
+                                        timeframe=sim_ctx.timeframe,
+                                        bars=val_slice,
+                                        fee_schedule=sim_ctx.fee_schedule,
+                                        session_minutes=sim_ctx.session_minutes,
+                                        strategy_id=src_exp.strategy_id,
+                                        strategy_params=dict(t.params_json),
+                                        initial_capital=init_cap,
+                                        slippage_bps=slip,
+                                        volume_impact_bps=vol_imp,
+                                        spread_bps=sprd,
+                                        execution_delay_bars=delay_b,
+                                        max_participation_rate=part_rate,
+                                        risk_config=opt_rc,
+                                        gap_policy=sim_ctx.gap_policy,
+                                        corporate_actions=sim_ctx.corporate_actions,
+                                        eval_start_bar_index=val_start_idx - val_ctx_start,
                                     )
                                     t_rets: list[float] = []
-                                    pts = sim_t.equity_points
-                                    for b_idx in range(1, len(pts)):
-                                        p_eq = float(pts[b_idx - 1].equity)
-                                        c_eq = float(pts[b_idx].equity)
-                                        t_rets.append((c_eq - p_eq) / p_eq if p_eq > 0.0 else 0.0)
+                                    for seg_pts in (sim_tr.equity_points, sim_val.equity_points):
+                                        for b_idx in range(1, len(seg_pts)):
+                                            p_eq = float(seg_pts[b_idx - 1].equity)
+                                            c_eq = float(seg_pts[b_idx].equity)
+                                            t_rets.append(
+                                                (c_eq - p_eq) / p_eq if p_eq > 0.0 else 0.0
+                                            )
                                     mat_rows.append(t_rets)
-                                if mat_rows and len({len(r) for r in mat_rows}) == 1:
+                                if (
+                                    mat_rows
+                                    and len({len(r) for r in mat_rows}) == 1
+                                    and len(mat_rows[0]) >= MIN_PBO_OBSERVATIONS
+                                ):
                                     pbo_matrix = np.asarray(mat_rows, dtype=float)
                         except DomainValidationError as exc:
                             pbo_skip_reason = f"CSCV IS trial matrix unavailable: {exc}"
@@ -1560,10 +1655,12 @@ class RobustnessAnalysisService:
                 "expected_max_null_sharpe": "Unavailable",
             }
         else:
+            dsr_rf = float(loaded_run.risk_free_rate) if loaded_run is not None else 0.0
             dsr_report = _compute_deflated_sharpe_ratio(
                 returns_arr,
                 num_trials=effective_trials,
                 periods_per_year=periods_per_year,
+                risk_free_rate=dsr_rf,
                 trial_sharpe_ratios_ann=trials_sharpes or None,
             )
         if dsr_report.get("status") == "Unavailable":
@@ -1637,6 +1734,9 @@ class RobustnessAnalysisService:
         assumptions: dict[str, object] = {
             "min_dsr_observations": MIN_DSR_OBSERVATIONS,
             "periods_per_year": periods_per_year,
+            "risk_free_rate": format_decimal(round_money(loaded_run.risk_free_rate))
+            if loaded_run is not None
+            else "0",
             "annualization_basis": annualization_basis,
             "effective_trials_tested": effective_trials,
             "multiple_testing_awareness": f"Evaluated against {effective_trials} trial(s).",
