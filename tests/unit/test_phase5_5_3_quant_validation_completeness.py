@@ -432,3 +432,166 @@ def test_phase553_rejects_fabricated_mc_bs_pbo_and_skipped_portfolio(
     assert p_sp_res.current_state == "RESEARCH_REJECTED"
     sp_blk = rep_sp.get("blockers")
     assert isinstance(sp_blk, list) and any("machine verifier" in str(b) for b in sp_blk)
+
+
+def test_phase553_state_machine_distinctions_and_eligibility_failures(
+    p553_db: tuple[sessionmaker[Session], Session],
+) -> None:
+    """Verify DRAFT/NOT_EVALUATED vs RESEARCH_REJECTED/BLOCKED vs ELIGIBLE vs PAPER_REJECTED."""
+    _, sess = p553_db
+    token = "super-secret-p553-token"
+    settings = Settings(
+        _env_file=None,
+        TRADING_MODE="paper",
+        LIVE_TRADING_ENABLED=False,
+        PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
+        PROMOTION_REVIEWER_TOKEN=token,
+        PROMOTION_REVIEWER_ROLES={"saran": ["PORTFOLIO_MANAGER"]},
+    )
+    _, bt1, bt2 = _seed_market_and_backtests(sess, settings)
+    gov = PromotionGovernanceService(settings=settings)
+    acct = PortfolioAccountingService().create_account(
+        sess, name="P553StateAcct", base_currency="INR", initial_cash=Decimal("100000.00")
+    )
+    sess.commit()
+
+    # 1. Not evaluated / not yet eligible -> DRAFT + NOT_EVALUATED; approval rejected
+    sv_unval, promo_unval = gov.create_strategy_version(
+        sess, backtest_run_id=bt1.id, created_by="saran"
+    )
+    assert promo_unval.current_state == "DRAFT"
+    assert promo_unval.eligibility_status == "NOT_EVALUATED"
+    with pytest.raises(ConflictError):
+        gov.review_promotion(
+            sess,
+            promo_unval.id,
+            decision="APPROVED",
+            provided_token=token,
+            account_id=acct.id,
+            starting_paper_capital=Decimal("50000.00"),
+        )
+
+    # 2. Failed independent validation -> RESEARCH_REJECTED + BLOCKED
+    sv_fv, promo_fv = gov.create_strategy_version(sess, backtest_run_id=bt1.id, created_by="saran")
+    ref_val = gov.run_independent_validation(sess, sv_unval.id)
+    bad_val = type(ref_val)(
+        strategy_version_id=sv_fv.id,
+        strategy_id=sv_fv.strategy_id,
+        version_number=sv_fv.version_number,
+        config_hash_sha256=sv_fv.config_hash_sha256,
+        backtest_run_id=bt1.id,
+        dataset_id=sv_fv.dataset_id,
+        dataset_checksum_sha256=sv_fv.dataset_checksum_sha256,
+        quant_engine_version=bt1.engine_version,
+        reference_validation_version=ref_val.reference_validation_version,
+        test_suite_id=ref_val.test_suite_id,
+        tolerance_profile_json=dict(ref_val.tolerance_profile_json),
+        validation_status="FAILED",
+        failed_check_count=1,
+        total_check_count=ref_val.total_check_count,
+        results_summary_json=dict(ref_val.results_summary_json),
+        failure_reason="Injected independent verification failure",
+        validated_by=MACHINE_VALIDATOR_IDENTITY,
+        validation_timestamp=datetime.now(UTC),
+    )
+    sess.add(bad_val)
+    sess.flush()
+    p_failed_val, rep_fv = gov.evaluate_eligibility(
+        sess,
+        promo_fv.id,
+        policy=EligibilityPolicyConfig(
+            require_walk_forward=False, require_verified_calendar=False, min_trades_count=1
+        ),
+    )
+    assert p_failed_val.current_state == "RESEARCH_REJECTED"
+    assert p_failed_val.eligibility_status == "BLOCKED"
+    fv_blk = rep_fv.get("blockers")
+    assert isinstance(fv_blk, list) and any(
+        "independent_validation_status" in str(b) for b in fv_blk
+    )
+
+    # 3. Missing portfolio evidence when require_portfolio_research=True -> RESEARCH_REJECTED
+    p_no_port, rep_np = gov.evaluate_eligibility(
+        sess,
+        promo_unval.id,
+        policy=EligibilityPolicyConfig(
+            require_walk_forward=False,
+            require_verified_calendar=False,
+            require_portfolio_research=True,
+            min_trades_count=1,
+        ),
+    )
+    assert p_no_port.current_state == "RESEARCH_REJECTED"
+    assert p_no_port.eligibility_status == "BLOCKED"
+    np_blk = rep_np.get("blockers")
+    assert isinstance(np_blk, list) and any("portfolio" in str(b).lower() for b in np_blk)
+
+    # 4. Insufficient sample size -> RESEARCH_REJECTED + [sample_size] blocker
+    p_small_sample, rep_ss = gov.evaluate_eligibility(
+        sess,
+        promo_unval.id,
+        policy=EligibilityPolicyConfig(
+            require_walk_forward=False,
+            require_verified_calendar=False,
+            min_sample_bars=500,
+            min_trades_count=1,
+        ),
+    )
+    assert p_small_sample.current_state == "RESEARCH_REJECTED"
+    assert p_small_sample.eligibility_status == "BLOCKED"
+    ss_blk = rep_ss.get("blockers")
+    assert isinstance(ss_blk, list) and any("[sample_size]" in str(b) for b in ss_blk)
+
+    # 5. Ordinary eligibility failure (tight Sharpe floor) -> RESEARCH_REJECTED + BLOCKED
+    p_ord_fail, rep_of = gov.evaluate_eligibility(
+        sess,
+        promo_unval.id,
+        policy=EligibilityPolicyConfig(
+            require_walk_forward=False,
+            require_verified_calendar=False,
+            min_sample_bars=50,
+            min_sharpe_ratio=Decimal("25.0"),
+            min_trades_count=1,
+        ),
+    )
+    assert p_ord_fail.current_state == "RESEARCH_REJECTED"
+    assert p_ord_fail.eligibility_status == "BLOCKED"
+    of_blk = rep_of.get("blockers")
+    assert isinstance(of_blk, list) and any("sharpe" in str(b).lower() for b in of_blk)
+
+    # 6. Re-evaluate under valid policy -> ELIGIBLE_FOR_REVIEW; human reject -> PAPER_REJECTED
+    p_elig, _ = gov.evaluate_eligibility(
+        sess,
+        promo_unval.id,
+        policy=EligibilityPolicyConfig(
+            require_walk_forward=False,
+            require_verified_calendar=False,
+            min_sample_bars=50,
+            min_trades_count=1,
+        ),
+    )
+    assert p_elig.current_state == "ELIGIBLE_FOR_REVIEW"
+    assert p_elig.eligibility_status in {"ELIGIBLE", "REVIEW_REQUIRED"}
+
+    sv_hr, promo_hr = gov.create_strategy_version(sess, backtest_run_id=bt2.id, created_by="saran")
+    assert gov.run_independent_validation(sess, sv_hr.id).validation_status == "PASSED"
+    gov.evaluate_eligibility(
+        sess,
+        promo_hr.id,
+        policy=EligibilityPolicyConfig(
+            require_walk_forward=False,
+            require_verified_calendar=False,
+            min_sample_bars=50,
+            min_trades_count=1,
+        ),
+    )
+    promo_human_rej, snap_rej = gov.review_promotion(
+        sess,
+        promo_hr.id,
+        decision="REJECTED",
+        provided_token=token,
+        rejection_reason="Human reviewer rejected excessive turnover.",
+    )
+    assert snap_rej is None
+    assert promo_human_rej.current_state == "PAPER_REJECTED"
+    assert promo_human_rej.current_state != p_ord_fail.current_state

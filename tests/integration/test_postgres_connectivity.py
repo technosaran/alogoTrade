@@ -376,6 +376,8 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     backtest_run_id=bt_run.id,
                     created_by="pg-researcher",
                 )
+                assert pg_promo_unlinked.current_state == "DRAFT"
+                assert pg_promo_unlinked.eligibility_status == "NOT_EVALUATED"
                 assert (
                     gov_svc.run_independent_validation(
                         pg_gov_sess, pg_sv_unlinked.id
@@ -396,10 +398,21 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     ),
                     actor="pg-researcher",
                 )
-                assert pg_promo_blocked.current_state == "NOT_ELIGIBLE"
+                assert pg_promo_blocked.current_state == "RESEARCH_REJECTED"
+                assert pg_promo_blocked.eligibility_status == "BLOCKED"
                 blocked_list = pg_blocked_rep.get("blockers", [])
                 assert isinstance(blocked_list, list)
                 assert any("portfolio" in str(b).lower() for b in blocked_list)
+                with pytest.raises(_GovConflict):
+                    gov_svc.review_promotion(
+                        pg_gov_sess,
+                        pg_promo_blocked.id,
+                        decision="APPROVED",
+                        reviewer_role="PORTFOLIO_MANAGER",
+                        provided_token="pg-local-secret-token",
+                        account_id=acct_id,
+                        starting_paper_capital=Decimal("50000.00"),
+                    )
                 pg_promo_eval, pg_rep = gov_svc.evaluate_eligibility(
                     pg_gov_sess,
                     pg_promo.id,
@@ -414,6 +427,7 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     actor="pg-researcher",
                 )
                 assert pg_promo_eval.current_state == "ELIGIBLE_FOR_REVIEW", pg_rep.get("blockers")
+                assert pg_promo_eval.eligibility_status in {"ELIGIBLE", "REVIEW_REQUIRED"}
 
                 # Prepare a second competing StrategyVersion targeting same strategy/account/inst
                 pg_sv_race, pg_promo_race = gov_svc.create_strategy_version(

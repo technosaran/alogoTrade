@@ -1775,10 +1775,23 @@ class IndependentValidationService:
             return False, "Portfolio covariance matrix is not PSD."
         if not bool(np.allclose(np.diag(corr_mat), 1.0, atol=1e-4)):
             return False, "Portfolio correlation diagonal != 1.0."
+        if (
+            not bool(np.allclose(corr_mat, corr_mat.T, atol=1e-6))
+            or float(np.min(corr_mat)) < -1.0001
+            or float(np.max(corr_mat)) > 1.0001
+        ):
+            return False, "Portfolio correlation matrix violates symmetry or [-1, 1] bounds."
         if abs(float(np.sum(rc_vec)) - 100.0) > 0.05:
             return False, "Portfolio risk contributions do not sum to 100%."
 
         p_vol = math.sqrt(max(0.0, float(w_vec @ cov_mat @ w_vec)))
+        if p_vol > 1e-12:
+            rc_abs_ref = w_vec * ((cov_mat @ w_vec) / p_vol)
+            rc_denom_ref = float(np.sum(rc_abs_ref))
+            if rc_denom_ref > 1e-12:
+                rc_pct_ref = (rc_abs_ref / rc_denom_ref) * 100.0
+                if not bool(np.allclose(rc_vec, rc_pct_ref, atol=0.1)):
+                    return False, "Portfolio risk contributions mismatch independent calculation."
         prod_p_vol = _opt_float(
             (pr_run.in_sample_metrics_json or {}).get("annualized_volatility_pct")
         )
