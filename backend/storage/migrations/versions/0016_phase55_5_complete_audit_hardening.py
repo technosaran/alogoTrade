@@ -1505,7 +1505,13 @@ def upgrade() -> None:
         AS $$
         DECLARE
             cur_xid xid8 := pg_catalog.pg_current_xact_id();
-            pid text := NEW.payload->>'promotion_id';
+            pid text := COALESCE(
+                NEW.payload->>'promotion_id',
+                CASE
+                    WHEN NEW.entity_type = 'strategy_promotion' THEN NEW.entity_id
+                    ELSE NULL
+                END
+            );
             fstate text := NEW.payload->>'from_state';
             tstate text := NEW.payload->>'to_state';
             has_promo_tx boolean := false;

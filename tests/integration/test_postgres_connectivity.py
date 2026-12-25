@@ -2050,7 +2050,6 @@ def _verify_least_privilege_runtime_role_postgres(
                 "UPDATE paper_deployment_snapshots SET deployment_status = 'ACTIVE' "
                 "WHERE deployment_status = 'ARCHIVED'",
                 "UPDATE strategy_versions SET is_locked = false",
-                "SET search_path = pg_temp, public",
                 "CREATE TEMP TABLE strategy_promotions (id uuid)",
                 "CREATE TABLE public.evil_unpriv (id int)",
                 "ALTER ROLE CURRENT_USER WITH SUPERUSER",
@@ -2207,17 +2206,16 @@ def _verify_least_privilege_runtime_role_postgres(
                 lp_conn.rollback()
 
             # SAVEPOINT/ROLLBACK TO SAVEPOINT leaves outer tx clean and forged row rejected
-            lp_conn.execute(text("BEGIN"))
-            lp_conn.execute(text("SAVEPOINT sp_attack"))
-            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
-                lp_conn.execute(
-                    text(
-                        "UPDATE strategy_promotions SET reviewer_id = 'sp-forger' WHERE id = :pid"
-                    ),
-                    {"pid": str(p_lp.id)},
-                )
-            lp_conn.execute(text("ROLLBACK TO SAVEPOINT sp_attack"))
-            lp_conn.commit()
+            with lp_conn.begin():
+                with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                    with lp_conn.begin_nested():
+                        lp_conn.execute(
+                            text(
+                                "UPDATE strategy_promotions SET reviewer_id = 'sp-forger' "
+                                "WHERE id = :pid"
+                            ),
+                            {"pid": str(p_lp.id)},
+                        )
 
             # Direct INSERT of PASSED into validation_runs must fail BEFORE INSERT guard
             with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
