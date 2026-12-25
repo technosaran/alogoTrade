@@ -3,19 +3,21 @@
 ISOLATION GUARANTEE:
 This module intentionally imports ZERO calculation functions from `backend.backtesting.*`
 or `backend.research.*`. All metric, return, drawdown, risk-adjusted ratio, reconciliation,
-trade ledger, walk-forward, robustness (MC/bootstrap/DSR/PBO), and portfolio checks are
-implemented via independent stdlib + NumPy/SciPy formulas and hand-calculated reference fixtures.
+trade ledger, walk-forward, Monte Carlo, Bootstrap, DSR, CSCV PBO, and portfolio checks are
+independently recomputed via isolated stdlib + NumPy/SciPy math and golden reference fixtures.
 """
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import hashlib
+import itertools
 import json
 import math
 import statistics
 import uuid
 
 import numpy as np
+from scipy import stats
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -23,7 +25,9 @@ from backend.core.exceptions import ConflictError, DomainValidationError, Resour
 from backend.core.money import ZERO, format_decimal
 from backend.monitoring.audit import AuditService
 from backend.storage.models.governance import StrategyVersionModel, ValidationRunModel
+from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.phase5_research import (
+    OptimizationTrialModel,
     PortfolioResearchRunModel,
     ResearchExperimentModel,
     RobustnessResultModel,
@@ -33,12 +37,15 @@ from backend.storage.models.research import (
     BacktestEquityPointModel,
     BacktestRunModel,
     BacktestTradeModel,
+    HistoricalDatasetBarModel,
     HistoricalDatasetModel,
 )
 
-REFERENCE_VALIDATION_VERSION = "phase54-ref-2.0.0"
+REFERENCE_VALIDATION_VERSION = "phase54-ref-2.1.0"
 TEST_SUITE_ID = "phase54_independent_reference_suite"
 APPROVED_TOLERANCE_PROFILE_ID = "phase54-strict-v1"
+MACHINE_VALIDATOR_IDENTITY = "system:independent_verifier"
+
 APPROVED_TOLERANCE_PROFILE: dict[str, object] = {
     "profile_id": APPROVED_TOLERANCE_PROFILE_ID,
     "money_abs_tol": "0.01",
@@ -114,6 +121,64 @@ def _norm_cdf_erf(z: float) -> float:
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
+def _indep_lag1_autocorr(vals: list[float]) -> float | None:
+    if len(vals) < 10:
+        return None
+    arr = np.asarray(vals, dtype=np.float64)
+    x0 = arr[:-1]
+    x1 = arr[1:]
+    if float(np.std(x0, ddof=1)) <= 1e-12 or float(np.std(x1, ddof=1)) <= 1e-12:
+        return None
+    corr = float(np.corrcoef(x0, x1)[0, 1])
+    return corr if math.isfinite(corr) else None
+
+
+def _indep_resample_matrix(
+    arr: np.ndarray,
+    *,
+    num_draws: int,
+    block_size: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Independent IID or circular block resampling using NumPy Generator."""
+    n = len(arr)
+    if block_size <= 1:
+        idx = rng.integers(0, n, size=(num_draws, n))
+        return arr[idx]
+    if block_size > n:
+        raise ValueError(f"block_size ({block_size}) exceeds sample length ({n}).")
+    num_blocks = math.ceil(n / block_size)
+    starts = rng.integers(0, n, size=(num_draws, num_blocks))
+    offsets = np.arange(block_size)
+    indices = (starts[:, :, None] + offsets[None, None, :]) % n
+    return arr[indices.reshape(num_draws, num_blocks * block_size)[:, :n]]
+
+
+def _indep_path_stats(
+    paths: np.ndarray, initial_capital: float, ruin_floor: float
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Independent terminal return %, max drawdown %, and ruin fraction."""
+    init_col = np.full((paths.shape[0], 1), initial_capital, dtype=np.float64)
+    full = np.concatenate([init_col, paths], axis=1)
+    peaks = np.maximum.accumulate(full, axis=1)
+    dds = np.where(peaks > 0.0, (peaks - full) / peaks, 1.0)
+    max_dd_pct = np.max(dds, axis=1) * 100.0
+    ret_pct = ((full[:, -1] - initial_capital) / initial_capital) * 100.0
+    ruin_prob = float(np.mean(np.any(full <= ruin_floor, axis=1)))
+    return ret_pct, max_dd_pct, ruin_prob
+
+
+def _indep_quantiles(arr: np.ndarray) -> dict[str, float]:
+    return {
+        "p05": float(np.percentile(arr, 5)),
+        "p25": float(np.percentile(arr, 25)),
+        "p50": float(np.percentile(arr, 50)),
+        "p75": float(np.percentile(arr, 75)),
+        "p95": float(np.percentile(arr, 95)),
+        "mean": float(np.mean(arr)),
+    }
+
+
 def validate_approved_tolerance_profile(profile: object) -> tuple[bool, str]:
     """Ensure persisted tolerance profile matches the approved server-side bounds."""
     if not isinstance(profile, dict):
@@ -143,7 +208,11 @@ def _expected_dependency_fingerprints(
     version: StrategyVersionModel,
     backtest: BacktestRunModel,
     dataset: HistoricalDatasetModel,
+    portfolio_experiment_id: uuid.UUID | None = None,
 ) -> dict[str, object]:
+    raw_port = portfolio_experiment_id or (version.risk_config_json or {}).get(
+        "portfolio_experiment_id"
+    )
     return {
         "strategy_id": version.strategy_id,
         "strategy_source_ref": version.strategy_source_ref,
@@ -182,6 +251,7 @@ def _expected_dependency_fingerprints(
             if version.sensitivity_experiment_id is not None
             else None
         ),
+        "portfolio_experiment_id": str(raw_port) if raw_port else None,
     }
 
 
@@ -193,6 +263,7 @@ def verify_persisted_validation_evidence(
     dataset: HistoricalDatasetModel,
     now_utc: datetime,
     max_age_hours: int,
+    require_portfolio_research: bool = False,
 ) -> list[str]:
     """Fail-closed inspection of persisted ValidationRunModel identity, summary, and checks."""
     reasons: list[str] = []
@@ -201,6 +272,11 @@ def verify_persisted_validation_evidence(
 
     if val_run.validation_status != "PASSED":
         reasons.append(f"Validation status is '{val_run.validation_status}' (must be PASSED).")
+    if val_run.validated_by != MACHINE_VALIDATOR_IDENTITY:
+        reasons.append(
+            f"ValidationRun validated_by='{val_run.validated_by}' is not the trusted "
+            f"machine verifier '{MACHINE_VALIDATOR_IDENTITY}'."
+        )
     if val_run.strategy_version_id != version.id:
         reasons.append("ValidationRun belongs to a different strategy_version_id.")
     if (
@@ -236,6 +312,12 @@ def verify_persisted_validation_evidence(
     if not tol_ok:
         reasons.append(tol_msg)
 
+    raw_linked_port = (version.risk_config_json or {}).get("portfolio_experiment_id")
+    if require_portfolio_research and not raw_linked_port:
+        reasons.append(
+            "Portfolio research is required by policy but no portfolio_experiment_id is linked."
+        )
+
     summary = val_run.results_summary_json
     if not isinstance(summary, dict):
         reasons.append("Persisted results_summary is malformed.")
@@ -246,6 +328,14 @@ def verify_persisted_validation_evidence(
             reasons.append("results_summary test_suite_id mismatch.")
         if summary.get("tolerance_profile_id") != APPROVED_TOLERANCE_PROFILE_ID:
             reasons.append("results_summary tolerance_profile_id mismatch.")
+
+        exec_ctx = summary.get("execution_context")
+        if (
+            not isinstance(exec_ctx, dict)
+            or exec_ctx.get("execution_mode") != "MACHINE_AUTOMATED_REFERENCE_VERIFIER"
+            or exec_ctx.get("isolation_mode") != "ZERO_PRODUCTION_QUANT_IMPORTS"
+        ):
+            reasons.append("Validation execution_context missing or non-machine execution mode.")
 
         dep_fp = summary.get("dependency_fingerprints")
         expected_fp = _expected_dependency_fingerprints(version, backtest, dataset)
@@ -292,6 +382,8 @@ def verify_persisted_validation_evidence(
                     required_checks.append("bootstrap_verification")
                 if version.overfitting_experiment_id is not None:
                     required_checks.append("overfitting_dsr_pbo_verification")
+                if require_portfolio_research or raw_linked_port is not None:
+                    required_checks.append("portfolio_math_verification")
                 missing_req = [rk for rk in required_checks if rk not in parsed_checks]
                 failed_req = [rk for rk in required_checks if parsed_checks.get(rk) is False]
                 if missing_req:
@@ -360,16 +452,15 @@ def _run_internal_reference_fixtures() -> tuple[bool, str]:
         return False, f"Fixture2 Sortino failed: {sortino_ref}"
 
     # Fixture 3: Hand-calculated 2-asset covariance, correlation, volatility & risk contributions
-    mat = np.array([[0.01, -0.01], [-0.01, 0.01], [0.02, -0.02], [-0.02, 0.02]], dtype=float)
-    w = np.array([0.5, 0.5], dtype=float)
+    mat = np.array([[0.01, -0.01], [-0.01, 0.01], [0.02, -0.02], [-0.02, 0.02]], dtype=np.float64)
+    w = np.array([0.5, 0.5], dtype=np.float64)
     centered = mat - np.mean(mat, axis=0, keepdims=True)
     cov_2 = ((centered.T @ centered) / float(len(mat) - 1)) * 252.0
     eigs_2, vecs_2 = np.linalg.eigh(0.5 * (cov_2 + cov_2.T))
     cov_psd = (vecs_2 * np.maximum(eigs_2, 0.0)) @ vecs_2.T
-    port_var_zero = float(w @ cov_psd @ w)
-    if port_var_zero > 1e-12:
-        return False, f"Fixture3 perfectly negatively correlated hedges failed: {port_var_zero}"
-    mat_pos = np.array([[0.01, 0.00], [0.02, 0.03], [-0.01, 0.01], [0.00, 0.02]], dtype=float)
+    if float(w @ cov_psd @ w) > 1e-12:
+        return False, "Fixture3 negative-correlation hedge calibration failed."
+    mat_pos = np.array([[0.01, 0.00], [0.02, 0.03], [-0.01, 0.01], [0.00, 0.02]], dtype=np.float64)
     c_pos = mat_pos - np.mean(mat_pos, axis=0, keepdims=True)
     cov_pos = ((c_pos.T @ c_pos) / float(len(mat_pos) - 1)) * 252.0
     p_vol = math.sqrt(float(w @ cov_pos @ w))
@@ -377,11 +468,76 @@ def _run_internal_reference_fixtures() -> tuple[bool, str]:
     if abs(float(np.sum(rc_pct)) - 100.0) > 1e-6:
         return False, f"Fixture3 risk contribution sum != 100%: {np.sum(rc_pct)}"
 
-    # Fixture 4: Normal CDF & zero-variance CSCV exclusion logic
+    # Fixture 4: Seeded circular resampling, normal CDF & CSCV zero-variance calibration
+    src_blk = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    rng_fix = np.random.default_rng(7)
+    samp_blk = _indep_resample_matrix(src_blk, num_draws=4, block_size=2, rng=rng_fix)
+    if samp_blk.shape != (4, 4) or not np.all(np.isin(samp_blk, src_blk)):
+        return False, "Fixture4 circular block resampling calibration failed."
     if abs(_norm_cdf_erf(0.0) - 0.5) > 1e-12 or abs(_norm_cdf_erf(1.95996398454) - 0.975) > 1e-9:
         return False, "Fixture4 erf normal CDF calibration failed."
 
     return True, "All 4 independent hand-calculated reference fixtures passed."
+
+
+def _recompute_cscv_pbo_independent(
+    mat: np.ndarray, *, num_partitions: int | None, std_tol: float
+) -> dict[str, object]:
+    """Independent CSCV PBO reference implementation enforcing IS/OOS non-zero std."""
+    n_trials, n_obs = mat.shape
+    if n_trials < 2 or n_obs < 20:
+        return {"status": "Unavailable", "pbo": "Unavailable"}
+    s_parts = (
+        num_partitions
+        if num_partitions is not None
+        else (8 if n_obs >= 48 else (6 if n_obs >= 30 else 4))
+    )
+    if s_parts < 4 or s_parts % 2 != 0 or (n_obs // s_parts) < 4:
+        return {"status": "Unavailable", "pbo": "Unavailable"}
+    rem = n_obs % s_parts
+    eff = mat[:, rem:]
+    blen = eff.shape[1] // s_parts
+    blocks = [eff[:, b * blen : (b + 1) * blen] for b in range(s_parts)]
+    omegas: list[float] = []
+    logits: list[float] = []
+    excluded_trials: set[int] = set()
+
+    for is_idx in itertools.combinations(range(s_parts), s_parts // 2):
+        is_set = set(is_idx)
+        oos_idx = [k for k in range(s_parts) if k not in is_set]
+        is_m = np.concatenate([blocks[k] for k in is_idx], axis=1)
+        oos_m = np.concatenate([blocks[k] for k in oos_idx], axis=1)
+        is_sd = np.std(is_m, axis=1, ddof=1)
+        oos_sd = np.std(oos_m, axis=1, ddof=1)
+        elig: list[int] = []
+        for t in range(n_trials):
+            if float(is_sd[t]) > std_tol and float(oos_sd[t]) > std_tol:
+                elig.append(t)
+            else:
+                excluded_trials.add(t)
+        if len(elig) < 2:
+            return {
+                "status": "Unavailable",
+                "pbo": "Unavailable",
+                "excluded_trials_count": len(excluded_trials),
+            }
+        sr_is = np.asarray([float(np.mean(is_m[t]) / is_sd[t]) for t in elig], dtype=np.float64)
+        sr_oos = np.asarray([float(np.mean(oos_m[t]) / oos_sd[t]) for t in elig], dtype=np.float64)
+        winner_pos = int(np.argmax(sr_is))
+        ranks_oos = stats.rankdata(sr_oos, method="average")
+        omega_c = float(ranks_oos[winner_pos]) / float(len(elig) + 1)
+        omegas.append(omega_c)
+        logits.append(math.log(omega_c / (1.0 - omega_c)))
+
+    return {
+        "status": "COMPUTED",
+        "pbo": float(np.mean(np.asarray(omegas, dtype=np.float64) <= 0.5)),
+        "partitions_s": s_parts,
+        "cscv_combinations": len(omegas),
+        "excluded_trials_count": len(excluded_trials),
+        "median_oos_relative_rank": float(np.median(np.asarray(omegas, dtype=np.float64))),
+        "median_logit": float(np.median(np.asarray(logits, dtype=np.float64))),
+    }
 
 
 class IndependentValidationService:
@@ -395,7 +551,8 @@ class IndependentValidationService:
         session: Session,
         strategy_version_id: uuid.UUID,
         *,
-        actor: str = "validation_runner",
+        authenticated_trigger: str | None = None,
+        untrusted_client_actor_claim: str | None = None,
         portfolio_experiment_id: uuid.UUID | None = None,
         idempotency_key: str | None = None,
         request_id: str = "independent-validation",
@@ -418,8 +575,31 @@ class IndependentValidationService:
         if backtest is None or dataset is None:
             raise ResourceNotFoundError("Linked backtest or dataset not found.")
 
+        eff_port_id = portfolio_experiment_id
+        if eff_port_id is None:
+            raw_pid = (sv.risk_config_json or {}).get("portfolio_experiment_id")
+            if raw_pid:
+                eff_port_id = uuid.UUID(str(raw_pid))
+
         now_utc = datetime.now(UTC)
-        dep_fingerprints = _expected_dependency_fingerprints(sv, backtest, dataset)
+        dep_fingerprints = _expected_dependency_fingerprints(
+            sv, backtest, dataset, portfolio_experiment_id=eff_port_id
+        )
+        exec_context: dict[str, object] = {
+            "execution_mode": "MACHINE_AUTOMATED_REFERENCE_VERIFIER",
+            "verifier_service": "IndependentValidationService",
+            "reference_validation_version": REFERENCE_VALIDATION_VERSION,
+            "test_suite_id": TEST_SUITE_ID,
+            "tolerance_profile_id": APPROVED_TOLERANCE_PROFILE_ID,
+            "trigger_authenticated": bool(authenticated_trigger),
+            "authenticated_trigger_identity": authenticated_trigger,
+            "untrusted_client_actor_claim": (
+                untrusted_client_actor_claim.strip() if untrusted_client_actor_claim else None
+            ),
+            "isolation_mode": "ZERO_PRODUCTION_QUANT_IMPORTS",
+            "request_id": request_id,
+        }
+
         val_run = ValidationRunModel(
             strategy_version_id=sv.id,
             strategy_id=sv.strategy_id,
@@ -435,8 +615,8 @@ class IndependentValidationService:
             validation_status="PENDING",
             failed_check_count=0,
             total_check_count=0,
-            results_summary_json={},
-            validated_by=actor.strip() or "validation_runner",
+            results_summary_json={"execution_context": exec_context},
+            validated_by=MACHINE_VALIDATOR_IDENTITY,
             validation_timestamp=now_utc,
             idempotency_key=idempotency_key,
             created_at=now_utc,
@@ -472,7 +652,7 @@ class IndependentValidationService:
             else "StrategyVersion dependencies drifted from linked BacktestRun/Dataset.",
         )
 
-        # 2. Config fingerprint integrity recomputed directly from persisted StrategyVersion fields
+        # 2. Config fingerprint integrity
         recomputed_cfg_hash = _canonical_sha256(
             {
                 "strategy_id": sv.strategy_id,
@@ -512,7 +692,7 @@ class IndependentValidationService:
             else "Dataset invalid/incomplete, checksum mismatch, or backtest not SUCCEEDED.",
         )
 
-        # 4. Independent full performance metric verification
+        # 4. Load persisted equity & trade series
         eq_rows = list(
             session.execute(
                 select(BacktestEquityPointModel)
@@ -533,12 +713,9 @@ class IndependentValidationService:
         )
         metrics = dict(backtest.metrics or {})
 
+        bar_rets: list[float] = []
         if not eq_rows:
-            record(
-                "independent_metrics_parity",
-                False,
-                "Backtest contains zero persisted equity points.",
-            )
+            record("independent_metrics_parity", False, "Backtest contains zero equity points.")
             record(
                 "fees_cash_equity_reconciliation",
                 False,
@@ -702,7 +879,6 @@ class IndependentValidationService:
             ref_real_net = sum((t.net_pnl for t in trade_rows), ZERO)
             ref_trade_fees = sum((t.fees_and_taxes for t in trade_rows), ZERO)
 
-            open_qty_ok = True
             if backtest.finished_with_open_position:
                 open_q = _opt_dec((backtest.open_position or {}).get("quantity"))
                 open_qty_ok = open_q is not None and abs(
@@ -773,7 +949,6 @@ class IndependentValidationService:
                     if loss_abs > ZERO
                     else None
                 )
-
                 prod_wr = _opt_float(metrics.get("win_rate_pct"))
                 prod_exp = _opt_float(metrics.get("expectancy"))
                 prod_pf = _opt_float(metrics.get("profit_factor"))
@@ -810,9 +985,7 @@ class IndependentValidationService:
                 or metrics.get("expectancy") is not None
             ):
                 trades_ok = False
-                trade_detail = (
-                    "Zero closed trades must mark win_rate/profit_factor/expectancy Unavailable."
-                )
+                trade_detail = "Zero closed trades must mark trade stats Unavailable."
 
         record(
             "trade_ledger_parity",
@@ -824,7 +997,7 @@ class IndependentValidationService:
         fix_ok, fix_msg = _run_internal_reference_fixtures()
         record("independent_reference_fixtures", fix_ok, fix_msg)
 
-        # 8. Walk-forward chronological isolation & OOS compounding parity (when linked)
+        # 8. Walk-forward chronological isolation & OOS compounding parity
         if sv.walk_forward_experiment_id is not None:
             wf_exp = session.get(ResearchExperimentModel, sv.walk_forward_experiment_id)
             wf_wins = list(
@@ -894,7 +1067,9 @@ class IndependentValidationService:
                 wf_detail = "Walk-forward missing, incomplete, checksum-mismatched, or leaked OOS."
             record("walk_forward_zero_leakage", wf_ok, wf_detail)
 
-        # 9. Monte Carlo & Bootstrap verification (when linked)
+        trade_pnls_f = [float(t.net_pnl) for t in trade_rows]
+
+        # 9. Full independent Monte Carlo reproduction
         if sv.monte_carlo_experiment_id is not None:
             mc_exp = session.get(ResearchExperimentModel, sv.monte_carlo_experiment_id)
             mc_rob = session.execute(
@@ -903,49 +1078,17 @@ class IndependentValidationService:
                     RobustnessResultModel.analysis_type == "MONTE_CARLO",
                 )
             ).scalar_one_or_none()
-            mc_ok = (
-                mc_exp is not None
-                and mc_exp.status == "COMPLETED"
-                and mc_rob is not None
-                and (mc_exp.dataset_checksum_sha256 in {None, sv.dataset_checksum_sha256})
+            mc_ok, mc_detail = self._verify_monte_carlo(
+                mc_exp=mc_exp,
+                mc_rob=mc_rob,
+                backtest=backtest,
+                sv=sv,
+                trade_pnls=trade_pnls_f,
+                bar_returns=bar_rets,
             )
-            mc_detail = "Monte Carlo quantiles, bounds, and sample sufficiency verified."
-            if mc_ok and mc_rob is not None:
-                res_mc = dict(mc_rob.results_json or {})
-                for sim_key in ("trade_simulation", "return_simulation"):
-                    block = res_mc.get(sim_key)
-                    if not isinstance(block, dict) or block.get("status") != "COMPUTED":
-                        continue
-                    for dist_key in ("return_pct_distribution", "max_drawdown_pct_distribution"):
-                        dist_d = block.get(dist_key)
-                        if not isinstance(dist_d, dict):
-                            mc_ok = False
-                            mc_detail = f"Missing {sim_key}.{dist_key}."
-                            break
-                        raw_qs = [
-                            _opt_float(dist_d.get(q)) for q in ("p05", "p25", "p50", "p75", "p95")
-                        ]
-                        qs = [q for q in raw_qs if q is not None]
-                        if len(qs) != 5 or not (qs[0] <= qs[1] <= qs[2] <= qs[3] <= qs[4]):
-                            mc_ok = False
-                            mc_detail = (
-                                f"Non-monotonic or invalid quantiles in {sim_key}.{dist_key}."
-                            )
-                            break
-                    ruin_p = _opt_float(block.get("risk_of_ruin_probability"))
-                    pos_p = _opt_float(block.get("probability_positive_return"))
-                    if (
-                        ruin_p is None
-                        or not (0.0 <= ruin_p <= 1.0)
-                        or pos_p is None
-                        or not (0.0 <= pos_p <= 1.0)
-                    ):
-                        mc_ok = False
-                        mc_detail = f"Invalid Monte Carlo probability bounds in {sim_key}."
-            else:
-                mc_detail = "Linked Monte Carlo experiment missing or incomplete."
             record("monte_carlo_verification", mc_ok, mc_detail)
 
+        # 10. Full independent Bootstrap & serial-dependence reproduction
         if sv.bootstrap_experiment_id is not None:
             bs_exp = session.get(ResearchExperimentModel, sv.bootstrap_experiment_id)
             bs_rob = session.execute(
@@ -954,36 +1097,17 @@ class IndependentValidationService:
                     RobustnessResultModel.analysis_type == "BOOTSTRAP",
                 )
             ).scalar_one_or_none()
-            bs_ok = (
-                bs_exp is not None
-                and bs_exp.status == "COMPLETED"
-                and bs_rob is not None
-                and (bs_exp.dataset_checksum_sha256 in {None, sv.dataset_checksum_sha256})
+            bs_ok, bs_detail = self._verify_bootstrap(
+                bs_exp=bs_exp,
+                bs_rob=bs_rob,
+                backtest=backtest,
+                sv=sv,
+                trade_pnls=trade_pnls_f,
+                bar_returns=bar_rets,
             )
-            bs_detail = "Bootstrap CI bounds and unavailability guards verified."
-            if bs_ok and bs_rob is not None:
-                raw_cis = (bs_rob.results_json or {}).get("confidence_intervals")
-                cis = dict(raw_cis) if isinstance(raw_cis, dict) else {}
-                if not cis:
-                    bs_ok = False
-                    bs_detail = "Bootstrap confidence_intervals missing."
-                for ci_name, ci_d in cis.items():
-                    if not isinstance(ci_d, dict):
-                        bs_ok = False
-                        bs_detail = f"Malformed bootstrap interval '{ci_name}'."
-                        break
-                    if ci_d.get("status") == "COMPUTED":
-                        lo = _opt_float(ci_d.get("ci_low"))
-                        hi = _opt_float(ci_d.get("ci_high"))
-                        if lo is None or hi is None or lo > hi:
-                            bs_ok = False
-                            bs_detail = f"Invalid bootstrap bounds in '{ci_name}': [{lo}, {hi}]."
-                            break
-            else:
-                bs_detail = "Linked Bootstrap experiment missing or incomplete."
             record("bootstrap_verification", bs_ok, bs_detail)
 
-        # 10. Overfitting (DSR + CSCV PBO) independent verification (when linked)
+        # 11. Independent DSR & CSCV PBO verification
         if sv.overfitting_experiment_id is not None:
             ov_exp = session.get(ResearchExperimentModel, sv.overfitting_experiment_id)
             ov_rob = session.execute(
@@ -992,117 +1116,29 @@ class IndependentValidationService:
                     RobustnessResultModel.analysis_type == "OVERFITTING",
                 )
             ).scalar_one_or_none()
-            ov_ok = ov_exp is not None and ov_exp.status == "COMPLETED" and ov_rob is not None
-            ov_detail = "DSR and CSCV PBO invariants and zero-variance guards verified."
-            if ov_ok and ov_rob is not None:
-                res_ov = dict(ov_rob.results_json or {})
-                raw_dsr = res_ov.get("deflated_sharpe_analysis")
-                raw_pbo = res_ov.get("pbo_analysis")
-                dsr_d = dict(raw_dsr) if isinstance(raw_dsr, dict) else {}
-                pbo_d = dict(raw_pbo) if isinstance(raw_pbo, dict) else {}
-                if dsr_d.get("status") == "COMPUTED":
-                    dsr_val = _opt_float(dsr_d.get("deflated_sharpe_ratio"))
-                    if dsr_val is None or not (0.0 <= dsr_val <= 1.0):
-                        ov_ok = False
-                        ov_detail = f"DSR out of [0,1] bounds: {dsr_val}."
-                    elif len(eq_rows) >= 21:
-                        bar_rets_arr = np.array(
-                            [
-                                float(
-                                    (eq_rows[i].equity - eq_rows[i - 1].equity)
-                                    / eq_rows[i - 1].equity
-                                )
-                                for i in range(1, len(eq_rows))
-                                if eq_rows[i - 1].equity > ZERO
-                            ],
-                            dtype=float,
-                        )
-                        sd_arr = (
-                            float(np.std(bar_rets_arr, ddof=1)) if len(bar_rets_arr) >= 20 else 0.0
-                        )
-                        ppy_ov = float(dsr_d.get("periods_per_year") or 252.0)
-                        if sd_arr > 1e-12:
-                            sr_ann_ref = (float(np.mean(bar_rets_arr)) / sd_arr) * math.sqrt(ppy_ov)
-                            prod_sr_ann = _opt_float(dsr_d.get("observed_sharpe_annualized"))
-                            if prod_sr_ann is not None and abs(prod_sr_ann - sr_ann_ref) > 0.02:
-                                ov_ok = False
-                                ov_detail = (
-                                    f"DSR observed Sharpe mismatch: "
-                                    f"prod={prod_sr_ann}, ref={sr_ann_ref:.4f}."
-                                )
-                elif dsr_d.get("status") != "Unavailable":
-                    ov_ok = False
-                    ov_detail = f"Unsupported DSR status '{dsr_d.get('status')}'."
-
-                if ov_ok:
-                    if pbo_d.get("status") == "COMPUTED":
-                        pbo_val = _opt_float(pbo_d.get("pbo"))
-                        if pbo_val is None or not (0.0 <= pbo_val <= 1.0):
-                            ov_ok = False
-                            ov_detail = f"PBO out of [0,1] bounds: {pbo_val}."
-                    elif pbo_d.get("status") != "Unavailable":
-                        ov_ok = False
-                        ov_detail = f"Unsupported PBO status '{pbo_d.get('status')}'."
-            else:
-                ov_detail = "Linked Overfitting experiment missing or incomplete."
+            ov_ok, ov_detail = self._verify_overfitting(
+                session=session,
+                ov_exp=ov_exp,
+                ov_rob=ov_rob,
+                backtest=backtest,
+                bar_returns=bar_rets,
+            )
             record("overfitting_dsr_pbo_verification", ov_ok, ov_detail)
 
-        # 11. Optional Portfolio Research covariance/correlation/vol/risk-contribution verification
-        if portfolio_experiment_id is not None:
-            pr_exp = session.get(ResearchExperimentModel, portfolio_experiment_id)
+        # 12. Portfolio Research independent covariance, correlation, PSD, FX, & vol verification
+        if eff_port_id is not None:
+            pr_exp = session.get(ResearchExperimentModel, eff_port_id)
             pr_run = session.execute(
                 select(PortfolioResearchRunModel).where(
-                    PortfolioResearchRunModel.experiment_id == portfolio_experiment_id
+                    PortfolioResearchRunModel.experiment_id == eff_port_id
                 )
             ).scalar_one_or_none()
-            pr_ok = pr_exp is not None and pr_exp.status == "COMPLETED" and pr_run is not None
-            pr_detail = (
-                "Portfolio weights, PSD covariance, unit correlation, volatility & "
-                "risk contributions verified."
+            pr_ok, pr_detail = self._verify_portfolio(
+                session=session,
+                pr_exp=pr_exp,
+                pr_run=pr_run,
+                sv=sv,
             )
-            if pr_ok and pr_run is not None:
-                weights_d = dict(pr_run.weights_json or {})
-                labels = list(weights_d.keys())
-                w_vec = np.array([float(weights_d[k]) for k in labels], dtype=np.float64)
-                cov_d = dict(pr_run.covariance_matrix_json or {})
-                corr_d = dict(pr_run.correlation_matrix_json or {})
-                rc_d = dict(pr_run.risk_contributions_json or {})
-
-                def _sub_val(mat_d: dict[str, object], r_key: str, c_key: str) -> float:
-                    row_obj = mat_d.get(r_key)
-                    if not isinstance(row_obj, dict):
-                        return 0.0
-                    return float(str(row_obj.get(c_key, "0")))
-
-                cov_mat = np.array(
-                    [[_sub_val(cov_d, r, c) for c in labels] for r in labels], dtype=np.float64
-                )
-                corr_mat = np.array(
-                    [[_sub_val(corr_d, r, c) for c in labels] for r in labels], dtype=np.float64
-                )
-                rc_vec = np.array([float(rc_d[k]) for k in labels], dtype=np.float64)
-
-                w_sum_ok = abs(float(np.sum(w_vec)) - 1.0) <= 0.0002 and bool(
-                    np.all(w_vec >= -1e-6)
-                )
-                sym_cov = (cov_mat + cov_mat.T) * 0.5
-                sym_ok = bool(np.allclose(cov_mat, cov_mat.T, atol=1e-6))
-                psd_ok = float(np.min(np.linalg.eigvalsh(sym_cov))) >= -1e-7
-                diag_corr_ok = bool(np.allclose(np.diag(corr_mat), 1.0, atol=1e-4))
-                p_vol = math.sqrt(max(0.0, float(w_vec @ cov_mat @ w_vec)))
-                prod_p_vol = _opt_float(
-                    (pr_run.in_sample_metrics_json or {}).get("annualized_volatility_pct")
-                )
-                vol_ok = prod_p_vol is None or abs((p_vol * 100.0) - prod_p_vol) <= 0.05
-                rc_sum_ok = abs(float(np.sum(rc_vec)) - 100.0) <= 0.05
-                pr_ok = w_sum_ok and sym_ok and psd_ok and diag_corr_ok and vol_ok and rc_sum_ok
-                if not pr_ok:
-                    pr_detail = (
-                        f"Portfolio invariant failed (w_sum={w_sum_ok}, sym={sym_ok}, "
-                        f"psd={psd_ok}, corr={diag_corr_ok}, vol={vol_ok}, rc={rc_sum_ok})."
-                    )
-            else:
-                pr_detail = "Linked PortfolioResearchRun missing or incomplete."
             record("portfolio_math_verification", pr_ok, pr_detail)
 
         val_run.total_check_count = len(checks)
@@ -1111,6 +1147,7 @@ class IndependentValidationService:
         val_run.failure_reason = "; ".join(failures)[:500] if failures else None
         val_run.results_summary_json = {
             "checks": checks,
+            "execution_context": exec_context,
             "reference_validation_version": REFERENCE_VALIDATION_VERSION,
             "test_suite_id": TEST_SUITE_ID,
             "tolerance_profile_id": APPROVED_TOLERANCE_PROFILE_ID,
@@ -1123,7 +1160,7 @@ class IndependentValidationService:
             event_type="INDEPENDENT_VALIDATION_COMPLETED",
             entity_type="validation_run",
             entity_id=str(val_run.id),
-            actor=val_run.validated_by,
+            actor=MACHINE_VALIDATOR_IDENTITY,
             payload={
                 "strategy_version_id": str(sv.id),
                 "validation_status": val_run.validation_status,
@@ -1131,11 +1168,751 @@ class IndependentValidationService:
                 "total_check_count": val_run.total_check_count,
                 "reference_validation_version": REFERENCE_VALIDATION_VERSION,
                 "tolerance_profile_id": APPROVED_TOLERANCE_PROFILE_ID,
+                "trigger_authenticated": bool(authenticated_trigger),
+                "authenticated_trigger_identity": authenticated_trigger,
+                "untrusted_client_actor_claim": untrusted_client_actor_claim,
             },
             occurred_at=now_utc,
         )
         session.flush()
         return val_run
+
+    def _verify_monte_carlo(
+        self,
+        *,
+        mc_exp: ResearchExperimentModel | None,
+        mc_rob: RobustnessResultModel | None,
+        backtest: BacktestRunModel,
+        sv: StrategyVersionModel,
+        trade_pnls: list[float],
+        bar_returns: list[float],
+    ) -> tuple[bool, str]:
+        if mc_exp is None or mc_exp.status != "COMPLETED" or mc_rob is None:
+            return False, "Linked Monte Carlo experiment missing or incomplete."
+        if mc_rob.backtest_run_id != backtest.id:
+            return False, "Monte Carlo missing persisted backtest source link (cannot reproduce)."
+        if mc_exp.dataset_checksum_sha256 not in {None, sv.dataset_checksum_sha256}:
+            return False, "Monte Carlo dataset checksum mismatch."
+
+        cfg = dict(mc_exp.config_json or {})
+        assump = dict(mc_rob.assumptions_json or {})
+        mode = str(cfg.get("resample_mode", "")).strip().upper()
+        if mode not in {"TRADES", "RETURNS", "BOTH"}:
+            return False, f"Unsupported Monte Carlo resample_mode '{mode}'."
+
+        sims_raw = assump.get("simulations")
+        seed_raw = assump.get("random_seed")
+        blk_raw = assump.get("block_size")
+        ruin_thr = _opt_float(assump.get("ruin_drawdown_threshold_pct"))
+        init_cap = _opt_float(assump.get("initial_capital"))
+        if (
+            not isinstance(sims_raw, int)
+            or isinstance(sims_raw, bool)
+            or not (50 <= sims_raw <= 10_000)
+            or not isinstance(seed_raw, int)
+            or isinstance(seed_raw, bool)
+            or not isinstance(blk_raw, int)
+            or isinstance(blk_raw, bool)
+            or not (1 <= blk_raw <= 60)
+            or ruin_thr is None
+            or not (0.0 < ruin_thr < 100.0)
+            or init_cap is None
+            or init_cap <= 0.0
+        ):
+            return False, "Monte Carlo assumptions invalid or missing required seed/parameters."
+
+        method_txt = str(assump.get("resampling_method", ""))
+        expected_meth_sub = "IID" if blk_raw == 1 else "Circular moving-block"
+        if expected_meth_sub not in method_txt:
+            return False, f"Inconsistent resampling_method '{method_txt}' for block_size={blk_raw}."
+
+        res_mc = dict(mc_rob.results_json or {})
+        ruin_floor = init_cap * (1.0 - ruin_thr / 100.0)
+        rng = np.random.default_rng(seed_raw)
+        tol = 0.02
+
+        trade_blk = res_mc.get("trade_simulation")
+        if mode in {"TRADES", "BOTH"}:
+            if not isinstance(trade_blk, dict):
+                return False, "Missing Monte Carlo trade_simulation."
+            if len(trade_pnls) < 10:
+                if trade_blk.get("status") != "Unavailable" or trade_blk.get("sample_size") != len(
+                    trade_pnls
+                ):
+                    return False, "Expected Unavailable trade Monte Carlo for < 10 trades."
+            else:
+                if blk_raw > len(trade_pnls):
+                    return False, f"block_size {blk_raw} > trade sample length {len(trade_pnls)}."
+                if trade_blk.get("status") != "COMPUTED" or trade_blk.get("sample_size") != len(
+                    trade_pnls
+                ):
+                    return False, "Trade Monte Carlo status/sample_size mismatch."
+                arr_t = np.asarray(trade_pnls, dtype=np.float64)
+                ret_chunks: list[np.ndarray] = []
+                dd_chunks: list[np.ndarray] = []
+                ruin_cnt = 0
+                for start_i in range(0, sims_raw, 500):
+                    draws = min(500, sims_raw - start_i)
+                    samp = _indep_resample_matrix(
+                        arr_t, num_draws=draws, block_size=blk_raw, rng=rng
+                    )
+                    paths = init_cap + np.cumsum(samp, axis=1)
+                    rc, dc, rp = _indep_path_stats(paths, init_cap, ruin_floor)
+                    ret_chunks.append(rc)
+                    dd_chunks.append(dc)
+                    ruin_cnt += int(round(rp * draws))
+                ref_ret = _indep_quantiles(np.concatenate(ret_chunks))
+                ref_dd = _indep_quantiles(np.concatenate(dd_chunks))
+                ref_ruin = float(ruin_cnt) / float(sims_raw)
+                ref_pos = float(np.mean(np.concatenate(ret_chunks) > 0.0))
+
+                p_ret = trade_blk.get("return_pct_distribution")
+                p_dd = trade_blk.get("max_drawdown_pct_distribution")
+                if not isinstance(p_ret, dict) or not isinstance(p_dd, dict):
+                    return False, "Missing Monte Carlo trade quantile distributions."
+                for qk, rv in ref_ret.items():
+                    pv = _opt_float(p_ret.get(qk))
+                    if pv is None or abs(pv - rv) > tol:
+                        return False, f"Trade MC return {qk} mismatch: prod={pv}, ref={rv:.6f}."
+                for qk, rv in ref_dd.items():
+                    pv = _opt_float(p_dd.get(qk))
+                    if pv is None or abs(pv - rv) > tol:
+                        return False, f"Trade MC drawdown {qk} mismatch: prod={pv}, ref={rv:.6f}."
+                p_ruin = _opt_float(trade_blk.get("risk_of_ruin_probability"))
+                p_pos = _opt_float(trade_blk.get("probability_positive_return"))
+                if (
+                    p_ruin is None
+                    or abs(p_ruin - ref_ruin) > tol
+                    or p_pos is None
+                    or abs(p_pos - ref_pos) > tol
+                ):
+                    return False, "Trade MC probability mismatch against independent seed replay."
+        elif isinstance(trade_blk, dict) and trade_blk.get("status") != "NOT_REQUESTED":
+            return False, "Unexpected trade_simulation block when mode='RETURNS'."
+
+        ret_blk = res_mc.get("return_simulation")
+        if mode in {"RETURNS", "BOTH"}:
+            if not isinstance(ret_blk, dict):
+                return False, "Missing Monte Carlo return_simulation."
+            if len(bar_returns) < 20:
+                if ret_blk.get("status") != "Unavailable" or ret_blk.get("sample_size") != len(
+                    bar_returns
+                ):
+                    return False, "Expected Unavailable return Monte Carlo for < 20 returns."
+            else:
+                if blk_raw > len(bar_returns):
+                    return False, f"block_size {blk_raw} > return length {len(bar_returns)}."
+                if ret_blk.get("status") != "COMPUTED" or ret_blk.get("sample_size") != len(
+                    bar_returns
+                ):
+                    return False, "Return Monte Carlo status/sample_size mismatch."
+                arr_r = np.asarray(bar_returns, dtype=np.float64)
+                ret_chunks_r: list[np.ndarray] = []
+                dd_chunks_r: list[np.ndarray] = []
+                ruin_cnt_r = 0
+                for start_i in range(0, sims_raw, 500):
+                    draws = min(500, sims_raw - start_i)
+                    samp_r = np.clip(
+                        1.0
+                        + _indep_resample_matrix(
+                            arr_r, num_draws=draws, block_size=blk_raw, rng=rng
+                        ),
+                        1e-6,
+                        None,
+                    )
+                    paths_r = init_cap * np.cumprod(samp_r, axis=1)
+                    rc, dc, rp = _indep_path_stats(paths_r, init_cap, ruin_floor)
+                    ret_chunks_r.append(rc)
+                    dd_chunks_r.append(dc)
+                    ruin_cnt_r += int(round(rp * draws))
+                ref_ret_r = _indep_quantiles(np.concatenate(ret_chunks_r))
+                ref_dd_r = _indep_quantiles(np.concatenate(dd_chunks_r))
+                ref_ruin_r = float(ruin_cnt_r) / float(sims_raw)
+                ref_pos_r = float(np.mean(np.concatenate(ret_chunks_r) > 0.0))
+
+                p_ret_r = ret_blk.get("return_pct_distribution")
+                p_dd_r = ret_blk.get("max_drawdown_pct_distribution")
+                if not isinstance(p_ret_r, dict) or not isinstance(p_dd_r, dict):
+                    return False, "Missing Monte Carlo return quantile distributions."
+                for qk, rv in ref_ret_r.items():
+                    pv = _opt_float(p_ret_r.get(qk))
+                    if pv is None or abs(pv - rv) > tol:
+                        return False, f"Return MC {qk} mismatch: prod={pv}, ref={rv:.6f}."
+                for qk, rv in ref_dd_r.items():
+                    pv = _opt_float(p_dd_r.get(qk))
+                    if pv is None or abs(pv - rv) > tol:
+                        return False, f"Return MC DD {qk} mismatch: prod={pv}, ref={rv:.6f}."
+                p_ruin_r = _opt_float(ret_blk.get("risk_of_ruin_probability"))
+                p_pos_r = _opt_float(ret_blk.get("probability_positive_return"))
+                if (
+                    p_ruin_r is None
+                    or abs(p_ruin_r - ref_ruin_r) > tol
+                    or p_pos_r is None
+                    or abs(p_pos_r - ref_pos_r) > tol
+                ):
+                    return False, "Return MC probability mismatch against independent seed replay."
+        elif isinstance(ret_blk, dict) and ret_blk.get("status") != "NOT_REQUESTED":
+            return False, "Unexpected return_simulation block when mode='TRADES'."
+
+        exp_suff = (
+            (mode == "TRADES" and len(trade_pnls) >= 10)
+            or (mode == "RETURNS" and len(bar_returns) >= 20)
+            or (mode == "BOTH" and (len(trade_pnls) >= 10 or len(bar_returns) >= 20))
+        )
+        if mc_rob.sufficient_sample != exp_suff:
+            return (
+                False,
+                f"Monte Carlo sufficient_sample mismatch (got {mc_rob.sufficient_sample}).",
+            )
+
+        return (
+            True,
+            f"Independently reproduced Monte Carlo (seed={seed_raw}, sims={sims_raw}, "
+            f"block_size={blk_raw}, mode={mode}).",
+        )
+
+    def _verify_bootstrap(
+        self,
+        *,
+        bs_exp: ResearchExperimentModel | None,
+        bs_rob: RobustnessResultModel | None,
+        backtest: BacktestRunModel,
+        sv: StrategyVersionModel,
+        trade_pnls: list[float],
+        bar_returns: list[float],
+    ) -> tuple[bool, str]:
+        if bs_exp is None or bs_exp.status != "COMPLETED" or bs_rob is None:
+            return False, "Linked Bootstrap experiment missing or incomplete."
+        if bs_rob.backtest_run_id != backtest.id:
+            return False, "Bootstrap missing persisted backtest source link (cannot reproduce)."
+        if bs_exp.dataset_checksum_sha256 not in {None, sv.dataset_checksum_sha256}:
+            return False, "Bootstrap dataset checksum mismatch."
+
+        assump = dict(bs_rob.assumptions_json or {})
+        res_raw = assump.get("resamples")
+        seed_raw = assump.get("random_seed")
+        blk_raw = assump.get("block_size")
+        conf = _opt_float(assump.get("confidence_level"))
+        if (
+            not isinstance(res_raw, int)
+            or isinstance(res_raw, bool)
+            or not (100 <= res_raw <= 10_000)
+            or not isinstance(seed_raw, int)
+            or isinstance(seed_raw, bool)
+            or not isinstance(blk_raw, int)
+            or isinstance(blk_raw, bool)
+            or not (1 <= blk_raw <= 60)
+            or conf is None
+            or not (0.50 < conf < 1.00)
+        ):
+            return False, "Bootstrap assumptions invalid or missing required seed/parameters."
+
+        method_txt = str(assump.get("resampling_method", ""))
+        expected_meth_sub = "IID" if blk_raw == 1 else "Circular moving-block"
+        if expected_meth_sub not in method_txt:
+            return False, f"Inconsistent bootstrap method '{method_txt}' for block_size={blk_raw}."
+
+        raw_cis = (bs_rob.results_json or {}).get("confidence_intervals")
+        cis = dict(raw_cis) if isinstance(raw_cis, dict) else {}
+        if not cis:
+            return False, "Bootstrap confidence_intervals missing."
+
+        lo_q = ((1.0 - conf) / 2.0) * 100.0
+        hi_q = (1.0 - (1.0 - conf) / 2.0) * 100.0
+        rng = np.random.default_rng(seed_raw)
+        tol = 0.02
+        warnings_list = [str(w) for w in (bs_exp.warnings_json or [])]
+
+        # Trade bootstrap verification
+        m_pnl = cis.get("mean_trade_pnl")
+        w_rate = cis.get("win_rate_pct")
+        if not isinstance(m_pnl, dict) or not isinstance(w_rate, dict):
+            return False, "Missing trade bootstrap CI entries."
+        if len(trade_pnls) < 15:
+            if m_pnl.get("status") != "Unavailable" or w_rate.get("status") != "Unavailable":
+                return False, "Expected Unavailable trade bootstrap CIs for < 15 trades."
+        else:
+            if blk_raw > len(trade_pnls):
+                return False, f"Bootstrap block_size {blk_raw} > trade length {len(trade_pnls)}."
+            if m_pnl.get("status") != "COMPUTED" or m_pnl.get("sample_size") != len(trade_pnls):
+                return False, "Trade bootstrap status or sample_size mismatch."
+            arr_t = np.asarray(trade_pnls, dtype=np.float64)
+            acf1_t = _indep_lag1_autocorr(trade_pnls)
+            if blk_raw == 1 and acf1_t is not None and abs(acf1_t) > (2.0 / math.sqrt(len(arr_t))):
+                if not any("autocorrelation" in w.lower() for w in warnings_list):
+                    return (
+                        False,
+                        "Missing serial-dependence warning for autocorrelated IID trade bootstrap.",
+                    )
+            m_chunks: list[np.ndarray] = []
+            w_chunks: list[np.ndarray] = []
+            for start_i in range(0, res_raw, 500):
+                draws = min(500, res_raw - start_i)
+                samp = _indep_resample_matrix(arr_t, num_draws=draws, block_size=blk_raw, rng=rng)
+                m_chunks.append(np.mean(samp, axis=1))
+                w_chunks.append(np.mean(samp > 0.0, axis=1) * 100.0)
+            m_arr = np.concatenate(m_chunks)
+            w_arr = np.concatenate(w_chunks)
+            for blk_d, ref_pt, ref_lo, ref_hi, lbl in (
+                (
+                    m_pnl,
+                    float(np.mean(arr_t)),
+                    float(np.percentile(m_arr, lo_q)),
+                    float(np.percentile(m_arr, hi_q)),
+                    "mean_trade_pnl",
+                ),
+                (
+                    w_rate,
+                    float(np.mean(arr_t > 0.0) * 100.0),
+                    float(np.percentile(w_arr, lo_q)),
+                    float(np.percentile(w_arr, hi_q)),
+                    "win_rate_pct",
+                ),
+            ):
+                p_pt = _opt_float(blk_d.get("point_estimate"))
+                p_lo = _opt_float(blk_d.get("ci_low"))
+                p_hi = _opt_float(blk_d.get("ci_high"))
+                if (
+                    p_pt is None
+                    or p_lo is None
+                    or p_hi is None
+                    or abs(p_pt - ref_pt) > tol
+                    or abs(p_lo - ref_lo) > tol
+                    or abs(p_hi - ref_hi) > tol
+                ):
+                    return False, f"Bootstrap '{lbl}' CI mismatch against seed replay."
+
+        # Return bootstrap verification
+        m_ret = cis.get("mean_bar_return_pct")
+        sh_ci = cis.get("annualized_sharpe")
+        if not isinstance(m_ret, dict) or not isinstance(sh_ci, dict):
+            return False, "Missing return bootstrap CI entries."
+        if len(bar_returns) < 20:
+            if m_ret.get("status") != "Unavailable" or sh_ci.get("status") != "Unavailable":
+                return False, "Expected Unavailable return bootstrap CIs for < 20 returns."
+        else:
+            if blk_raw > len(bar_returns):
+                return False, f"Bootstrap block_size {blk_raw} > return length {len(bar_returns)}."
+            if m_ret.get("status") != "COMPUTED" or m_ret.get("sample_size") != len(bar_returns):
+                return False, "Return bootstrap status or sample_size mismatch."
+            arr_r = np.asarray(bar_returns, dtype=np.float64)
+            acf1_r = _indep_lag1_autocorr(bar_returns)
+            if blk_raw == 1 and acf1_r is not None and abs(acf1_r) > (2.0 / math.sqrt(len(arr_r))):
+                if not any("autocorrelation" in w.lower() for w in warnings_list):
+                    return (
+                        False,
+                        "Missing serial-dependence warning for autocorrelated return bootstrap.",
+                    )
+            mr_chunks: list[np.ndarray] = []
+            sd_chunks: list[np.ndarray] = []
+            for start_i in range(0, res_raw, 500):
+                draws = min(500, res_raw - start_i)
+                samp_r = _indep_resample_matrix(arr_r, num_draws=draws, block_size=blk_raw, rng=rng)
+                mr_chunks.append(np.mean(samp_r, axis=1))
+                sd_chunks.append(np.std(samp_r, axis=1, ddof=1))
+            means_r = np.concatenate(mr_chunks)
+            stds_r = np.concatenate(sd_chunks)
+            p_pt_r = _opt_float(m_ret.get("point_estimate"))
+            p_lo_r = _opt_float(m_ret.get("ci_low"))
+            p_hi_r = _opt_float(m_ret.get("ci_high"))
+            if (
+                p_pt_r is None
+                or p_lo_r is None
+                or p_hi_r is None
+                or abs(p_pt_r - float(np.mean(arr_r) * 100.0)) > tol
+                or abs(p_lo_r - float(np.percentile(means_r * 100.0, lo_q))) > tol
+                or abs(p_hi_r - float(np.percentile(means_r * 100.0, hi_q))) > tol
+            ):
+                return False, "Bootstrap 'mean_bar_return_pct' CI mismatch against seed replay."
+
+            pt_std = float(np.std(arr_r, ddof=1))
+            if not bool(np.all(stds_r > 1e-12)) or pt_std <= 1e-12:
+                if sh_ci.get("status") != "Unavailable":
+                    return False, "Zero-variance bootstrap Sharpe must be Unavailable."
+            else:
+                ppy = (
+                    _indep_periods_per_year(backtest.timeframe, backtest.session_minutes_per_day)
+                    or 252.0
+                )
+                rf_period = ((1.0 + float(backtest.risk_free_rate)) ** (1.0 / ppy)) - 1.0
+                ann_sh = ((means_r - rf_period) / stds_r) * math.sqrt(ppy)
+                pt_sh = ((float(np.mean(arr_r)) - rf_period) / pt_std) * math.sqrt(ppy)
+                p_pt_s = _opt_float(sh_ci.get("point_estimate"))
+                p_lo_s = _opt_float(sh_ci.get("ci_low"))
+                p_hi_s = _opt_float(sh_ci.get("ci_high"))
+                if (
+                    sh_ci.get("status") != "COMPUTED"
+                    or p_pt_s is None
+                    or p_lo_s is None
+                    or p_hi_s is None
+                    or abs(p_pt_s - pt_sh) > tol
+                    or abs(p_lo_s - float(np.percentile(ann_sh, lo_q))) > tol
+                    or abs(p_hi_s - float(np.percentile(ann_sh, hi_q))) > tol
+                ):
+                    return False, "Bootstrap 'annualized_sharpe' CI mismatch against seed replay."
+
+        exp_suff = len(trade_pnls) >= 15 or len(bar_returns) >= 20
+        if bs_rob.sufficient_sample != exp_suff:
+            return False, "Bootstrap sufficient_sample flag inconsistent."
+
+        return (
+            True,
+            f"Independently reproduced Bootstrap CIs (seed={seed_raw}, resamples={res_raw}, "
+            f"block_size={blk_raw}).",
+        )
+
+    def _verify_overfitting(
+        self,
+        *,
+        session: Session,
+        ov_exp: ResearchExperimentModel | None,
+        ov_rob: RobustnessResultModel | None,
+        backtest: BacktestRunModel,
+        bar_returns: list[float],
+    ) -> tuple[bool, str]:
+        if ov_exp is None or ov_exp.status != "COMPLETED" or ov_rob is None:
+            return False, "Linked Overfitting experiment missing or incomplete."
+
+        res_ov = dict(ov_rob.results_json or {})
+        assump = dict(ov_rob.assumptions_json or {})
+        cfg = dict(ov_exp.config_json or {})
+        raw_dsr = res_ov.get("deflated_sharpe_analysis")
+        raw_pbo = res_ov.get("pbo_analysis")
+        dsr_d = dict(raw_dsr) if isinstance(raw_dsr, dict) else {}
+        pbo_d = dict(raw_pbo) if isinstance(raw_pbo, dict) else {}
+
+        # Load persisted optimization trials if source experiment was OPTIMIZATION
+        trial_sharpes_ann: list[float] = []
+        src_id_str = cfg.get("source_experiment_id")
+        if src_id_str:
+            src_exp = session.get(ResearchExperimentModel, uuid.UUID(str(src_id_str)))
+            if src_exp is not None and src_exp.experiment_type == "OPTIMIZATION":
+                opt_trials = list(
+                    session.execute(
+                        select(OptimizationTrialModel).where(
+                            OptimizationTrialModel.experiment_id == src_exp.id
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for tr in opt_trials:
+                    if tr.val_metrics_json:
+                        sr_val = _opt_float(tr.val_metrics_json.get("sharpe_ratio"))
+                        if sr_val is not None:
+                            trial_sharpes_ann.append(sr_val)
+
+        # 1. Independently recompute DSR
+        eff_trials = int(str(res_ov.get("effective_trials_tested", 0) or 0))
+        ppy_dsr = _opt_float(assump.get("periods_per_year")) or (
+            _indep_periods_per_year(backtest.timeframe, backtest.session_minutes_per_day) or 252.0
+        )
+        n_obs = len(bar_returns)
+        if ov_rob.backtest_run_id != backtest.id or n_obs < 20 or eff_trials < 2:
+            if dsr_d.get("status") != "Unavailable" or not str(dsr_d.get("reason", "")).strip():
+                return (
+                    False,
+                    "DSR must be Unavailable with explicit reason when inputs insufficient.",
+                )
+        else:
+            arr_r = np.asarray(bar_returns, dtype=np.float64)
+            sd_r = float(np.std(arr_r, ddof=1))
+            if sd_r <= 1e-12:
+                if dsr_d.get("status") != "Unavailable":
+                    return False, "Zero-variance DSR must be Unavailable."
+            else:
+                sr_non_ann = float(np.mean(arr_r)) / sd_r
+                sr_ann = sr_non_ann * math.sqrt(ppy_dsr)
+                skew = float(stats.skew(arr_r, bias=False)) if n_obs > 3 else 0.0
+                kurt = (
+                    (float(stats.kurtosis(arr_r, fisher=True, bias=False)) + 3.0)
+                    if n_obs > 4
+                    else 3.0
+                )
+                var_th = max(1e-6, 1.0 / max(1, n_obs - 1))
+                if len(trial_sharpes_ann) >= 2:
+                    non_ann_trials = [s / math.sqrt(ppy_dsr) for s in trial_sharpes_ann]
+                    var_null = max(var_th, float(np.var(np.asarray(non_ann_trials), ddof=1)))
+                else:
+                    var_null = var_th
+                gamma = 0.5772156649015329
+                z1 = float(stats.norm.ppf(1.0 - (1.0 / eff_trials)))
+                z2 = float(stats.norm.ppf(1.0 - (1.0 / (eff_trials * math.e))))
+                exp_max_sr = math.sqrt(var_null) * ((1.0 - gamma) * z1 + gamma * z2)
+                denom = 1.0 - (skew * sr_non_ann) + (((kurt - 1.0) / 4.0) * (sr_non_ann**2))
+                if not math.isfinite(denom) or denom <= 1e-12:
+                    if dsr_d.get("status") != "Unavailable":
+                        return False, "Non-positive DSR denominator must yield Unavailable."
+                else:
+                    z_dsr = ((sr_non_ann - exp_max_sr) * math.sqrt(max(1, n_obs - 1))) / math.sqrt(
+                        denom
+                    )
+                    ref_dsr = _norm_cdf_erf(z_dsr)
+                    p_dsr = _opt_float(dsr_d.get("deflated_sharpe_ratio"))
+                    p_sr = _opt_float(dsr_d.get("observed_sharpe_annualized"))
+                    p_emax = _opt_float(dsr_d.get("expected_max_null_sharpe"))
+                    if (
+                        dsr_d.get("status") != "COMPUTED"
+                        or p_dsr is None
+                        or p_sr is None
+                        or p_emax is None
+                        or abs(p_dsr - ref_dsr) > 0.02
+                        or abs(p_sr - sr_ann) > 0.02
+                        or abs(p_emax - exp_max_sr) > 0.02
+                    ):
+                        return (
+                            False,
+                            f"DSR recomputation mismatch (prod={p_dsr}, ref={ref_dsr:.4f}).",
+                        )
+
+        # 2. Independently recompute CSCV PBO if source matrix exists
+        raw_mat = assump.get("cscv_source_matrix")
+        mat_sha = assump.get("cscv_source_matrix_sha256")
+        if raw_mat is None:
+            if pbo_d.get("status") == "COMPUTED":
+                return (
+                    False,
+                    "CSCV PBO claims COMPUTED without reproducible source trial return matrix.",
+                )
+            if pbo_d.get("status") != "Unavailable" or not str(pbo_d.get("reason", "")).strip():
+                return False, "Unsupported or unexplained PBO status without source matrix."
+        else:
+            if not isinstance(raw_mat, list) or not isinstance(mat_sha, str):
+                return False, "Malformed persisted CSCV source matrix metadata."
+            expected_sha = hashlib.sha256(
+                json.dumps(raw_mat, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if expected_sha != mat_sha:
+                return False, "CSCV source trial return matrix SHA-256 mismatch."
+            pbo_mat = np.asarray(raw_mat, dtype=np.float64)
+            raw_parts = assump.get("cscv_partitions")
+            parts_arg = int(str(raw_parts)) if raw_parts is not None else None
+            std_tol = _opt_float(assump.get("cscv_std_tolerance")) or 1e-12
+            ref_pbo_res = _recompute_cscv_pbo_independent(
+                pbo_mat, num_partitions=parts_arg, std_tol=std_tol
+            )
+            if ref_pbo_res["status"] == "Unavailable":
+                if pbo_d.get("status") != "Unavailable":
+                    return (
+                        False,
+                        "Independent CSCV PBO is Unavailable, persisted claimed COMPUTED.",
+                    )
+            else:
+                p_pbo = _opt_float(pbo_d.get("pbo"))
+                r_pbo = float(str(ref_pbo_res["pbo"]))
+                if (
+                    pbo_d.get("status") != "COMPUTED"
+                    or p_pbo is None
+                    or abs(p_pbo - r_pbo) > 0.01
+                    or pbo_d.get("partitions_s") != ref_pbo_res["partitions_s"]
+                    or pbo_d.get("cscv_combinations") != ref_pbo_res["cscv_combinations"]
+                    or pbo_d.get("excluded_trials_count") != ref_pbo_res["excluded_trials_count"]
+                ):
+                    return (
+                        False,
+                        f"CSCV PBO mismatch (prod={p_pbo}, ref={r_pbo:.4f}).",
+                    )
+
+        return True, "DSR and CSCV PBO independently recomputed and verified."
+
+    def _verify_portfolio(
+        self,
+        *,
+        session: Session,
+        pr_exp: ResearchExperimentModel | None,
+        pr_run: PortfolioResearchRunModel | None,
+        sv: StrategyVersionModel,
+    ) -> tuple[bool, str]:
+        if pr_exp is None or pr_exp.status != "COMPLETED" or pr_run is None:
+            return False, "Linked PortfolioResearchRun missing or incomplete."
+        if not (
+            pr_run.estimation_start <= pr_run.estimation_end < pr_run.oos_start <= pr_run.oos_end
+        ):
+            return False, "Portfolio estimation/OOS split overlaps (look-ahead violation)."
+
+        cons = dict(pr_run.constraints_json or {})
+        if not bool(cons.get("long_only", False)):
+            return False, "Portfolio long_only invariant violated."
+        if cons.get("missing_observation_policy") != "INNER_JOIN_EXCLUDE_NEVER_ZERO_FILL":
+            return False, "Portfolio missing observation policy invalid."
+
+        weights_d = dict(pr_run.weights_json or {})
+        labels = list(weights_d.keys())
+        if len(labels) < 2:
+            return False, "Portfolio requires >= 2 sleeves."
+        w_vec = np.array([float(weights_d[k]) for k in labels], dtype=np.float64)
+        min_w = _opt_float(cons.get("min_weight")) or 0.0
+        max_w = _opt_float(cons.get("max_weight")) or 1.0
+        if (
+            abs(float(np.sum(w_vec)) - 1.0) > 0.0002
+            or bool(np.any(w_vec < min_w - 0.0001))
+            or bool(np.any(w_vec > max_w + 0.0001))
+        ):
+            return False, "Portfolio weights violate [min_weight, max_weight] or sum != 1.0."
+
+        cov_d = dict(pr_run.covariance_matrix_json or {})
+        corr_d = dict(pr_run.correlation_matrix_json or {})
+        rc_d = dict(pr_run.risk_contributions_json or {})
+
+        def _sub_val(mat_d: dict[str, object], r_key: str, c_key: str) -> float:
+            row_obj = mat_d.get(r_key)
+            if not isinstance(row_obj, dict):
+                return 0.0
+            return float(str(row_obj.get(c_key, "0")))
+
+        cov_mat = np.array(
+            [[_sub_val(cov_d, r, c) for c in labels] for r in labels], dtype=np.float64
+        )
+        corr_mat = np.array(
+            [[_sub_val(corr_d, r, c) for c in labels] for r in labels], dtype=np.float64
+        )
+        rc_vec = np.array([float(rc_d[k]) for k in labels], dtype=np.float64)
+
+        sym_cov = 0.5 * (cov_mat + cov_mat.T)
+        if not bool(np.allclose(cov_mat, cov_mat.T, atol=1e-6)):
+            return False, "Portfolio covariance matrix is not symmetric."
+        if float(np.min(np.linalg.eigvalsh(sym_cov))) < -1e-7:
+            return False, "Portfolio covariance matrix is not PSD."
+        if not bool(np.allclose(np.diag(corr_mat), 1.0, atol=1e-4)):
+            return False, "Portfolio correlation diagonal != 1.0."
+        if abs(float(np.sum(rc_vec)) - 100.0) > 0.05:
+            return False, "Portfolio risk contributions do not sum to 100%."
+
+        p_vol = math.sqrt(max(0.0, float(w_vec @ cov_mat @ w_vec)))
+        prod_p_vol = _opt_float(
+            (pr_run.in_sample_metrics_json or {}).get("annualized_volatility_pct")
+        )
+        if prod_p_vol is not None and abs((p_vol * 100.0) - prod_p_vol) > 0.05:
+            return (
+                False,
+                f"Portfolio volatility mismatch (prod={prod_p_vol}, ref={p_vol * 100.0:.4f}).",
+            )
+
+        # Verify FX dataset provenance if mixed-currency FX conversions were applied
+        fx_used = cons.get("fx_datasets_used") or []
+        base_ccy = str(cons.get("currency", "")).upper()
+        common_tf = str(cons.get("timeframe", ""))
+        fx_bars_by_ccy: dict[str, dict[datetime, float]] = {}
+        if isinstance(fx_used, list):
+            for fx_entry in fx_used:
+                if not isinstance(fx_entry, dict):
+                    return False, "Malformed FX provenance entry."
+                fx_ds_id = uuid.UUID(str(fx_entry["fx_dataset_id"]))
+                fx_ds = session.get(HistoricalDatasetModel, fx_ds_id)
+                if fx_ds is None or fx_ds.checksum_sha256 != fx_entry.get("fx_checksum_sha256"):
+                    return False, "FX dataset missing or checksum mismatch."
+                fx_inst = session.get(InstrumentModel, fx_ds.instrument_id)
+                if fx_inst is None or fx_inst.asset_class != "FX":
+                    return False, "FX provenance dataset does not reference an FX instrument."
+                src_ccy = str(fx_entry.get("from_currency", "")).upper()
+                if (
+                    fx_ds.timeframe != common_tf
+                    or (fx_inst.quote_currency or "").upper() != base_ccy
+                    or (fx_inst.base_currency or "").upper() != src_ccy
+                ):
+                    return (
+                        False,
+                        "FX dataset direction/timeframe does not match portfolio provenance.",
+                    )
+                fx_bars = list(
+                    session.execute(
+                        select(HistoricalDatasetBarModel)
+                        .where(HistoricalDatasetBarModel.dataset_id == fx_ds.id)
+                        .order_by(HistoricalDatasetBarModel.bar_timestamp.asc())
+                    )
+                    .scalars()
+                    .all()
+                )
+                fx_map: dict[datetime, float] = {}
+                for prev_b, cur_b in zip(fx_bars, fx_bars[1:], strict=False):
+                    if prev_b.close > ZERO:
+                        ts_u = (
+                            cur_b.bar_timestamp
+                            if cur_b.bar_timestamp.tzinfo
+                            else cur_b.bar_timestamp.replace(tzinfo=UTC)
+                        ).astimezone(UTC)
+                        fx_map[ts_u] = float((cur_b.close - prev_b.close) / prev_b.close)
+                fx_bars_by_ccy[src_ccy] = fx_map
+
+        # Independent recomputation from persisted sleeve backtest equity curves when available
+        raw_bt_ids = (pr_exp.config_json or {}).get("backtest_run_ids")
+        if isinstance(raw_bt_ids, list) and len(raw_bt_ids) == len(labels):
+            bt_ids = [uuid.UUID(str(rid)) for rid in raw_bt_ids]
+            sleeve_maps: list[dict[datetime, float]] = []
+            seen_datasets: set[uuid.UUID] = set()
+            seen_tfs: set[str] = set()
+            seen_cals: set[str] = set()
+            for r_id in bt_ids:
+                bt = session.get(BacktestRunModel, r_id)
+                if bt is None:
+                    return False, f"Portfolio sleeve backtest '{r_id}' missing."
+                inst = session.get(InstrumentModel, bt.instrument_id)
+                if inst is None:
+                    return False, "Portfolio sleeve instrument missing."
+                seen_datasets.add(bt.dataset_id)
+                seen_tfs.add(bt.timeframe)
+                seen_cals.add(inst.calendar_code)
+                eqs = list(
+                    session.execute(
+                        select(BacktestEquityPointModel)
+                        .where(BacktestEquityPointModel.backtest_run_id == bt.id)
+                        .order_by(BacktestEquityPointModel.bar_index.asc())
+                    )
+                    .scalars()
+                    .all()
+                )
+                rmap: dict[datetime, float] = {}
+                ccy = inst.currency.upper()
+                fx_m = fx_bars_by_ccy.get(ccy)
+                for prev_e, cur_e in zip(eqs, eqs[1:], strict=False):
+                    if prev_e.equity <= ZERO:
+                        continue
+                    ts_u = (
+                        cur_e.bar_timestamp
+                        if cur_e.bar_timestamp.tzinfo
+                        else cur_e.bar_timestamp.replace(tzinfo=UTC)
+                    ).astimezone(UTC)
+                    r_loc = float((cur_e.equity - prev_e.equity) / prev_e.equity)
+                    if ccy != base_ccy:
+                        if fx_m is None or ts_u not in fx_m:
+                            continue
+                        r_loc = ((1.0 + r_loc) * (1.0 + fx_m[ts_u])) - 1.0
+                    rmap[ts_u] = r_loc
+                sleeve_maps.append(rmap)
+
+            if seen_tfs != {common_tf} or seen_cals != {str(cons.get("calendar_code", ""))}:
+                return False, "Portfolio sleeve timeframe/calendar mismatch against constraints."
+            if sv.backtest_run_id in bt_ids and sv.dataset_id not in seen_datasets:
+                return False, "StrategyVersion dataset missing from portfolio sleeves."
+
+            common_ts = sorted(set.intersection(*(set(m.keys()) for m in sleeve_maps)))
+            if len(common_ts) < 20:
+                return False, "Independent portfolio join has < 20 overlapping timestamps."
+            est_ratio = _opt_float(cons.get("estimation_ratio")) or 0.60
+            split_idx = max(10, int(len(common_ts) * est_ratio))
+            est_mat = np.asarray(
+                [[sleeve_maps[j][ts] for j in range(len(labels))] for ts in common_ts[:split_idx]],
+                dtype=np.float64,
+            )
+            cov_raw = np.cov(est_mat, rowvar=False, ddof=1)
+            cov_s = 0.5 * (cov_raw + cov_raw.T)
+            eigs, vecs = np.linalg.eigh(cov_s)
+            cov_p = (vecs * np.maximum(eigs, 0.0)) @ vecs.T
+            ppy_p = _opt_float(cons.get("periods_per_year")) or 1.0
+            cov_ref = cov_p * ppy_p
+            if float(np.min(np.linalg.eigvalsh(cov_ref))) < 1e-10:
+                cov_ref = cov_ref + (np.eye(len(labels)) * 1e-10)
+            if not bool(np.allclose(cov_mat, cov_ref, atol=0.05)):
+                return (
+                    False,
+                    "Portfolio covariance matrix differs from independent sleeve recomputation.",
+                )
+
+        return (
+            True,
+            f"Portfolio weights, PSD covariance, unit correlation, FX/dataset provenance, and "
+            f"risk contributions independently verified across {len(labels)} sleeves.",
+        )
 
     def invalidate_validation_run(
         self,

@@ -873,6 +873,7 @@ def test_validation_evidence_strict_integrity_and_expanded_phase54_verification(
         monte_carlo_experiment_id=mc_exp.id,
         bootstrap_experiment_id=bs_exp.id,
         overfitting_experiment_id=ov_exp.id,
+        portfolio_experiment_id=pr_exp.id,
     )
 
     ds_row = sess.get(HistoricalDatasetModel, ds_id)

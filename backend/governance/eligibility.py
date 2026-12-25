@@ -43,6 +43,7 @@ class EligibilityPolicyConfig:
     max_pbo: Decimal | None = Decimal("0.50")
     min_dsr: Decimal | None = None
     require_sensitivity_check: bool = False
+    require_portfolio_research: bool = False
     min_sample_bars: int = 60
     min_trades_count: int = 5
     max_position_pct_limit: Decimal = Decimal("1.00")
@@ -158,6 +159,7 @@ class ResearchEligibilityEvaluator:
             dataset=dataset,
             now_utc=now_utc,
             max_age_hours=policy.max_validation_age_hours,
+            require_portfolio_research=policy.require_portfolio_research,
         )
         if backtest.status != "SUCCEEDED" or not all_finite:
             val_failure_reasons.append("Backtest metrics incomplete or non-SUCCEEDED.")
@@ -674,6 +676,52 @@ class ResearchEligibilityEvaluator:
             ),
             {"max_position_pct": str(max_pos), "max_capital_allocation_pct": str(max_alloc)},
         )
+
+        # 18. Portfolio Research mandatory gate when required or linked on StrategyVersion
+        linked_port_id = rc.get("portfolio_experiment_id")
+        if policy.require_portfolio_research or linked_port_id is not None:
+            port_ok = False
+            port_msg = "Portfolio validation required but missing or failed."
+            if linked_port_id is None:
+                port_msg = (
+                    "require_portfolio_research=true but StrategyVersion has no linked "
+                    "portfolio_experiment_id."
+                )
+            elif latest_val is not None:
+                raw_sum = latest_val.results_summary_json or {}
+                raw_chk = raw_sum.get("checks") if isinstance(raw_sum, dict) else None
+                port_chk = (
+                    next(
+                        (
+                            c
+                            for c in raw_chk
+                            if isinstance(c, dict)
+                            and c.get("check") == "portfolio_math_verification"
+                        ),
+                        None,
+                    )
+                    if isinstance(raw_chk, list)
+                    else None
+                )
+                if port_chk is not None and port_chk.get("passed") is True and indep_ok:
+                    port_ok = True
+                    port_msg = str(port_chk.get("detail") or "Portfolio verification check passed.")
+                elif port_chk is not None:
+                    port_msg = str(port_chk.get("detail") or "Portfolio verification check failed.")
+                else:
+                    port_msg = (
+                        "ValidationRun is missing mandatory 'portfolio_math_verification' check."
+                    )
+            add_check(
+                "portfolio_validation",
+                "PORTFOLIO",
+                "PASS" if port_ok else "BLOCKED",
+                port_msg,
+                {
+                    "portfolio_experiment_id": linked_port_id,
+                    "required": policy.require_portfolio_research,
+                },
+            )
 
         overall = "BLOCKED" if blockers else ("REVIEW_REQUIRED" if warnings else "ELIGIBLE")
         return {

@@ -76,6 +76,7 @@ ACTION_ALLOWED_ROLES: dict[str, tuple[str, ...]] = {
     "DEPLOYMENT_RESUME": ("PORTFOLIO_MANAGER",),
     "DEPLOYMENT_REVISE": ("PORTFOLIO_MANAGER",),
     "DEPLOYMENT_ARCHIVE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
+    "VALIDATION_RUN": ("PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"),
     "VALIDATION_INVALIDATE": ("PORTFOLIO_MANAGER", "RISK_REVIEWER"),
 }
 
@@ -375,6 +376,7 @@ class PromotionGovernanceService:
         bootstrap_experiment_id: uuid.UUID | None = None,
         overfitting_experiment_id: uuid.UUID | None = None,
         sensitivity_experiment_id: uuid.UUID | None = None,
+        portfolio_experiment_id: uuid.UUID | None = None,
         idempotency_key: str | None = None,
         request_id: str = "governance-create-version",
     ) -> tuple[StrategyVersionModel, StrategyPromotionModel]:
@@ -422,12 +424,16 @@ class PromotionGovernanceService:
         risk_cfg["leverage"] = "1.0"
         risk_cfg["settlement"] = "CASH"
 
+        if portfolio_experiment_id is not None:
+            risk_cfg["portfolio_experiment_id"] = str(portfolio_experiment_id)
+
         for exp_id, exp_label, expected_type in (
             (walk_forward_experiment_id, "walk_forward_experiment_id", "WALK_FORWARD"),
             (monte_carlo_experiment_id, "monte_carlo_experiment_id", "ROBUSTNESS"),
             (bootstrap_experiment_id, "bootstrap_experiment_id", "ROBUSTNESS"),
             (overfitting_experiment_id, "overfitting_experiment_id", "ROBUSTNESS"),
             (sensitivity_experiment_id, "sensitivity_experiment_id", "ROBUSTNESS"),
+            (portfolio_experiment_id, "portfolio_experiment_id", "PORTFOLIO_RESEARCH"),
         ):
             if exp_id is not None:
                 exp = session.get(ResearchExperimentModel, exp_id)
@@ -669,9 +675,10 @@ class PromotionGovernanceService:
                 version=sv,
                 to_state="RESEARCH_VALIDATION_PENDING",
                 action="SUBMITTED_FOR_VALIDATION",
-                actor=actor.strip() or "researcher",
+                actor="system:eligibility_evaluator",
                 request_id=request_id,
                 reason="Submitted strategy version to research eligibility gate.",
+                evidence={"untrusted_client_actor_claim": actor.strip() or None},
             )
 
         calendar = session.get(TradingCalendarModel, sv.calendar_code)
@@ -708,10 +715,14 @@ class PromotionGovernanceService:
             version=sv,
             to_state=target_state,
             action="ELIGIBILITY_EVALUATED",
-            actor=actor.strip() or "researcher",
+            actor="system:eligibility_evaluator",
             request_id=request_id,
             reason=f"Research eligibility evaluated as {overall}.",
-            evidence={"overall_status": overall, "summary": report.get("summary")},
+            evidence={
+                "overall_status": overall,
+                "summary": report.get("summary"),
+                "untrusted_client_actor_claim": actor.strip() or None,
+            },
         )
         return promo, report
 
@@ -841,6 +852,9 @@ class PromotionGovernanceService:
         max_val_hours = int(
             str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
         )
+        req_portfolio = bool(
+            (promo.eligibility_policy_json or {}).get("require_portfolio_research", False)
+        )
         val_failures = verify_persisted_validation_evidence(
             latest_val,
             version=sv,
@@ -848,6 +862,7 @@ class PromotionGovernanceService:
             dataset=dataset,
             now_utc=now_utc,
             max_age_hours=max_val_hours,
+            require_portfolio_research=req_portfolio,
         )
         if val_failures or latest_val is None:
             raise ConflictError(
@@ -1141,6 +1156,9 @@ class PromotionGovernanceService:
         act_max_age = int(
             str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
         )
+        act_req_portfolio = bool(
+            (promo.eligibility_policy_json or {}).get("require_portfolio_research", False)
+        )
         act_val_failures = verify_persisted_validation_evidence(
             act_val,
             version=sv,
@@ -1148,6 +1166,7 @@ class PromotionGovernanceService:
             dataset=dataset,
             now_utc=datetime.now(UTC),
             max_age_hours=act_max_age,
+            require_portfolio_research=act_req_portfolio,
         )
         if act_val_failures:
             raise ConflictError(
@@ -1800,17 +1819,32 @@ class PromotionGovernanceService:
         session: Session,
         strategy_version_id: uuid.UUID,
         *,
-        actor: str = "validation_runner",
+        actor: str | None = None,
+        provided_token: str | None = None,
         portfolio_experiment_id: uuid.UUID | None = None,
         idempotency_key: str | None = None,
         request_id: str = "governance-validate",
     ) -> ValidationRunModel:
-        """Execute and persist independent verification checks for a StrategyVersion."""
+        """Execute machine-generated independent checks; never trusts unauthenticated actor."""
+        auth_trigger: str | None = None
+        if provided_token is not None and provided_token.strip():
+            auth_trigger, _ = self.validate_reviewer_authorization(
+                required_action="VALIDATION_RUN",
+                claimed_reviewer_id=actor,
+                provided_token=provided_token,
+            )
+        sv = session.get(StrategyVersionModel, strategy_version_id)
+        eff_port_id = portfolio_experiment_id
+        if eff_port_id is None and sv is not None:
+            raw_pid = (sv.risk_config_json or {}).get("portfolio_experiment_id")
+            if raw_pid:
+                eff_port_id = uuid.UUID(str(raw_pid))
         return self._verifier.run_validation(
             session,
             strategy_version_id,
-            actor=actor,
-            portfolio_experiment_id=portfolio_experiment_id,
+            authenticated_trigger=auth_trigger,
+            untrusted_client_actor_claim=actor,
+            portfolio_experiment_id=eff_port_id,
             idempotency_key=idempotency_key,
             request_id=request_id,
         )

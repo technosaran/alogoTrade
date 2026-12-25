@@ -367,6 +367,39 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     pg_gov_sess, pg_sv.id, actor="pg-validator"
                 )
                 assert pg_val.validation_status == "PASSED"
+                assert pg_val.validated_by == "system:independent_verifier"
+                val_ctx = (pg_val.results_summary_json or {}).get("execution_context")
+                assert isinstance(val_ctx, dict)
+                assert val_ctx.get("untrusted_client_actor_claim") == "pg-validator"
+                pg_sv_unlinked, pg_promo_unlinked = gov_svc.create_strategy_version(
+                    pg_gov_sess,
+                    backtest_run_id=bt_run.id,
+                    created_by="pg-researcher",
+                )
+                assert (
+                    gov_svc.run_independent_validation(
+                        pg_gov_sess, pg_sv_unlinked.id
+                    ).validation_status
+                    == "PASSED"
+                )
+                pg_promo_blocked, pg_blocked_rep = gov_svc.evaluate_eligibility(
+                    pg_gov_sess,
+                    pg_promo_unlinked.id,
+                    policy=EligibilityPolicyConfig(
+                        require_walk_forward=False,
+                        require_verified_calendar=False,
+                        require_portfolio_research=True,
+                        max_drawdown_pct=None,
+                        max_annualized_volatility_pct=None,
+                        min_sample_bars=5,
+                        min_trades_count=0,
+                    ),
+                    actor="pg-researcher",
+                )
+                assert pg_promo_blocked.current_state == "NOT_ELIGIBLE"
+                blocked_list = pg_blocked_rep.get("blockers", [])
+                assert isinstance(blocked_list, list)
+                assert any("portfolio" in str(b).lower() for b in blocked_list)
                 pg_promo_eval, pg_rep = gov_svc.evaluate_eligibility(
                     pg_gov_sess,
                     pg_promo.id,

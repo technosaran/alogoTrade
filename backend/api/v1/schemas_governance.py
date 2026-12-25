@@ -28,6 +28,7 @@ class EligibilityPolicyRequest(BaseModel):
     max_pbo: StrictDecimal | None = Decimal("0.50")
     min_dsr: StrictDecimal | None = None
     require_sensitivity_check: bool = False
+    require_portfolio_research: bool = False
     min_sample_bars: int = Field(default=60, ge=10, le=100000)
     min_trades_count: int = Field(default=5, ge=0, le=10000)
     max_position_pct_limit: StrictDecimal = Decimal("1.00")
@@ -43,6 +44,7 @@ class CreateStrategyVersionRequest(BaseModel):
     bootstrap_experiment_id: uuid.UUID | None = None
     overfitting_experiment_id: uuid.UUID | None = None
     sensitivity_experiment_id: uuid.UUID | None = None
+    portfolio_experiment_id: uuid.UUID | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 

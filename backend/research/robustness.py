@@ -3,7 +3,9 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
+import hashlib
 import itertools
+import json
 import math
 import uuid
 
@@ -1514,13 +1516,21 @@ class RobustnessAnalysisService:
             "pbo_analysis": pbo_report,
             "overfitting_warning_triggered": overfitting_risk_flag,
         }
-        assumptions = {
+        assumptions: dict[str, object] = {
             "min_dsr_observations": MIN_DSR_OBSERVATIONS,
             "periods_per_year": periods_per_year,
             "annualization_basis": annualization_basis,
+            "effective_trials_tested": effective_trials,
             "multiple_testing_awareness": f"Evaluated against {effective_trials} trial(s).",
             "disclaimer": "Statistical overfitting diagnostics cannot prove future OOS edge.",
         }
+        if pbo_matrix is not None and int(pbo_matrix.size) <= 25_000:
+            mat_list = [[round(float(val), 12) for val in row] for row in pbo_matrix.tolist()]
+            mat_bytes = json.dumps(mat_list, separators=(",", ":")).encode("utf-8")
+            assumptions["cscv_source_matrix"] = mat_list
+            assumptions["cscv_source_matrix_sha256"] = hashlib.sha256(mat_bytes).hexdigest()
+            assumptions["cscv_partitions"] = pbo_report.get("partitions_s", cscv_partitions)
+            assumptions["cscv_std_tolerance"] = DEFAULT_PBO_STD_TOLERANCE
         now_utc = datetime.now(UTC)
         exp = ResearchExperimentModel(
             experiment_type="ROBUSTNESS",

@@ -208,6 +208,7 @@ def create_strategy_version(
         bootstrap_experiment_id=body.bootstrap_experiment_id,
         overfitting_experiment_id=body.overfitting_experiment_id,
         sensitivity_experiment_id=body.sensitivity_experiment_id,
+        portfolio_experiment_id=body.portfolio_experiment_id,
         idempotency_key=body.idempotency_key,
         request_id=request_id,
     )
@@ -315,6 +316,7 @@ def evaluate_promotion_eligibility(
         max_pbo=p_req.max_pbo,
         min_dsr=p_req.min_dsr,
         require_sensitivity_check=p_req.require_sensitivity_check,
+        require_portfolio_research=p_req.require_portfolio_research,
         min_sample_bars=p_req.min_sample_bars,
         min_trades_count=p_req.min_trades_count,
         max_position_pct_limit=p_req.max_position_pct_limit,
@@ -390,12 +392,14 @@ def run_version_validation(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[ValidationRunResponse]:
     """Execute independent quant reference verification and persist ValidationRunModel."""
     val_run = PromotionGovernanceService(settings=settings).run_independent_validation(
         session,
         version_id,
         actor=body.actor,
+        provided_token=x_reviewer_token,
         portfolio_experiment_id=body.portfolio_experiment_id,
         idempotency_key=body.idempotency_key,
         request_id=request_id,

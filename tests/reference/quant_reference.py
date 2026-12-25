@@ -612,3 +612,113 @@ def build_reference_datasets() -> dict[str, dict[str, object]]:
         "multi_asset_matrix": {"matrix": multi_asset_mat},
         "collinear_matrix": {"matrix": collinear_mat},
     }
+
+
+def build_phase553_hand_calculated_fixtures() -> dict[str, dict[str, object]]:
+    """Fixed hand-calculated fixtures for Phase 5.5.3 independent verification tests."""
+    # 1. Analytical 2-asset portfolio covariance, correlation, volatility & risk contributions
+    # Series A: [+2%, -2%, +2%, -2%], Series B: [+1%, -1%, +1%, -1%] (n=4, ddof=1)
+    # Var(A)= (4 * 0.0004)/3 = 0.00053333..., Var(B)= 0.00013333..., Cov(A,B)= 0.00026666...
+    # Correlation(A, B) = +1.0; Equal weight [0.5, 0.5] -> sigma_bar = 0.015 * sqrt(4/3)
+    s_a = [0.02, -0.02, 0.02, -0.02]
+    s_b = [0.01, -0.01, 0.01, -0.01]
+    port_mat = np.column_stack([s_a, s_b])
+    port_w = np.asarray([0.5, 0.5], dtype=float)
+    cov_bar_exact = (port_mat.T @ port_mat) / 3.0
+    cov_ann_exact = cov_bar_exact * 252.0
+    port_vol_ann_exact = math.sqrt(float(port_w @ cov_ann_exact @ port_w))
+    rc_exact = (
+        (port_w * ((cov_ann_exact @ port_w) / port_vol_ann_exact)) / port_vol_ann_exact * 100.0
+    )
+
+    # 2. Monte Carlo & Bootstrap fixed deterministic series (12 trades, 24 bar returns)
+    mc_trades = [
+        Decimal("500"),
+        Decimal("-200"),
+        Decimal("350"),
+        Decimal("-150"),
+        Decimal("400"),
+        Decimal("250"),
+        Decimal("-300"),
+        Decimal("600"),
+        Decimal("-100"),
+        Decimal("450"),
+        Decimal("150"),
+        Decimal("-50"),
+    ]
+    mc_returns = [
+        Decimal("0.012"),
+        Decimal("-0.006"),
+        Decimal("0.018"),
+        Decimal("-0.004"),
+        Decimal("0.009"),
+        Decimal("0.015"),
+        Decimal("-0.011"),
+        Decimal("0.021"),
+        Decimal("-0.005"),
+        Decimal("0.007"),
+        Decimal("0.014"),
+        Decimal("-0.003"),
+        Decimal("0.010"),
+        Decimal("-0.008"),
+        Decimal("0.019"),
+        Decimal("-0.002"),
+        Decimal("0.011"),
+        Decimal("0.006"),
+        Decimal("-0.009"),
+        Decimal("0.016"),
+        Decimal("0.004"),
+        Decimal("-0.007"),
+        Decimal("0.013"),
+        Decimal("0.008"),
+    ]
+
+    # 3. CSCV PBO hand-verified 4x24 matrix containing 1 constant zero-variance trial + 3 active
+    # Trial 0: strictly constant 0 (must be excluded in all partitions)
+    # Trial 1: steady positive (+1%, +2% alternating)
+    # Trial 2: strong first half, weak negative second half (overfitted IS winner that fails OOS)
+    # Trial 3: moderate positive throughout
+    t0 = [0.0] * 24
+    t1 = [0.01 if i % 2 == 0 else 0.02 for i in range(24)]
+    t2 = ([0.04, 0.05] * 6) + ([-0.03, -0.02] * 6)
+    t3 = [0.008, 0.012] * 12
+    pbo_mat_with_zero = np.asarray([t0, t1, t2, t3], dtype=float)
+
+    # 4. Zero-variance / insufficient-sample fixture
+    zero_var_returns = [0.0] * 25
+    short_returns = [0.01, -0.01, 0.02]
+
+    return {
+        "portfolio": {
+            "matrix": port_mat,
+            "weights": port_w,
+            "cov_ann": cov_ann_exact,
+            "expected_corr_ab": 1.0,
+            "expected_port_vol_ann": port_vol_ann_exact,
+            "expected_rc_pct": rc_exact,
+        },
+        "mc_bootstrap": {
+            "trades": mc_trades,
+            "returns": mc_returns,
+            "initial_capital": Decimal("100000.00"),
+        },
+        "dsr_pbo": {
+            "pbo_matrix": pbo_mat_with_zero,
+            "expected_pbo": reference_cscv_pbo(pbo_mat_with_zero, num_partitions=4),
+            "expected_dsr": reference_deflated_sharpe_ratio(
+                [float(r) for r in mc_returns],
+                num_trials=4,
+            ),
+        },
+        "unavailable_cases": {
+            "zero_variance_returns": zero_var_returns,
+            "short_returns": short_returns,
+            "expected_zero_var_dsr": reference_deflated_sharpe_ratio(
+                zero_var_returns, num_trials=3
+            ),
+            "expected_short_dsr": reference_deflated_sharpe_ratio(short_returns, num_trials=3),
+            "expected_all_zero_pbo": reference_cscv_pbo(
+                np.zeros((3, 24), dtype=float), num_partitions=4
+            ),
+        },
+    }

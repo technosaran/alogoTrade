@@ -179,14 +179,24 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 promo_id = sv_res.json()["data"]["promotion"]["id"]
                 assert sv_res.json()["data"]["promotion"]["current_state"] == "DRAFT"
 
-                # 1b. Run genuine independent quant verification before eligibility gate
+                # 1b. Machine independent quant verification (never trusts client actor claim)
                 val_res = client.post(
                     f"/api/v1/governance/versions/{sv_id}/validate",
-                    json={"actor": "saran"},
+                    json={"actor": "spoofed_client_actor"},
                 )
                 assert val_res.status_code == 201
-                assert val_res.json()["data"]["validation_status"] == "PASSED"
-                assert val_res.json()["data"]["failed_check_count"] == 0
+                val_data = val_res.json()["data"]
+                assert val_data["validation_status"] == "PASSED"
+                assert val_data["failed_check_count"] == 0
+                assert val_data["validated_by"] == "system:independent_verifier"
+                assert (
+                    val_data["results_summary"]["execution_context"]["trigger_authenticated"]
+                    is False
+                )
+                assert (
+                    val_data["results_summary"]["execution_context"]["untrusted_client_actor_claim"]
+                    == "spoofed_client_actor"
+                )
 
                 # 2. Evaluate research eligibility
                 ev_res = client.post(
