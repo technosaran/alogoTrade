@@ -1156,15 +1156,10 @@ class PromotionGovernanceService:
             raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
         if account.environment != ExecutionEnvironment.PAPER.value:
             raise DomainValidationError("Promotions may only deploy to PAPER portfolio accounts.")
-        committed_capital = _committed_paper_capital(session, account.id)
-        available_for_deployment = round_money(
-            account.cash_balance - account.reserved_cash - committed_capital
-        )
-        if starting_paper_capital > available_for_deployment:
+        if starting_paper_capital > account.cash_balance:
             raise DomainValidationError(
-                f"starting_paper_capital ({starting_paper_capital}) exceeds unallocated PAPER "
-                f"account cash ({available_for_deployment}; balance={account.cash_balance}, "
-                f"reserved={account.reserved_cash}, committed={committed_capital})."
+                f"starting_paper_capital ({starting_paper_capital}) exceeds PAPER account "
+                f"cash balance ({account.cash_balance})."
             )
 
         universe = list(sv.instrument_universe_json or [])
@@ -1235,6 +1230,17 @@ class PromotionGovernanceService:
             raise ConflictError(
                 f"Active/ready deployment '{conflicting_same_strategy.id}' already exists for "
                 f"{sv.strategy_id} on account '{account.id}' / instrument '{instrument.id}'."
+            )
+
+        committed_capital = _committed_paper_capital(session, account.id)
+        available_for_deployment = round_money(
+            account.cash_balance - account.reserved_cash - committed_capital
+        )
+        if starting_paper_capital > available_for_deployment:
+            raise DomainValidationError(
+                f"starting_paper_capital ({starting_paper_capital}) exceeds unallocated PAPER "
+                f"account cash ({available_for_deployment}; balance={account.cash_balance}, "
+                f"reserved={account.reserved_cash}, committed={committed_capital})."
             )
 
         clean_gap = gap_policy.strip().upper()
