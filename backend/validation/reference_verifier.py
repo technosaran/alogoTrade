@@ -1715,6 +1715,40 @@ class IndependentValidationService:
 
         return True, "DSR and CSCV PBO independently recomputed and verified."
 
+    @staticmethod
+    def _parse_strict_finite(val: object) -> float | None:
+        if val is None or isinstance(val, (bool, list, dict)):
+            return None
+        s = str(val).strip()
+        if not s or s in {"Unavailable", "None", "nan", "NaN", "inf", "-inf", "Infinity"}:
+            return None
+        try:
+            f = float(s)
+        except Exception:
+            return None
+        return f if math.isfinite(f) else None
+
+    @staticmethod
+    def _parse_iso_utc(val: object) -> datetime | None:
+        if isinstance(val, datetime):
+            return (val if val.tzinfo else val.replace(tzinfo=UTC)).astimezone(UTC)
+        if not isinstance(val, str) or not val.strip():
+            return None
+        try:
+            dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+        except Exception:
+            return None
+        return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).astimezone(UTC)
+
+    @staticmethod
+    def _parse_strict_uuid(val: object) -> uuid.UUID | None:
+        if not isinstance(val, str) or not val.strip():
+            return None
+        try:
+            return uuid.UUID(val.strip())
+        except Exception:
+            return None
+
     def _verify_portfolio(
         self,
         *,
@@ -1723,50 +1757,129 @@ class IndependentValidationService:
         pr_run: PortfolioResearchRunModel | None,
         sv: StrategyVersionModel,
     ) -> tuple[bool, str]:
-        if pr_exp is None or pr_exp.status != "COMPLETED" or pr_run is None:
-            return False, "Linked PortfolioResearchRun missing or incomplete."
-        if not (
-            pr_run.estimation_start <= pr_run.estimation_end < pr_run.oos_start <= pr_run.oos_end
+        if (
+            pr_exp is None
+            or pr_exp.status != "COMPLETED"
+            or pr_exp.experiment_type != "PORTFOLIO_RESEARCH"
+            or pr_run is None
         ):
-            return False, "Portfolio estimation/OOS split overlaps (look-ahead violation)."
+            return False, "Linked PortfolioResearchRun missing or incomplete."
 
-        cons = dict(pr_run.constraints_json or {})
-        if not bool(cons.get("long_only", False)):
+        est_start_u = self._parse_iso_utc(pr_run.estimation_start)
+        est_end_u = self._parse_iso_utc(pr_run.estimation_end)
+        oos_start_u = self._parse_iso_utc(pr_run.oos_start)
+        oos_end_u = self._parse_iso_utc(pr_run.oos_end)
+        if (
+            est_start_u is None
+            or est_end_u is None
+            or oos_start_u is None
+            or oos_end_u is None
+            or not (est_start_u <= est_end_u < oos_start_u <= oos_end_u)
+        ):
+            return False, "Portfolio estimation/OOS split overlaps or has invalid timestamps."
+
+        if not isinstance(pr_run.constraints_json, dict):
+            return False, "Portfolio constraints_json missing or malformed."
+        cons = dict(pr_run.constraints_json)
+        if cons.get("long_only") is not True:
             return False, "Portfolio long_only invariant violated."
         if cons.get("missing_observation_policy") != "INNER_JOIN_EXCLUDE_NEVER_ZERO_FILL":
             return False, "Portfolio missing observation policy invalid."
 
-        weights_d = dict(pr_run.weights_json or {})
+        if (
+            not isinstance(pr_run.weights_json, dict)
+            or not isinstance(pr_run.covariance_matrix_json, dict)
+            or not isinstance(pr_run.correlation_matrix_json, dict)
+            or not isinstance(pr_run.risk_contributions_json, dict)
+        ):
+            return False, "Portfolio weights, matrices, or risk contributions are malformed."
+
+        weights_d = dict(pr_run.weights_json)
+        cov_d = dict(pr_run.covariance_matrix_json)
+        corr_d = dict(pr_run.correlation_matrix_json)
+        rc_d = dict(pr_run.risk_contributions_json)
         labels = list(weights_d.keys())
-        if len(labels) < 2:
+        n_sleeves = len(labels)
+        if n_sleeves < 2:
             return False, "Portfolio requires >= 2 sleeves."
-        w_vec = np.array([float(weights_d[k]) for k in labels], dtype=np.float64)
-        min_w = _opt_float(cons.get("min_weight")) or 0.0
-        max_w = _opt_float(cons.get("max_weight")) or 1.0
+        label_set = set(labels)
+        if (
+            set(cov_d.keys()) != label_set
+            or set(corr_d.keys()) != label_set
+            or set(rc_d.keys()) != label_set
+        ):
+            return (
+                False,
+                "Portfolio covariance/correlation/risk_contributions keys mismatch sleeves.",
+            )
+
+        w_vals: list[float] = []
+        rc_vals: list[float] = []
+        for lbl in labels:
+            w_num = self._parse_strict_finite(weights_d.get(lbl))
+            rc_num = self._parse_strict_finite(rc_d.get(lbl))
+            if w_num is None or rc_num is None:
+                return False, f"Missing or non-finite weight/risk contribution for '{lbl}'."
+            w_vals.append(w_num)
+            rc_vals.append(rc_num)
+
+        cov_rows: list[list[float]] = []
+        corr_rows: list[list[float]] = []
+        for r_key in labels:
+            c_row_obj = cov_d.get(r_key)
+            r_row_obj = corr_d.get(r_key)
+            if not isinstance(c_row_obj, dict) or not isinstance(r_row_obj, dict):
+                return False, f"Missing covariance or correlation row for '{r_key}'."
+            if set(c_row_obj.keys()) != label_set or set(r_row_obj.keys()) != label_set:
+                return False, f"Missing or unexpected matrix cells in row '{r_key}'."
+            cov_r: list[float] = []
+            corr_r: list[float] = []
+            for c_key in labels:
+                cv = self._parse_strict_finite(c_row_obj.get(c_key))
+                rv = self._parse_strict_finite(r_row_obj.get(c_key))
+                if cv is None or rv is None:
+                    return (
+                        False,
+                        f"Missing or non-finite covariance/correlation at ({r_key}, {c_key}).",
+                    )
+                cov_r.append(cv)
+                corr_r.append(rv)
+            cov_rows.append(cov_r)
+            corr_rows.append(corr_r)
+
+        w_vec = np.asarray(w_vals, dtype=np.float64)
+        rc_vec = np.asarray(rc_vals, dtype=np.float64)
+        cov_mat = np.asarray(cov_rows, dtype=np.float64)
+        corr_mat = np.asarray(corr_rows, dtype=np.float64)
+        if (
+            w_vec.shape != (n_sleeves,)
+            or rc_vec.shape != (n_sleeves,)
+            or cov_mat.shape != (n_sleeves, n_sleeves)
+            or corr_mat.shape != (n_sleeves, n_sleeves)
+            or not bool(np.all(np.isfinite(w_vec)))
+            or not bool(np.all(np.isfinite(rc_vec)))
+            or not bool(np.all(np.isfinite(cov_mat)))
+            or not bool(np.all(np.isfinite(corr_mat)))
+        ):
+            return False, "Portfolio vectors/matrices failed dimension or finiteness check."
+
+        min_w = self._parse_strict_finite(cons.get("min_weight"))
+        max_w = self._parse_strict_finite(cons.get("max_weight"))
+        if (
+            min_w is None
+            or max_w is None
+            or min_w < 0.0
+            or max_w <= 0.0
+            or max_w > 1.0
+            or min_w > max_w
+        ):
+            return False, "Portfolio min_weight/max_weight constraints invalid or missing."
         if (
             abs(float(np.sum(w_vec)) - 1.0) > 0.0002
             or bool(np.any(w_vec < min_w - 0.0001))
             or bool(np.any(w_vec > max_w + 0.0001))
         ):
             return False, "Portfolio weights violate [min_weight, max_weight] or sum != 1.0."
-
-        cov_d = dict(pr_run.covariance_matrix_json or {})
-        corr_d = dict(pr_run.correlation_matrix_json or {})
-        rc_d = dict(pr_run.risk_contributions_json or {})
-
-        def _sub_val(mat_d: dict[str, object], r_key: str, c_key: str) -> float:
-            row_obj = mat_d.get(r_key)
-            if not isinstance(row_obj, dict):
-                return 0.0
-            return float(str(row_obj.get(c_key, "0")))
-
-        cov_mat = np.array(
-            [[_sub_val(cov_d, r, c) for c in labels] for r in labels], dtype=np.float64
-        )
-        corr_mat = np.array(
-            [[_sub_val(corr_d, r, c) for c in labels] for r in labels], dtype=np.float64
-        )
-        rc_vec = np.array([float(rc_d[k]) for k in labels], dtype=np.float64)
 
         sym_cov = 0.5 * (cov_mat + cov_mat.T)
         if not bool(np.allclose(cov_mat, cov_mat.T, atol=1e-6)):
@@ -1784,147 +1897,310 @@ class IndependentValidationService:
         if abs(float(np.sum(rc_vec)) - 100.0) > 0.05:
             return False, "Portfolio risk contributions do not sum to 100%."
 
-        p_vol = math.sqrt(max(0.0, float(w_vec @ cov_mat @ w_vec)))
-        if p_vol > 1e-12:
-            rc_abs_ref = w_vec * ((cov_mat @ w_vec) / p_vol)
-            rc_denom_ref = float(np.sum(rc_abs_ref))
-            if rc_denom_ref > 1e-12:
-                rc_pct_ref = (rc_abs_ref / rc_denom_ref) * 100.0
-                if not bool(np.allclose(rc_vec, rc_pct_ref, atol=0.1)):
-                    return False, "Portfolio risk contributions mismatch independent calculation."
-        prod_p_vol = _opt_float(
-            (pr_run.in_sample_metrics_json or {}).get("annualized_volatility_pct")
-        )
-        if prod_p_vol is not None and abs((p_vol * 100.0) - prod_p_vol) > 0.05:
+        # Require persisted backtest_run_ids for every sleeve (no bypass)
+        if not isinstance(pr_exp.config_json, dict):
+            return False, "Portfolio config_json missing or malformed."
+        cfg = dict(pr_exp.config_json)
+        cfg_sleeves = cfg.get("sleeves")
+        if cfg_sleeves is not None and (not isinstance(cfg_sleeves, list) or cfg_sleeves != labels):
+            return False, "Portfolio config_json sleeves do not match persisted weights labels."
+
+        raw_bt_ids = cfg.get("backtest_run_ids")
+        if not isinstance(raw_bt_ids, list) or len(raw_bt_ids) != n_sleeves:
             return (
                 False,
-                f"Portfolio volatility mismatch (prod={prod_p_vol}, ref={p_vol * 100.0:.4f}).",
+                "Portfolio config_json must contain backtest_run_ids matching every sleeve.",
             )
+        bt_ids: list[uuid.UUID] = []
+        for rid in raw_bt_ids:
+            parsed_id = self._parse_strict_uuid(rid)
+            if parsed_id is None:
+                return False, f"Portfolio contains invalid sleeve backtest_run_id '{rid}'."
+            bt_ids.append(parsed_id)
+        if len(set(bt_ids)) != len(bt_ids):
+            return False, "Portfolio contains duplicate sleeve backtest_run_ids."
 
-        # Verify FX dataset provenance if mixed-currency FX conversions were applied
-        fx_used = cons.get("fx_datasets_used") or []
-        base_ccy = str(cons.get("currency", "")).upper()
-        common_tf = str(cons.get("timeframe", ""))
+        base_ccy = str(cons.get("currency", "")).strip().upper()
+        common_tf = str(cons.get("timeframe", "")).strip()
+        expected_cal = str(cons.get("calendar_code", "")).strip().upper()
+        est_ratio = self._parse_strict_finite(cons.get("estimation_ratio"))
+        if not base_ccy or not common_tf or not expected_cal:
+            return False, "Portfolio missing currency, timeframe, or calendar_code metadata."
+        if est_ratio is None or not (0.20 < est_ratio < 0.90):
+            return False, "Portfolio estimation_ratio missing or out of (0.20, 0.90)."
+
+        raw_fx_used = cons.get("fx_datasets_used")
+        if raw_fx_used is None:
+            fx_used: list[object] = []
+        elif isinstance(raw_fx_used, list):
+            fx_used = raw_fx_used
+        else:
+            return False, "Portfolio fx_datasets_used metadata malformed."
+
         fx_bars_by_ccy: dict[str, dict[datetime, float]] = {}
-        if isinstance(fx_used, list):
-            for fx_entry in fx_used:
-                if not isinstance(fx_entry, dict):
-                    return False, "Malformed FX provenance entry."
-                fx_ds_id = uuid.UUID(str(fx_entry["fx_dataset_id"]))
-                fx_ds = session.get(HistoricalDatasetModel, fx_ds_id)
-                if fx_ds is None or fx_ds.checksum_sha256 != fx_entry.get("fx_checksum_sha256"):
-                    return False, "FX dataset missing or checksum mismatch."
-                fx_inst = session.get(InstrumentModel, fx_ds.instrument_id)
-                if fx_inst is None or fx_inst.asset_class != "FX":
-                    return False, "FX provenance dataset does not reference an FX instrument."
-                src_ccy = str(fx_entry.get("from_currency", "")).upper()
-                if (
-                    fx_ds.timeframe != common_tf
-                    or (fx_inst.quote_currency or "").upper() != base_ccy
-                    or (fx_inst.base_currency or "").upper() != src_ccy
-                ):
-                    return (
-                        False,
-                        "FX dataset direction/timeframe does not match portfolio provenance.",
-                    )
-                fx_bars = list(
-                    session.execute(
-                        select(HistoricalDatasetBarModel)
-                        .where(HistoricalDatasetBarModel.dataset_id == fx_ds.id)
-                        .order_by(HistoricalDatasetBarModel.bar_timestamp.asc())
-                    )
-                    .scalars()
-                    .all()
-                )
-                fx_map: dict[datetime, float] = {}
-                for prev_b, cur_b in zip(fx_bars, fx_bars[1:], strict=False):
-                    if prev_b.close > ZERO:
-                        ts_u = (
-                            cur_b.bar_timestamp
-                            if cur_b.bar_timestamp.tzinfo
-                            else cur_b.bar_timestamp.replace(tzinfo=UTC)
-                        ).astimezone(UTC)
-                        fx_map[ts_u] = float((cur_b.close - prev_b.close) / prev_b.close)
-                fx_bars_by_ccy[src_ccy] = fx_map
-
-        # Independent recomputation from persisted sleeve backtest equity curves when available
-        raw_bt_ids = (pr_exp.config_json or {}).get("backtest_run_ids")
-        if isinstance(raw_bt_ids, list) and len(raw_bt_ids) == len(labels):
-            bt_ids = [uuid.UUID(str(rid)) for rid in raw_bt_ids]
-            sleeve_maps: list[dict[datetime, float]] = []
-            seen_datasets: set[uuid.UUID] = set()
-            seen_tfs: set[str] = set()
-            seen_cals: set[str] = set()
-            for r_id in bt_ids:
-                bt = session.get(BacktestRunModel, r_id)
-                if bt is None:
-                    return False, f"Portfolio sleeve backtest '{r_id}' missing."
-                inst = session.get(InstrumentModel, bt.instrument_id)
-                if inst is None:
-                    return False, "Portfolio sleeve instrument missing."
-                seen_datasets.add(bt.dataset_id)
-                seen_tfs.add(bt.timeframe)
-                seen_cals.add(inst.calendar_code)
-                eqs = list(
-                    session.execute(
-                        select(BacktestEquityPointModel)
-                        .where(BacktestEquityPointModel.backtest_run_id == bt.id)
-                        .order_by(BacktestEquityPointModel.bar_index.asc())
-                    )
-                    .scalars()
-                    .all()
-                )
-                rmap: dict[datetime, float] = {}
-                ccy = inst.currency.upper()
-                fx_m = fx_bars_by_ccy.get(ccy)
-                for prev_e, cur_e in zip(eqs, eqs[1:], strict=False):
-                    if prev_e.equity <= ZERO:
-                        continue
-                    ts_u = (
-                        cur_e.bar_timestamp
-                        if cur_e.bar_timestamp.tzinfo
-                        else cur_e.bar_timestamp.replace(tzinfo=UTC)
-                    ).astimezone(UTC)
-                    r_loc = float((cur_e.equity - prev_e.equity) / prev_e.equity)
-                    if ccy != base_ccy:
-                        if fx_m is None or ts_u not in fx_m:
-                            continue
-                        r_loc = ((1.0 + r_loc) * (1.0 + fx_m[ts_u])) - 1.0
-                    rmap[ts_u] = r_loc
-                sleeve_maps.append(rmap)
-
-            if seen_tfs != {common_tf} or seen_cals != {str(cons.get("calendar_code", ""))}:
-                return False, "Portfolio sleeve timeframe/calendar mismatch against constraints."
-            if sv.backtest_run_id in bt_ids and sv.dataset_id not in seen_datasets:
-                return False, "StrategyVersion dataset missing from portfolio sleeves."
-
-            common_ts = sorted(set.intersection(*(set(m.keys()) for m in sleeve_maps)))
-            if len(common_ts) < 20:
-                return False, "Independent portfolio join has < 20 overlapping timestamps."
-            est_ratio = _opt_float(cons.get("estimation_ratio")) or 0.60
-            split_idx = max(10, int(len(common_ts) * est_ratio))
-            est_mat = np.asarray(
-                [[sleeve_maps[j][ts] for j in range(len(labels))] for ts in common_ts[:split_idx]],
-                dtype=np.float64,
-            )
-            cov_raw = np.cov(est_mat, rowvar=False, ddof=1)
-            cov_s = 0.5 * (cov_raw + cov_raw.T)
-            eigs, vecs = np.linalg.eigh(cov_s)
-            cov_p = (vecs * np.maximum(eigs, 0.0)) @ vecs.T
-            ppy_p = _opt_float(cons.get("periods_per_year")) or 1.0
-            cov_ref = cov_p * ppy_p
-            if float(np.min(np.linalg.eigvalsh(cov_ref))) < 1e-10:
-                cov_ref = cov_ref + (np.eye(len(labels)) * 1e-10)
-            if not bool(np.allclose(cov_mat, cov_ref, atol=0.05)):
+        for fx_entry in fx_used:
+            if not isinstance(fx_entry, dict):
+                return False, "Malformed FX provenance entry."
+            fx_ds_id = self._parse_strict_uuid(fx_entry.get("fx_dataset_id"))
+            fx_sha = fx_entry.get("fx_checksum_sha256")
+            src_ccy = str(fx_entry.get("from_currency", "")).strip().upper()
+            to_ccy = str(fx_entry.get("to_currency", base_ccy)).strip().upper()
+            if (
+                fx_ds_id is None
+                or not isinstance(fx_sha, str)
+                or len(fx_sha) != 64
+                or not src_ccy
+                or to_ccy != base_ccy
+            ):
+                return False, "Malformed FX dataset provenance fields."
+            fx_ds = session.get(HistoricalDatasetModel, fx_ds_id)
+            if (
+                fx_ds is None
+                or fx_ds.status not in {"VALID", "INCOMPLETE_GAPS"}
+                or fx_ds.checksum_sha256 != fx_sha
+            ):
+                return False, "FX dataset missing, invalid status, or checksum mismatch."
+            fx_inst = session.get(InstrumentModel, fx_ds.instrument_id)
+            if fx_inst is None or fx_inst.asset_class != "FX":
+                return False, "FX provenance dataset does not reference an FX instrument."
+            if (
+                fx_ds.timeframe != common_tf
+                or (fx_inst.quote_currency or "").upper() != base_ccy
+                or (fx_inst.base_currency or "").upper() != src_ccy
+            ):
                 return (
                     False,
-                    "Portfolio covariance matrix differs from independent sleeve recomputation.",
+                    "FX dataset direction/timeframe does not match portfolio provenance.",
                 )
+            fx_bars = list(
+                session.execute(
+                    select(HistoricalDatasetBarModel)
+                    .where(HistoricalDatasetBarModel.dataset_id == fx_ds.id)
+                    .order_by(HistoricalDatasetBarModel.bar_timestamp.asc())
+                )
+                .scalars()
+                .all()
+            )
+            if len(fx_bars) < 2:
+                return False, f"FX dataset '{fx_ds.id}' has fewer than 2 bars."
+            fx_map: dict[datetime, float] = {}
+            prev_fx_ts: datetime | None = None
+            prev_fx_close: float | None = None
+            for cur_b in fx_bars:
+                ts_u = self._parse_iso_utc(cur_b.bar_timestamp)
+                close_f = self._parse_strict_finite(cur_b.close)
+                if ts_u is None or close_f is None or close_f <= 0.0:
+                    return False, "FX dataset contains invalid timestamp or non-positive close."
+                if prev_fx_ts is not None and prev_fx_close is not None:
+                    if ts_u <= prev_fx_ts:
+                        return False, "FX dataset contains non-ascending/duplicate timestamps."
+                    fx_map[ts_u] = (close_f - prev_fx_close) / prev_fx_close
+                prev_fx_ts = ts_u
+                prev_fx_close = close_f
+            fx_bars_by_ccy[src_ccy] = fx_map
+
+        # Independent recomputation from all persisted sleeve backtest equity curves
+        sleeve_maps: list[dict[datetime, float]] = []
+        seen_datasets: set[uuid.UUID] = set()
+        seen_tfs: set[str] = set()
+        seen_cals: set[str] = set()
+        for idx, r_id in enumerate(bt_ids):
+            bt = session.get(BacktestRunModel, r_id)
+            if bt is None or bt.status != "SUCCEEDED":
+                return False, f"Portfolio sleeve backtest '{r_id}' missing or non-SUCCEEDED."
+            inst = session.get(InstrumentModel, bt.instrument_id)
+            if inst is None:
+                return False, f"Portfolio sleeve instrument '{bt.instrument_id}' missing."
+            ds = session.get(HistoricalDatasetModel, bt.dataset_id)
+            allowed_ds_statuses = (
+                {"VALID", "INCOMPLETE_GAPS"}
+                if bt.gap_policy == "ALLOW_GAPS_EXPLICIT"
+                else {"VALID"}
+            )
+            if (
+                ds is None
+                or ds.checksum_sha256 != bt.dataset_checksum_sha256
+                or ds.status not in allowed_ds_statuses
+            ):
+                return (
+                    False,
+                    f"Portfolio sleeve dataset '{bt.dataset_id}' missing, invalid, or mismatched.",
+                )
+            seen_datasets.add(bt.dataset_id)
+            seen_tfs.add(bt.timeframe.strip())
+            seen_cals.add(inst.calendar_code.strip().upper())
+
+            eqs = list(
+                session.execute(
+                    select(BacktestEquityPointModel)
+                    .where(BacktestEquityPointModel.backtest_run_id == bt.id)
+                    .order_by(BacktestEquityPointModel.bar_index.asc())
+                )
+                .scalars()
+                .all()
+            )
+            if len(eqs) < 2:
+                return False, f"Portfolio sleeve backtest '{r_id}' has fewer than 2 equity points."
+            rmap: dict[datetime, float] = {}
+            ccy = inst.currency.strip().upper()
+            fx_m = fx_bars_by_ccy.get(ccy)
+            if ccy != base_ccy and fx_m is None:
+                return (
+                    False,
+                    f"Missing FX provenance for sleeve '{labels[idx]}' ({ccy}->{base_ccy}).",
+                )
+            prev_eq_ts: datetime | None = None
+            prev_eq_f: float | None = None
+            for pt in eqs:
+                ts_u = self._parse_iso_utc(pt.bar_timestamp)
+                eq_f = self._parse_strict_finite(pt.equity)
+                if ts_u is None or eq_f is None or eq_f <= 0.0:
+                    return (
+                        False,
+                        f"Portfolio sleeve '{r_id}' has invalid timestamp or non-positive equity.",
+                    )
+                if prev_eq_ts is not None and prev_eq_f is not None:
+                    if ts_u <= prev_eq_ts:
+                        return (
+                            False,
+                            f"Portfolio sleeve backtest '{r_id}' has non-ascending timestamps.",
+                        )
+                    r_loc = (eq_f - prev_eq_f) / prev_eq_f
+                    if ccy != base_ccy:
+                        if fx_m is not None and ts_u in fx_m:
+                            rmap[ts_u] = ((1.0 + r_loc) * (1.0 + fx_m[ts_u])) - 1.0
+                    else:
+                        rmap[ts_u] = r_loc
+                prev_eq_ts = ts_u
+                prev_eq_f = eq_f
+            if len(rmap) < 2:
+                return False, f"Portfolio sleeve '{labels[idx]}' has insufficient valid returns."
+            sleeve_maps.append(rmap)
+
+        if seen_tfs != {common_tf} or seen_cals != {expected_cal}:
+            return False, "Portfolio sleeve timeframe/calendar mismatch against constraints."
+        if sv.backtest_run_id in bt_ids and sv.dataset_id not in seen_datasets:
+            return False, "StrategyVersion dataset missing from portfolio sleeves."
+
+        common_ts = sorted(set.intersection(*(set(m.keys()) for m in sleeve_maps)))
+        if len(common_ts) < 20:
+            return False, "Independent portfolio join has < 20 overlapping timestamps."
+
+        if "aligned_observations" in cons and cons.get("aligned_observations") != len(common_ts):
+            return (
+                False,
+                f"Portfolio aligned_observations mismatch "
+                f"(persisted={cons.get('aligned_observations')}, ref={len(common_ts)}).",
+            )
+
+        split_idx = max(10, int(len(common_ts) * est_ratio))
+        if len(common_ts) - split_idx < 5:
+            return False, "Portfolio OOS slice has < 5 aligned observations."
+
+        if (
+            abs((common_ts[0] - est_start_u).total_seconds()) > 1.0
+            or abs((common_ts[split_idx - 1] - est_end_u).total_seconds()) > 1.0
+            or abs((common_ts[split_idx] - oos_start_u).total_seconds()) > 1.0
+            or abs((common_ts[-1] - oos_end_u).total_seconds()) > 1.0
+        ):
+            return (
+                False,
+                "Portfolio estimation/OOS timestamps disagree with joined common observations.",
+            )
+
+        obs_range = cons.get("common_observation_range")
+        if obs_range is not None:
+            if not isinstance(obs_range, dict):
+                return False, "Portfolio common_observation_range metadata malformed."
+            rng_s = self._parse_iso_utc(obs_range.get("start"))
+            rng_e = self._parse_iso_utc(obs_range.get("end"))
+            if (
+                rng_s is None
+                or rng_e is None
+                or abs((common_ts[0] - rng_s).total_seconds()) > 1.0
+                or abs((common_ts[-1] - rng_e).total_seconds()) > 1.0
+            ):
+                return False, "Portfolio common_observation_range disagrees with joined timestamps."
+
+        est_mat = np.asarray(
+            [[sleeve_maps[j][ts] for j in range(n_sleeves)] for ts in common_ts[:split_idx]],
+            dtype=np.float64,
+        )
+        if not bool(np.all(np.isfinite(est_mat))):
+            return False, "Recomputed estimation return matrix contains non-finite values."
+
+        cov_raw = np.cov(est_mat, rowvar=False, ddof=1)
+        cov_s = 0.5 * (cov_raw + cov_raw.T)
+        eigs, vecs = np.linalg.eigh(cov_s)
+        cov_p = (vecs * np.maximum(eigs, 0.0)) @ vecs.T
+        cov_scale_flag = str(cons.get("covariance_scale", "")).strip().upper()
+        raw_ppy = cons.get("periods_per_year")
+        if cov_scale_flag == "PER_BAR_UNANNUALIZED" or raw_ppy == "Unavailable":
+            ppy_p = 1.0
+        else:
+            parsed_ppy = self._parse_strict_finite(raw_ppy)
+            if parsed_ppy is None or parsed_ppy <= 0.0:
+                return (
+                    False,
+                    "Portfolio periods_per_year invalid or missing for annualized covariance.",
+                )
+            ppy_p = parsed_ppy
+        cov_ref = cov_p * ppy_p
+        if float(np.min(np.linalg.eigvalsh(cov_ref))) < 1e-10:
+            cov_ref = cov_ref + (np.eye(n_sleeves) * 1e-10)
+        if not bool(np.allclose(cov_mat, cov_ref, atol=0.05)):
+            return (
+                False,
+                "Portfolio covariance matrix differs from independent sleeve recomputation.",
+            )
+
+        stds_ref = np.std(est_mat, axis=0, ddof=1)
+        corr_ref = np.eye(n_sleeves, dtype=np.float64)
+        nz_idx = [i for i in range(n_sleeves) if float(stds_ref[i]) > 1e-12]
+        if len(nz_idx) >= 2:
+            sub_corr = np.asarray(np.corrcoef(est_mat[:, nz_idx], rowvar=False), dtype=np.float64)
+            for a_i, i in enumerate(nz_idx):
+                for a_j, j in enumerate(nz_idx):
+                    val = float(sub_corr[a_i, a_j])
+                    corr_ref[i, j] = val if math.isfinite(val) else 0.0
+        np.fill_diagonal(corr_ref, 1.0)
+        if not bool(np.allclose(corr_mat, corr_ref, atol=0.02)):
+            return False, "Portfolio correlation matrix differs from independent recomputation."
+
+        p_vol_cov = math.sqrt(max(0.0, float(w_vec @ cov_mat @ w_vec)))
+        p_vol_ref = math.sqrt(max(0.0, float(w_vec @ cov_ref @ w_vec)))
+        prod_p_vol = self._parse_strict_finite(
+            (pr_run.in_sample_metrics_json or {}).get("annualized_volatility_pct")
+        )
+        if cov_scale_flag != "PER_BAR_UNANNUALIZED" and raw_ppy != "Unavailable":
+            if (
+                prod_p_vol is None
+                or abs((p_vol_cov * 100.0) - prod_p_vol) > 0.05
+                or abs((p_vol_ref * 100.0) - prod_p_vol) > 0.05
+            ):
+                return (
+                    False,
+                    f"Portfolio volatility mismatch "
+                    f"(prod={prod_p_vol}, ref={p_vol_ref * 100.0:.4f}).",
+                )
+
+        if p_vol_ref > 1e-12:
+            rc_abs_cov = w_vec * ((cov_mat @ w_vec) / max(p_vol_cov, 1e-12))
+            rc_abs_ref = w_vec * ((cov_ref @ w_vec) / p_vol_ref)
+            rc_den_cov = float(np.sum(rc_abs_cov))
+            rc_den_ref = float(np.sum(rc_abs_ref))
+            if rc_den_cov > 1e-12 and rc_den_ref > 1e-12:
+                rc_pct_cov = (rc_abs_cov / rc_den_cov) * 100.0
+                rc_pct_ref = (rc_abs_ref / rc_den_ref) * 100.0
+                if not bool(np.allclose(rc_vec, rc_pct_cov, atol=0.1)) or not bool(
+                    np.allclose(rc_vec, rc_pct_ref, atol=0.5)
+                ):
+                    return False, "Portfolio risk contributions mismatch independent recomputation."
 
         return (
             True,
-            f"Portfolio weights, PSD covariance, unit correlation, FX/dataset provenance, and "
-            f"risk contributions independently verified across {len(labels)} sleeves.",
+            f"Portfolio weights, PSD covariance, correlation, FX provenance, join bounds, "
+            f"volatility, and risk contributions verified across {n_sleeves} sleeves.",
         )
 
     def invalidate_validation_run(

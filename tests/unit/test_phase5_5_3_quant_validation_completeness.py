@@ -6,6 +6,7 @@ from decimal import Decimal
 import math
 from pathlib import Path
 from typing import Any
+import uuid
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -595,3 +596,348 @@ def test_phase553_state_machine_distinctions_and_eligibility_failures(
     assert snap_rej is None
     assert promo_human_rej.current_state == "PAPER_REJECTED"
     assert promo_human_rej.current_state != p_ord_fail.current_state
+
+
+def test_phase553_2_closes_portfolio_verification_bypass(
+    p553_db: tuple[sessionmaker[Session], Session],
+) -> None:
+    """Reject missing/wrong/duplicate/bad backtest_run_ids, missing matrix cells, & forged RCs."""
+    from backend.storage.models.phase5_research import (
+        PortfolioResearchRunModel,
+        ResearchExperimentModel,
+    )
+    from backend.validation.reference_verifier import IndependentValidationService
+
+    _, sess = p553_db
+    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    _, bt1, bt2 = _seed_market_and_backtests(sess, settings)
+    pr_exp, pr_run = PortfolioResearchService(settings=settings).run_portfolio_research(
+        sess,
+        name="PR-Bypass-Check",
+        backtest_run_ids=[bt1.id, bt2.id],
+        optimization_method="RISK_PARITY",
+        estimation_ratio=Decimal("0.60"),
+    )
+    sess.commit()
+
+    gov = PromotionGovernanceService(settings=settings)
+    sv, _ = gov.create_strategy_version(
+        sess,
+        backtest_run_id=bt1.id,
+        created_by="saran",
+        portfolio_experiment_id=pr_exp.id,
+    )
+    verifier = IndependentValidationService()
+
+    # Baseline passes
+    ok0, msg0 = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok0 is True, msg0
+
+    orig_cfg = dict(pr_exp.config_json)
+    assert isinstance(pr_run.covariance_matrix_json, dict)
+    assert isinstance(pr_run.correlation_matrix_json, dict)
+    orig_cov = {k: dict(v) for k, v in pr_run.covariance_matrix_json.items() if isinstance(v, dict)}
+    orig_corr = {
+        k: dict(v) for k, v in pr_run.correlation_matrix_json.items() if isinstance(v, dict)
+    }
+    orig_rc = dict(pr_run.risk_contributions_json)
+    labels = list(pr_run.weights_json.keys())
+
+    # 1. Missing backtest_run_ids must fail closed
+    pr_exp.config_json = {k: v for k, v in orig_cfg.items() if k != "backtest_run_ids"}
+    sess.flush()
+    ok1, msg1 = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok1 is False and "backtest_run_ids" in msg1
+
+    # Also test end-to-end validation persistence marks FAILED
+    vr_bypass = gov.run_independent_validation(sess, sv.id)
+    assert vr_bypass.validation_status == "FAILED"
+    assert vr_bypass.failed_check_count >= 1
+
+    # 2. Wrong number of backtest_run_ids
+    pr_exp.config_json = {**orig_cfg, "backtest_run_ids": [str(bt1.id)]}
+    sess.flush()
+    ok2, _ = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok2 is False
+
+    # 3a. Duplicate backtest_run_ids
+    pr_exp.config_json = {**orig_cfg, "backtest_run_ids": [str(bt1.id), str(bt1.id)]}
+    sess.flush()
+    ok3a, msg3a = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok3a is False and "duplicate" in msg3a.lower()
+
+    # 3b. Malformed/invalid UUID in backtest_run_ids
+    pr_exp.config_json = {**orig_cfg, "backtest_run_ids": [str(bt1.id), "not-a-uuid"]}
+    sess.flush()
+    ok3b, _ = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok3b is False
+
+    # 4a. Missing referenced backtest ID
+    pr_exp.config_json = {**orig_cfg, "backtest_run_ids": [str(bt1.id), str(uuid.uuid4())]}
+    sess.flush()
+    ok4, msg4 = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok4 is False and "missing" in msg4.lower()
+
+    # 4b. Referenced backtest with missing equity curve (< 2 points)
+    from backend.storage.models.research import BacktestRunModel
+
+    bt_no_eq = BacktestRunModel(
+        dataset_id=bt2.dataset_id,
+        dataset_version=bt2.dataset_version,
+        dataset_checksum_sha256=bt2.dataset_checksum_sha256,
+        instrument_id=bt2.instrument_id,
+        timeframe=bt2.timeframe,
+        strategy_id=bt2.strategy_id,
+        strategy_version=bt2.strategy_version,
+        strategy_params=dict(bt2.strategy_params),
+        initial_capital=bt2.initial_capital,
+        final_equity=bt2.final_equity,
+        fee_schedule_code=bt2.fee_schedule_code,
+        fee_schedule_snapshot=dict(bt2.fee_schedule_snapshot),
+        slippage_bps=bt2.slippage_bps,
+        volume_impact_bps=bt2.volume_impact_bps,
+        max_participation_rate=bt2.max_participation_rate,
+        session_minutes_per_day=bt2.session_minutes_per_day,
+        risk_config=dict(bt2.risk_config),
+        assumptions=dict(bt2.assumptions),
+        metrics=dict(bt2.metrics),
+        gap_policy=bt2.gap_policy,
+        execution_model=bt2.execution_model,
+        risk_free_rate=bt2.risk_free_rate,
+        finished_with_open_position=bt2.finished_with_open_position,
+        engine_version=bt2.engine_version,
+        start_timestamp=bt2.start_timestamp,
+        end_timestamp=bt2.end_timestamp,
+        status="SUCCEEDED",
+    )
+    sess.add(bt_no_eq)
+    sess.flush()
+    pr_exp.config_json = {**orig_cfg, "backtest_run_ids": [str(bt1.id), str(bt_no_eq.id)]}
+    sess.flush()
+    ok4b, msg4b = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok4b is False and "equity" in msg4b.lower()
+
+    # 4c. Referenced backtest with tampered dataset checksum mismatch
+    bt_bad_cs = BacktestRunModel(
+        dataset_id=bt2.dataset_id,
+        dataset_version=bt2.dataset_version,
+        dataset_checksum_sha256="0" * 64,
+        instrument_id=bt2.instrument_id,
+        timeframe=bt2.timeframe,
+        strategy_id=bt2.strategy_id,
+        strategy_version=bt2.strategy_version,
+        strategy_params=dict(bt2.strategy_params),
+        initial_capital=bt2.initial_capital,
+        final_equity=bt2.final_equity,
+        fee_schedule_code=bt2.fee_schedule_code,
+        fee_schedule_snapshot=dict(bt2.fee_schedule_snapshot),
+        slippage_bps=bt2.slippage_bps,
+        volume_impact_bps=bt2.volume_impact_bps,
+        max_participation_rate=bt2.max_participation_rate,
+        session_minutes_per_day=bt2.session_minutes_per_day,
+        risk_config=dict(bt2.risk_config),
+        assumptions=dict(bt2.assumptions),
+        metrics=dict(bt2.metrics),
+        gap_policy=bt2.gap_policy,
+        execution_model=bt2.execution_model,
+        risk_free_rate=bt2.risk_free_rate,
+        finished_with_open_position=bt2.finished_with_open_position,
+        engine_version=bt2.engine_version,
+        start_timestamp=bt2.start_timestamp,
+        end_timestamp=bt2.end_timestamp,
+        status="SUCCEEDED",
+    )
+    sess.add(bt_bad_cs)
+    sess.flush()
+    pr_exp.config_json = {**orig_cfg, "backtest_run_ids": [str(bt1.id), str(bt_bad_cs.id)]}
+    sess.flush()
+    ok4c, msg4c = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok4c is False and "dataset" in msg4c.lower()
+
+    # Restore valid config_json before testing matrices
+    pr_exp.config_json = dict(orig_cfg)
+
+    # 5a. Missing covariance cell (previously silently substituted 0.0)
+    bad_cov_row = dict(orig_cov[labels[0]])
+    bad_cov_row.pop(labels[1])
+    bad_cov: dict[str, object] = {k: dict(v) for k, v in orig_cov.items()}
+    bad_cov[labels[0]] = bad_cov_row
+    pr_run.covariance_matrix_json = bad_cov
+    sess.flush()
+    ok5a, msg5a = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok5a is False and "missing" in msg5a.lower()
+    pr_run.covariance_matrix_json = {k: dict(v) for k, v in orig_cov.items()}
+
+    # 5b. Missing correlation entry
+    bad_corr_row = dict(orig_corr[labels[1]])
+    bad_corr_row.pop(labels[0])
+    bad_corr: dict[str, object] = {k: dict(v) for k, v in orig_corr.items()}
+    bad_corr[labels[1]] = bad_corr_row
+    pr_run.correlation_matrix_json = bad_corr
+    sess.flush()
+    ok5b, _ = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok5b is False
+    pr_run.correlation_matrix_json = {k: dict(v) for k, v in orig_corr.items()}
+
+    # 6. Fabricated risk contributions (still sum to 100%, but disagree with covariance)
+    pr_run.risk_contributions_json = {labels[0]: "99.00000000", labels[1]: "1.00000000"}
+    sess.flush()
+    ok6, msg6 = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok6 is False and "risk contributions" in msg6.lower()
+    pr_run.risk_contributions_json = dict(orig_rc)
+
+    # 7. Forged aligned_observations / join mismatch is rejected
+    orig_cons = dict(pr_run.constraints_json)
+    pr_run.constraints_json = {**orig_cons, "aligned_observations": 999}
+    sess.flush()
+    ok7, msg7 = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok7 is False and "aligned_observations" in msg7
+    pr_run.constraints_json = orig_cons
+    sess.flush()
+
+    # Restored valid state passes again (use stored objects directly)
+    assert isinstance(pr_exp, ResearchExperimentModel) and isinstance(
+        pr_run, PortfolioResearchRunModel
+    )
+    ok_restored, _ = verifier._verify_portfolio(session=sess, pr_exp=pr_exp, pr_run=pr_run, sv=sv)
+    assert ok_restored is True
+
+
+def test_phase553_2_fx_mixed_currency_portfolio_passes_validation(
+    p553_db: tuple[sessionmaker[Session], Session],
+) -> None:
+    """Mixed-currency USD+INR portfolio with persisted USD/INR FX dataset passes validation."""
+    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    cal_svc = MarketCalendarService()
+    inst_svc = InstrumentService()
+    ds_svc = HistoricalDatasetService()
+
+    _, sess = p553_db
+    inst_inr = inst_svc.register_instrument(
+        sess,
+        symbol="FXP_INR",
+        exchange="NSE",
+        region=MarketRegion.INDIA,
+        asset_class=AssetClass.EQUITY,
+        currency="INR",
+        tick_size=Decimal("0.05"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+    )
+    inst_usd = inst_svc.register_instrument(
+        sess,
+        symbol="FXP_USD",
+        exchange="NSE",
+        region=MarketRegion.GLOBAL,
+        asset_class=AssetClass.EQUITY,
+        currency="USD",
+        tick_size=Decimal("0.01"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+    )
+    inst_fx = inst_svc.register_instrument(
+        sess,
+        symbol="USD/INR",
+        exchange="NSE",
+        region=MarketRegion.INDIA,
+        asset_class=AssetClass.FX,
+        currency="INR",
+        base_currency="USD",
+        quote_currency="INR",
+        tick_size=Decimal("0.0001"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+    )
+
+    ist = ZoneInfo("Asia/Kolkata")
+    lines_inr = ["timestamp,open,high,low,close,volume"]
+    lines_usd = ["timestamp,open,high,low,close,volume"]
+    lines_fx = ["timestamp,open,high,low,close,volume"]
+    cur = datetime(2026, 1, 2, tzinfo=UTC)
+    px_i, px_u, px_fx = 500.0, 100.0, 83.0
+    written = 0
+    while written < 90:
+        probe_utc = datetime.combine(cur.date(), time(10, 30), tzinfo=ist).astimezone(UTC)
+        if cal_svc.evaluate_session(sess, "NSE_CASH", probe_utc).is_open:
+            d_s = cur.date().isoformat()
+            px_i = round(px_i * (1.0 + 0.001 + 0.012 * math.sin(written * 0.35)), 2)
+            px_u = round(px_u * (1.0 + 0.0008 + 0.010 * math.cos(written * 0.25)), 2)
+            px_fx = round(px_fx * (1.0 + 0.0002 + 0.002 * math.sin(written * 0.15)), 4)
+            lines_inr.append(
+                f"{d_s},{px_i:.2f},{px_i * 1.005:.2f},{px_i * 0.995:.2f},{px_i:.2f},10000"
+            )
+            lines_usd.append(
+                f"{d_s},{px_u:.2f},{px_u * 1.005:.2f},{px_u * 0.995:.2f},{px_u:.2f},10000"
+            )
+            lines_fx.append(
+                f"{d_s},{px_fx:.4f},{px_fx * 1.001:.4f},{px_fx * 0.999:.4f},{px_fx:.4f},100000"
+            )
+            written += 1
+        cur += timedelta(days=1)
+
+    ds_inr = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=inst_inr.id,
+        timeframe="1d",
+        csv_text="\n".join(lines_inr),
+        source="synthetic_fx_test",
+        license_note="Test only",
+    ).dataset
+    ds_usd = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=inst_usd.id,
+        timeframe="1d",
+        csv_text="\n".join(lines_usd),
+        source="synthetic_fx_test",
+        license_note="Test only",
+    ).dataset
+    ds_fx = ds_svc.import_csv_dataset(
+        sess,
+        instrument_id=inst_fx.id,
+        timeframe="1d",
+        csv_text="\n".join(lines_fx),
+        source="synthetic_fx_test",
+        license_note="Test only",
+    ).dataset
+
+    bt_eng = BacktestingEngine(settings=settings)
+    bt_inr = bt_eng.run_backtest(
+        sess,
+        dataset_id=ds_inr.id,
+        strategy_id="sma_crossover",
+        strategy_params={"fast_period": 2, "slow_period": 5},
+        initial_capital=Decimal("100000.00"),
+    )
+    bt_usd = bt_eng.run_backtest(
+        sess,
+        dataset_id=ds_usd.id,
+        strategy_id="ema_crossover",
+        strategy_params={"fast_period": 2, "slow_period": 5},
+        initial_capital=Decimal("10000.00"),
+    )
+    pr_fx, pr_fx_run = PortfolioResearchService(settings=settings).run_portfolio_research(
+        sess,
+        name="PR-Mixed-FX",
+        backtest_run_ids=[bt_inr.id, bt_usd.id],
+        optimization_method="MIN_VARIANCE",
+        estimation_ratio=Decimal("0.60"),
+        target_currency="INR",
+        fx_dataset_by_currency={"USD": ds_fx.id},
+    )
+    sess.commit()
+
+    gov = PromotionGovernanceService(settings=settings)
+    sv_fx, _ = gov.create_strategy_version(
+        sess,
+        backtest_run_id=bt_inr.id,
+        created_by="saran",
+        portfolio_experiment_id=pr_fx.id,
+    )
+    vr_fx = gov.run_independent_validation(sess, sv_fx.id)
+    assert vr_fx.validation_status == "PASSED", vr_fx.failure_reason
+
+    # Removing FX provenance from a mixed-currency portfolio must fail validation
+    pr_fx_run.constraints_json = {**dict(pr_fx_run.constraints_json), "fx_datasets_used": []}
+    sess.flush()
+    vr_fx_missing = gov.run_independent_validation(sess, sv_fx.id)
+    assert vr_fx_missing.validation_status == "FAILED"
