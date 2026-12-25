@@ -23,7 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "httpx==0.29.0",
+    "httpx2==2.18.2",
     "mypy==2.5.0",
     "pandas-stubs==3.1.2.261202",
     "pytest==9.2.0",

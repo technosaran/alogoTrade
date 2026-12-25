@@ -25,6 +25,8 @@ from backend.core.exceptions import ConflictError
 from backend.storage.base import Base
 from backend.storage.models.types import BIGINT_PK_TYPE, JSON_VARIANT_TYPE, MONEY_NUMERIC
 
+VALIDATION_STATUSES: tuple[str, ...] = ("PENDING", "PASSED", "FAILED", "INVALIDATED")
+
 PROMOTION_STATES: tuple[str, ...] = (
     "DRAFT",
     "RESEARCH_VALIDATION_PENDING",
@@ -362,6 +364,70 @@ class PaperDeploymentSnapshotModel(Base):
     )
 
 
+class ValidationRunModel(Base):
+    """Persistent independent reference validation evidence for a StrategyVersion."""
+
+    __tablename__ = "validation_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "validation_status IN ('PENDING', 'PASSED', 'FAILED', 'INVALIDATED')",
+            name="vr_validation_status_valid",
+        ),
+        CheckConstraint("failed_check_count >= 0", name="vr_failed_count_non_negative"),
+        CheckConstraint("total_check_count >= 0", name="vr_total_count_non_negative"),
+        Index("ix_validation_runs_sv_time", "strategy_version_id", "validation_timestamp"),
+        Index("ix_validation_runs_status", "validation_status", "validation_timestamp"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
+    strategy_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    strategy_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version_number: Mapped[int] = mapped_column(Integer(), nullable=False)
+    config_hash_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    backtest_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("backtest_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey("historical_datasets.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    dataset_checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    quant_engine_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    reference_validation_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    test_suite_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tolerance_profile_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    validation_status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    failed_check_count: Mapped[int] = mapped_column(Integer(), nullable=False, default=0)
+    total_check_count: Mapped[int] = mapped_column(Integer(), nullable=False, default=0)
+    results_summary_json: Mapped[dict[str, object]] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=False, default=dict
+    )
+    failure_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    validated_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    validation_timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+    invalidated_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
 _IMMUTABLE_SV_COLUMNS: tuple[str, ...] = (
     "strategy_id",
     "version_number",
@@ -475,6 +541,59 @@ def _reject_immutable_promotion_audit(mapper: object, connection: object, target
     raise ConflictError(
         f"{type(target).__name__} records are immutable and cannot be modified or deleted."
     )
+
+
+_IMMUTABLE_VR_COLUMNS: tuple[str, ...] = (
+    "strategy_version_id",
+    "strategy_id",
+    "version_number",
+    "config_hash_sha256",
+    "backtest_run_id",
+    "dataset_id",
+    "dataset_checksum_sha256",
+    "quant_engine_version",
+    "reference_validation_version",
+    "test_suite_id",
+    "tolerance_profile_json",
+    "failed_check_count",
+    "total_check_count",
+    "results_summary_json",
+    "validated_by",
+    "validation_timestamp",
+    "created_at",
+)
+
+
+def _guard_validation_run_immutability(mapper: object, connection: object, target: object) -> None:
+    if not isinstance(target, ValidationRunModel):
+        return
+    from sqlalchemy import inspect as sa_inspect
+
+    state = sa_inspect(target)
+    hist_status = state.attrs["validation_status"].history
+    prev_status = str(hist_status.deleted[0]) if hist_status.deleted else target.validation_status
+    # Once PASSED or FAILED, evidence cannot be rewritten; only PASSED -> INVALIDATED is allowed.
+    if prev_status in {"PASSED", "FAILED", "INVALIDATED"}:
+        for col in _IMMUTABLE_VR_COLUMNS:
+            if state.attrs[col].history.has_changes():
+                raise ConflictError(
+                    f"ValidationRunModel.{col} is immutable after finalization; "
+                    "run a new validation instead."
+                )
+        if hist_status.has_changes():
+            if not (prev_status == "PASSED" and target.validation_status == "INVALIDATED"):
+                raise ConflictError(
+                    f"Forbidden ValidationRunModel status transition: "
+                    f"{prev_status} -> {target.validation_status}."
+                )
+
+
+def _guard_validation_run_delete(mapper: object, connection: object, target: object) -> None:
+    raise ConflictError("ValidationRunModel historical records cannot be deleted.")
+
+
+event.listen(ValidationRunModel, "before_update", _guard_validation_run_immutability)
+event.listen(ValidationRunModel, "before_delete", _guard_validation_run_delete)
 
 
 event.listen(StrategyVersionModel, "before_update", _guard_strategy_version_immutability)

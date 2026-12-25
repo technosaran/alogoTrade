@@ -35,13 +35,16 @@ import {
   fetchPromotionAuditEvents,
   fetchPromotions,
   fetchStrategyVersions,
+  fetchValidations,
   type PaperDeploymentSnapshotItem,
   pauseDeployment,
   type PromotionAuditEventItem,
   resumeDeployment,
   reviewPromotion,
+  runIndependentValidation,
   type StrategyPromotionItem,
   type StrategyVersionItem,
+  type ValidationRunItem,
 } from "@/lib/governance-api";
 import {
   type BacktestRunItem,
@@ -74,6 +77,7 @@ export function GovernanceWorkspace() {
   const [accounts, setAccounts] = React.useState<AccountSnapshotItem[]>([]);
   const [riskPolicy, setRiskPolicy] = React.useState<RiskPolicyItem | null>(null);
   const [versions, setVersions] = React.useState<StrategyVersionItem[]>([]);
+  const [validations, setValidations] = React.useState<ValidationRunItem[]>([]);
   const [promotions, setPromotions] = React.useState<StrategyPromotionItem[]>([]);
   const [deployments, setDeployments] = React.useState<PaperDeploymentSnapshotItem[]>([]);
   const [auditEvents, setAuditEvents] = React.useState<PromotionAuditEventItem[]>([]);
@@ -92,8 +96,7 @@ export function GovernanceWorkspace() {
   const [reqVerifiedCal, setReqVerifiedCal] = React.useState(true);
   const [maxDrawdownCap, setMaxDrawdownCap] = React.useState("35");
 
-  // Human review inputs
-  const [reviewerId, setReviewerId] = React.useState("saran");
+  // Human review inputs (token held in React memory only; server derives authenticated identity)
   const [reviewerRole, setReviewerRole] = React.useState("PORTFOLIO_MANAGER");
   const [reviewerToken, setReviewerToken] = React.useState("");
   const [targetAccountId, setTargetAccountId] = React.useState("");
@@ -103,12 +106,13 @@ export function GovernanceWorkspace() {
   const [overrideWarnings, setOverrideWarnings] = React.useState(false);
 
   const fetchAllData = React.useCallback(async () => {
-    const [btRes, expRes, accRes, riskRes, svRes, prRes, depRes, audRes] = await Promise.all([
+    const [btRes, expRes, accRes, riskRes, svRes, valRes, prRes, depRes, audRes] = await Promise.all([
       fetchBacktestRuns(),
       fetchResearchExperiments(),
       fetchAccounts(),
       fetchRiskPolicy(),
       fetchStrategyVersions(),
+      fetchValidations(),
       fetchPromotions(),
       fetchDeployments(),
       fetchPromotionAuditEvents(),
@@ -130,6 +134,9 @@ export function GovernanceWorkspace() {
     }
     if (svRes.ok && svRes.payload?.data) {
       setVersions(svRes.payload.data);
+    }
+    if (valRes.ok && valRes.payload?.data) {
+      setValidations(valRes.payload.data);
     }
     if (prRes.ok && prRes.payload?.data) {
       setPromotions(prRes.payload.data);
@@ -159,10 +166,11 @@ export function GovernanceWorkspace() {
       fetchAccounts(),
       fetchRiskPolicy(),
       fetchStrategyVersions(),
+      fetchValidations(),
       fetchPromotions(),
       fetchDeployments(),
       fetchPromotionAuditEvents(),
-    ]).then(([btRes, expRes, accRes, riskRes, svRes, prRes, depRes, audRes]) => {
+    ]).then(([btRes, expRes, accRes, riskRes, svRes, valRes, prRes, depRes, audRes]) => {
       if (!active) return;
       if (btRes.ok && btRes.payload?.data) {
         setBacktests(btRes.payload.data);
@@ -176,6 +184,7 @@ export function GovernanceWorkspace() {
       }
       if (riskRes.ok && riskRes.payload?.data) setRiskPolicy(riskRes.payload.data);
       if (svRes.ok && svRes.payload?.data) setVersions(svRes.payload.data);
+      if (valRes.ok && valRes.payload?.data) setValidations(valRes.payload.data);
       if (prRes.ok && prRes.payload?.data) {
         setPromotions(prRes.payload.data);
         setSelectedPromotionId((prev) => prev || prRes.payload?.data?.[0]?.id || "");
@@ -208,9 +217,32 @@ export function GovernanceWorkspace() {
   const activePromo = promotions.find((p) => p.id === selectedPromotionId) ?? null;
   const activeVersion =
     versions.find((v) => v.id === activePromo?.strategy_version_id) ?? null;
+  const activeValidation =
+    validations.find((vr) => vr.strategy_version_id === activeVersion?.id) ?? null;
   const wfExperiments = experiments.filter(
     (e) => e.experiment_type === "WALK_FORWARD" && e.status === "COMPLETED",
   );
+
+  async function handleRunValidation() {
+    if (!activeVersion) return;
+    setBusyAction("validate");
+    setErrorBanner(null);
+    setStatusBanner(null);
+    const res = await runIndependentValidation(activeVersion.id, {
+      actor: createdBy || "validation_runner",
+    });
+    setBusyAction(null);
+    if (!res.ok || !res.payload?.data) {
+      setErrorBanner(
+        res.payload?.error?.message ?? res.networkError ?? "Independent validation failed.",
+      );
+      return;
+    }
+    setStatusBanner(
+      `Independent validation ${res.payload.data.validation_status} (${res.payload.data.total_check_count - res.payload.data.failed_check_count}/${res.payload.data.total_check_count} checks passed).`,
+    );
+    await loadAll();
+  }
 
   async function handleCreateVersion() {
     if (!selectedBacktestId) return;
@@ -243,7 +275,7 @@ export function GovernanceWorkspace() {
     const res = await evaluatePromotionEligibility(activePromo.id, {
       actor: createdBy,
       policy: {
-        require_independent_validation: true,
+        max_validation_age_hours: 168,
         require_walk_forward: reqWalkForward,
         min_oos_windows: 2,
         require_valid_dataset: true,
@@ -266,6 +298,10 @@ export function GovernanceWorkspace() {
 
   async function handleReview(decision: "APPROVED" | "REJECTED") {
     if (!activePromo) return;
+    if (!reviewerToken.trim()) {
+      setErrorBanner("Reviewer Token (X-Reviewer-Token) is required; server authentication fails closed.");
+      return;
+    }
     setBusyAction(decision);
     setErrorBanner(null);
     setStatusBanner(null);
@@ -273,7 +309,6 @@ export function GovernanceWorkspace() {
       activePromo.id,
       {
         decision,
-        reviewer_id: reviewerId,
         reviewer_role: reviewerRole,
         approval_notes: approvalNotes,
         rejection_reason: decision === "REJECTED" ? rejectionReason || "Rejected on governance review" : undefined,
@@ -281,7 +316,7 @@ export function GovernanceWorkspace() {
         starting_paper_capital: decision === "APPROVED" ? startingCapital : undefined,
         override_warnings: overrideWarnings,
       },
-      reviewerToken || undefined,
+      reviewerToken.trim(),
     );
     setBusyAction(null);
     if (!res.ok || !res.payload?.data) {
@@ -293,22 +328,38 @@ export function GovernanceWorkspace() {
     }
     setStatusBanner(
       decision === "APPROVED"
-        ? "Human approval recorded; immutable simulated paper deployment snapshot created."
-        : "Promotion rejected by human reviewer and audited.",
+        ? `Authenticated review by ${res.payload.data.promotion.reviewer_id ?? "reviewer"} recorded; immutable deployment snapshot created.`
+        : "Promotion rejected by authenticated human reviewer and audited.",
     );
     await loadAll();
   }
 
   async function handleDeploymentAction(action: "activate" | "pause" | "resume", snapshotId: string) {
+    if (!reviewerToken.trim()) {
+      setErrorBanner("Reviewer Token (X-Reviewer-Token) is required for deployment control.");
+      return;
+    }
     setBusyAction(action);
     setErrorBanner(null);
     setStatusBanner(null);
     const res =
       action === "activate"
-        ? await activateDeployment(snapshotId, { actor: reviewerId, reason: "Operator simulated paper activation" })
+        ? await activateDeployment(
+            snapshotId,
+            { reviewer_role: reviewerRole, reason: "Operator simulated paper activation" },
+            reviewerToken.trim(),
+          )
         : action === "pause"
-          ? await pauseDeployment(snapshotId, { actor: reviewerId, reason: "Operator paused simulated deployment" })
-          : await resumeDeployment(snapshotId, { actor: reviewerId, reason: "Operator resumed simulated deployment" });
+          ? await pauseDeployment(
+              snapshotId,
+              { reviewer_role: reviewerRole, reason: "Operator paused simulated deployment" },
+              reviewerToken.trim(),
+            )
+          : await resumeDeployment(
+              snapshotId,
+              { reviewer_role: reviewerRole, reason: "Operator resumed simulated deployment" },
+              reviewerToken.trim(),
+            );
     setBusyAction(null);
     if (!res.ok) {
       setErrorBanner(res.payload?.error?.message ?? res.networkError ?? `Deployment ${action} failed.`);
@@ -321,9 +372,17 @@ export function GovernanceWorkspace() {
   }
 
   async function handleArchive(promoId: string) {
+    if (!reviewerToken.trim()) {
+      setErrorBanner("Reviewer Token (X-Reviewer-Token) is required to archive promotions.");
+      return;
+    }
     setBusyAction("archive");
     setErrorBanner(null);
-    const res = await archivePromotion(promoId, { actor: reviewerId, reason: "Archived via governance console" });
+    const res = await archivePromotion(
+      promoId,
+      { reviewer_role: reviewerRole, reason: "Archived via governance console" },
+      reviewerToken.trim(),
+    );
     setBusyAction(null);
     if (!res.ok) {
       setErrorBanner(res.payload?.error?.message ?? res.networkError ?? "Archive failed.");
@@ -521,13 +580,28 @@ export function GovernanceWorkspace() {
               </label>
             </div>
 
-            <Button
-              size="sm"
-              disabled={!activePromo || busyAction !== null}
-              onClick={() => void handleEvaluateEligibility()}
-            >
-              Evaluate Research Eligibility
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!activeVersion || busyAction !== null}
+                onClick={() => void handleRunValidation()}
+              >
+                Run Independent Validation
+              </Button>
+              <Button
+                size="sm"
+                disabled={!activePromo || busyAction !== null}
+                onClick={() => void handleEvaluateEligibility()}
+              >
+                Evaluate Research Eligibility
+              </Button>
+              {activeValidation && (
+                <Badge variant={stateBadgeVariant(activeValidation.validation_status === "PASSED" ? "PASS" : "BLOCKED")}>
+                  Val: {activeValidation.validation_status} ({activeValidation.total_check_count - activeValidation.failed_check_count}/{activeValidation.total_check_count})
+                </Badge>
+              )}
+            </div>
 
             {activePromo?.eligibility_report && (
               <div className="space-y-2 border-t pt-3">
@@ -578,12 +652,14 @@ export function GovernanceWorkspace() {
             )}
             <div className="grid gap-2 sm:grid-cols-2">
               <label>
-                Reviewer ID
+                Reviewer Token (X-Reviewer-Token, in-memory only)
                 <input
-                  aria-label="Reviewer ID"
+                  type="password"
+                  aria-label="Reviewer Token"
+                  placeholder="Required server-configured token"
                   className="mt-1 w-full rounded border bg-background px-2 py-1.5"
-                  value={reviewerId}
-                  onChange={(e) => setReviewerId(e.target.value)}
+                  value={reviewerToken}
+                  onChange={(e) => setReviewerToken(e.target.value)}
                 />
               </label>
               <label>
@@ -624,26 +700,14 @@ export function GovernanceWorkspace() {
                 />
               </label>
             </div>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label>
-                Reviewer Token (optional env gate)
-                <input
-                  type="password"
-                  aria-label="Reviewer Token"
-                  className="mt-1 w-full rounded border bg-background px-2 py-1.5"
-                  value={reviewerToken}
-                  onChange={(e) => setReviewerToken(e.target.value)}
-                />
-              </label>
-              <label className="flex items-end gap-2 pb-1">
-                <input
-                  type="checkbox"
-                  checked={overrideWarnings}
-                  onChange={(e) => setOverrideWarnings(e.target.checked)}
-                />
-                Acknowledge REVIEW_REQUIRED warnings
-              </label>
-            </div>
+            <label className="flex items-center gap-2 pt-1">
+              <input
+                type="checkbox"
+                checked={overrideWarnings}
+                onChange={(e) => setOverrideWarnings(e.target.checked)}
+              />
+              Acknowledge REVIEW_REQUIRED warnings
+            </label>
             <label className="block">
               Approval Notes / Rejection Reason
               <input

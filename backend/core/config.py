@@ -2,6 +2,9 @@
 
 from decimal import Decimal
 from functools import lru_cache
+import hashlib
+import hmac
+import secrets
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -11,6 +14,67 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 AppEnvironment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 TradingMode = Literal["disabled", "paper"]
+
+_MIN_PBKDF2_ITERATIONS = 100_000
+_DEFAULT_PBKDF2_ITERATIONS = 210_000
+
+
+def parse_reviewer_token_hash(encoded_hash: str) -> tuple[int, bytes, str]:
+    """Parse and validate a pbkdf2_sha256$<iters>$<salt_hex>$<digest_hex> verifier string."""
+    parts = encoded_hash.strip().split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        raise ValueError(
+            "Reviewer token hash must use 'pbkdf2_sha256$<iterations>$<salt_hex>$<digest_hex>'."
+        )
+    try:
+        iterations = int(parts[1])
+    except ValueError as exc:
+        raise ValueError("Reviewer token hash iteration count must be an integer.") from exc
+    if iterations < _MIN_PBKDF2_ITERATIONS:
+        raise ValueError(f"Reviewer token hash iterations must be >= {_MIN_PBKDF2_ITERATIONS}.")
+    salt_hex = parts[2].lower()
+    digest_hex = parts[3].lower()
+    if len(salt_hex) < 16:
+        raise ValueError("Reviewer token hash salt must be at least 16 hex characters.")
+    try:
+        salt = bytes.fromhex(salt_hex)
+    except ValueError as exc:
+        raise ValueError("Reviewer token hash salt must be valid hexadecimal.") from exc
+    if len(digest_hex) != 64:
+        raise ValueError("Reviewer token hash digest must be a 64-character SHA-256 hex digest.")
+    try:
+        bytes.fromhex(digest_hex)
+    except ValueError as exc:
+        raise ValueError("Reviewer token hash digest must be valid hexadecimal.") from exc
+    return iterations, salt, digest_hex
+
+
+def hash_reviewer_token(
+    raw_token: str,
+    *,
+    iterations: int = _DEFAULT_PBKDF2_ITERATIONS,
+    salt_hex: str | None = None,
+) -> str:
+    """Create a salted PBKDF2-HMAC-SHA256 verifier string for PROMOTION_REVIEWER_TOKEN_HASHES."""
+    clean = raw_token.strip()
+    if len(clean) < 12 or "change_me" in clean.lower():
+        raise ValueError("Reviewer token must be at least 12 characters and not a placeholder.")
+    if iterations < _MIN_PBKDF2_ITERATIONS:
+        raise ValueError(f"PBKDF2 iterations must be >= {_MIN_PBKDF2_ITERATIONS}.")
+    salt = bytes.fromhex(salt_hex) if salt_hex is not None else secrets.token_bytes(16)
+    if len(salt) < 8:
+        raise ValueError("Salt must be at least 8 bytes.")
+    digest = hashlib.pbkdf2_hmac("sha256", clean.encode("utf-8"), salt, iterations).hex()
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${digest}"
+
+
+def verify_reviewer_token_hash(candidate_token: str, encoded_hash: str) -> bool:
+    """Verify a plaintext reviewer credential against a stored PBKDF2-HMAC-SHA256 hash."""
+    iterations, salt, expected_hex = parse_reviewer_token_hash(encoded_hash)
+    computed_hex = hashlib.pbkdf2_hmac(
+        "sha256", candidate_token.encode("utf-8"), salt, iterations
+    ).hex()
+    return hmac.compare_digest(computed_hex, expected_hex)
 
 
 class Settings(BaseSettings):
@@ -57,6 +121,8 @@ class Settings(BaseSettings):
     MAX_OPTIMIZATION_TRIALS_CAP: int = Field(default=200, ge=1, le=1000)
     PROMOTION_REVIEWER_TOKEN: SecretStr | None = Field(default=None)
     PROMOTION_AUTHORIZED_REVIEWERS: list[str] = Field(default_factory=list)
+    PROMOTION_REVIEWER_TOKENS: dict[str, SecretStr] = Field(default_factory=dict)
+    PROMOTION_REVIEWER_TOKEN_HASHES: dict[str, SecretStr] = Field(default_factory=dict)
 
     @field_validator("API_V1_PREFIX")
     @classmethod
@@ -124,6 +190,53 @@ class Settings(BaseSettings):
         if value:
             raise ValueError("LIVE_TRADING_ENABLED must remain false.")
         return value
+
+    @field_validator("PROMOTION_REVIEWER_TOKEN")
+    @classmethod
+    def validate_promotion_reviewer_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        if len(raw) < 12 or "change_me" in raw.lower():
+            raise ValueError(
+                "PROMOTION_REVIEWER_TOKEN must be at least 12 characters and not a placeholder."
+            )
+        return SecretStr(raw)
+
+    @field_validator("PROMOTION_REVIEWER_TOKENS")
+    @classmethod
+    def validate_promotion_reviewer_tokens(
+        cls, value: dict[str, SecretStr]
+    ) -> dict[str, SecretStr]:
+        cleaned: dict[str, SecretStr] = {}
+        for reviewer_id, secret in value.items():
+            clean_id = reviewer_id.strip()
+            raw_tok = secret.get_secret_value().strip()
+            if len(clean_id) < 2:
+                raise ValueError("PROMOTION_REVIEWER_TOKENS keys must be valid reviewer IDs.")
+            if len(raw_tok) < 12 or "change_me" in raw_tok.lower():
+                raise ValueError(
+                    "Each PROMOTION_REVIEWER_TOKENS secret must be >= 12 chars and non-placeholder."
+                )
+            cleaned[clean_id] = SecretStr(raw_tok)
+        return cleaned
+
+    @field_validator("PROMOTION_REVIEWER_TOKEN_HASHES")
+    @classmethod
+    def validate_promotion_reviewer_token_hashes(
+        cls, value: dict[str, SecretStr]
+    ) -> dict[str, SecretStr]:
+        cleaned: dict[str, SecretStr] = {}
+        for reviewer_id, secret in value.items():
+            clean_id = reviewer_id.strip()
+            raw_hash = secret.get_secret_value().strip()
+            if len(clean_id) < 2:
+                raise ValueError("PROMOTION_REVIEWER_TOKEN_HASHES keys must be valid reviewer IDs.")
+            parse_reviewer_token_hash(raw_hash)
+            cleaned[clean_id] = SecretStr(raw_hash)
+        return cleaned
 
     @field_validator("DEFAULT_BASE_CURRENCY")
     @classmethod

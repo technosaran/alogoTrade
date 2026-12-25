@@ -252,3 +252,24 @@ Keep the four verification tiers strictly distinct:
    - Create `.env` from `.env.example` with local-only credentials and `TRADING_MODE=paper` (`LIVE_TRADING_ENABLED=false`).
    - Start your active local PostgreSQL database, run `init.sql` (`UTC`), run `alembic upgrade head`, and provision `quant_app_role` + `ALTER DEFAULT PRIVILEGES`.
    - Schedule `scripts/backup_postgres.ps1` (or `.sh`) and manually encrypt + copy verified dumps & `.sha256` files to an external USB SSD (offsite backups are not automated).
+
+---
+
+## Phase 5.5.1 Reviewer Authentication Setup & Recovery
+
+Promotion approval, rejection, snapshot revision, deployment activation, pause, resume, and archive operations **fail closed** (`HTTP 403`) unless server-side reviewer authentication is explicitly configured via environment variables (never committed to Git).
+
+1. **First-Time Single-User Local Setup (Salted Hash Recommended — Windows PowerShell):**
+   Generate a random local token and salted `pbkdf2_sha256` verifier hash (keeps the raw secret out of `.env`):
+   ```powershell
+   .\.venv\Scripts\python.exe scripts/hash_reviewer_token.py --reviewer your_local_username
+   ```
+   Copy **only** the printed `PROMOTION_REVIEWER_TOKEN_HASHES={...}` line into `.env`, and keep the printed raw token for entering into the Governance UI (`X-Reviewer-Token`).
+
+   *(Alternative plaintext mode for local scripts/tests: set `PROMOTION_AUTHORIZED_REVIEWERS=["your_local_username"]` and `PROMOTION_REVIEWER_TOKEN=<>=12-char-secret>`, or per-reviewer `PROMOTION_REVIEWER_TOKENS={"alice":"<secret-1>","bob":"<secret-2>"}`, never containing `change_me`.)*
+2. **Usage in UI / API:**
+   Paste the token into the **Reviewer Token (`X-Reviewer-Token`)** input on `/governance`. The frontend keeps this token strictly in React component memory (`useState`) and never stores it in `localStorage`, `sessionStorage`, logs, or URL parameters. The backend binds `approved_by` / `reviewer_id` / `actor` strictly from the authenticated server credential.
+3. **Token Recovery / Rotation:**
+   If lost, run `scripts/hash_reviewer_token.py` again, update `PROMOTION_REVIEWER_TOKEN_HASHES` in `.env`, and restart the local FastAPI backend (`PROMOTION_REVIEWER_TOKEN_HASHES` / `PROMOTION_REVIEWER_TOKEN` updates take effect immediately on restart; prior immutable audit records preserve historical reviewer identities).
+4. **Honest Security Limitation:**
+   Even with `PROMOTION_REVIEWER_TOKEN_HASHES` protecting `.env` at rest, this zero-cost local design uses static shared bearer credentials over `localhost` (`X-Reviewer-Token`) rather than external IdP/OIDC SSO, MFA, or OS hardware-key signatures. Protect local `.env` permissions and terminate TLS before any non-loopback deployment.

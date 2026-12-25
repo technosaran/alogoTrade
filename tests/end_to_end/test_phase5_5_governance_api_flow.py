@@ -55,6 +55,7 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 APP_ENV="test",
                 TRADING_MODE="paper",
                 LIVE_TRADING_ENABLED=False,
+                PROMOTION_AUTHORIZED_REVIEWERS=["saran"],
                 PROMOTION_REVIEWER_TOKEN="local-pm-secret",
                 DATABASE_URL="postgresql+psycopg://quant:secret@127.0.0.1:5432/quant_trading",
             )
@@ -162,8 +163,18 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                     },
                 )
                 assert sv_res.status_code == 201
+                sv_id = sv_res.json()["data"]["version"]["id"]
                 promo_id = sv_res.json()["data"]["promotion"]["id"]
                 assert sv_res.json()["data"]["promotion"]["current_state"] == "DRAFT"
+
+                # 1b. Run genuine independent quant verification before eligibility gate
+                val_res = client.post(
+                    f"/api/v1/governance/versions/{sv_id}/validate",
+                    json={"actor": "saran"},
+                )
+                assert val_res.status_code == 201
+                assert val_res.json()["data"]["validation_status"] == "PASSED"
+                assert val_res.json()["data"]["failed_check_count"] == 0
 
                 # 2. Evaluate research eligibility
                 ev_res = client.post(
@@ -171,7 +182,7 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                     json={
                         "actor": "saran",
                         "policy": {
-                            "require_independent_validation": True,
+                            "max_validation_age_hours": 168,
                             "require_walk_forward": True,
                             "min_oos_windows": 2,
                             "require_valid_dataset": True,
@@ -189,7 +200,6 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                     f"/api/v1/governance/promotions/{promo_id}/review",
                     json={
                         "decision": "APPROVED",
-                        "reviewer_id": "saran",
                         "reviewer_role": "PORTFOLIO_MANAGER",
                         "approval_notes": "Approved",
                         "account_id": acct_id,
@@ -199,13 +209,28 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 )
                 assert bad_rev.status_code == 403
 
-                # 4. Authorized human approval creates PaperDeploymentSnapshot
+                # 3b. Spoofed reviewer_id claiming wrong user fails with HTTP 403
+                spoof_rev = client.post(
+                    f"/api/v1/governance/promotions/{promo_id}/review",
+                    headers={"X-Reviewer-Token": "local-pm-secret"},
+                    json={
+                        "decision": "APPROVED",
+                        "reviewer_id": "attacker_spoof",
+                        "reviewer_role": "PORTFOLIO_MANAGER",
+                        "approval_notes": "Spoof attempt",
+                        "account_id": acct_id,
+                        "starting_paper_capital": "100000.00",
+                        "override_warnings": True,
+                    },
+                )
+                assert spoof_rev.status_code == 403
+
+                # 4. Authorized approval binds reviewer_id server-side and creates Snapshot
                 ok_rev = client.post(
                     f"/api/v1/governance/promotions/{promo_id}/review",
                     headers={"X-Reviewer-Token": "local-pm-secret"},
                     json={
                         "decision": "APPROVED",
-                        "reviewer_id": "saran",
                         "reviewer_role": "PORTFOLIO_MANAGER",
                         "approval_notes": "Approved for simulated paper trading.",
                         "account_id": acct_id,
@@ -214,13 +239,21 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                     },
                 )
                 assert ok_rev.status_code == 200
+                assert ok_rev.json()["data"]["promotion"]["reviewer_id"] == "saran"
                 snap_id = ok_rev.json()["data"]["snapshot"]["id"]
                 assert ok_rev.json()["data"]["promotion"]["current_state"] == "APPROVED_FOR_PAPER"
 
-                # 5. Activate -> Monitor -> Pause -> Resume -> Archive -> Audit Timeline
+                # 5. Unauthorized activation blocked (403); authenticated lifecycle succeeds
+                unauth_act = client.post(
+                    f"/api/v1/governance/deployments/{snap_id}/activate",
+                    json={"reason": "Unauthorized activation attempt"},
+                )
+                assert unauth_act.status_code == 403
+
                 act_res = client.post(
                     f"/api/v1/governance/deployments/{snap_id}/activate",
-                    json={"actor": "saran", "reason": "Start simulated run"},
+                    headers={"X-Reviewer-Token": "local-pm-secret"},
+                    json={"reason": "Start simulated run"},
                 )
                 assert act_res.status_code == 200
                 assert act_res.json()["data"]["paper_session_status"] == "RUNNING"
@@ -234,21 +267,24 @@ def test_phase5_5_full_governance_api_workflow() -> None:
                 assert (
                     client.post(
                         f"/api/v1/governance/deployments/{snap_id}/pause",
-                        json={"actor": "saran", "reason": "Pause check"},
+                        headers={"X-Reviewer-Token": "local-pm-secret"},
+                        json={"reason": "Pause check"},
                     ).status_code
                     == 200
                 )
                 assert (
                     client.post(
                         f"/api/v1/governance/deployments/{snap_id}/resume",
-                        json={"actor": "saran", "reason": "Resume check"},
+                        headers={"X-Reviewer-Token": "local-pm-secret"},
+                        json={"reason": "Resume check"},
                     ).status_code
                     == 200
                 )
                 assert (
                     client.post(
                         f"/api/v1/governance/promotions/{promo_id}/archive",
-                        json={"actor": "saran", "reason": "Close out E2E"},
+                        headers={"X-Reviewer-Token": "local-pm-secret"},
+                        json={"reason": "Close out E2E"},
                     ).status_code
                     == 200
                 )

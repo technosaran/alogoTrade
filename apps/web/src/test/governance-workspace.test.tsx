@@ -161,6 +161,60 @@ describe("GovernanceWorkspace (Phase 5.5)", () => {
           allow_short_selling: false,
         });
       }
+      if (url.includes("/governance/versions") && url.endsWith("/validate")) {
+        return jsonOk({
+          id: "77777777-1111-1111-1111-111111111111",
+          strategy_version_id: versionItem.id,
+          strategy_id: "sma_crossover",
+          version_number: 1,
+          config_hash_sha256: versionItem.config_hash_sha256,
+          backtest_run_id: versionItem.backtest_run_id,
+          dataset_id: versionItem.dataset_id,
+          dataset_checksum_sha256: versionItem.dataset_checksum_sha256,
+          quant_engine_version: "backtest-engine-2.2.0",
+          reference_validation_version: "phase54-ref-1.0.0",
+          test_suite_id: "phase54_independent_reference_suite",
+          tolerance_profile: {},
+          validation_status: "PASSED",
+          failed_check_count: 0,
+          total_check_count: 7,
+          results_summary: {},
+          failure_reason: null,
+          validated_by: "saran",
+          validation_timestamp: "2026-12-24T00:00:00Z",
+          invalidated_reason: null,
+          invalidated_at: null,
+          created_at: "2026-12-24T00:00:00Z",
+        });
+      }
+      if (url.includes("/governance/validations")) {
+        return jsonOk([
+          {
+            id: "77777777-1111-1111-1111-111111111111",
+            strategy_version_id: versionItem.id,
+            strategy_id: "sma_crossover",
+            version_number: 1,
+            config_hash_sha256: versionItem.config_hash_sha256,
+            backtest_run_id: versionItem.backtest_run_id,
+            dataset_id: versionItem.dataset_id,
+            dataset_checksum_sha256: versionItem.dataset_checksum_sha256,
+            quant_engine_version: "backtest-engine-2.2.0",
+            reference_validation_version: "phase54-ref-1.0.0",
+            test_suite_id: "phase54_independent_reference_suite",
+            tolerance_profile: {},
+            validation_status: "PASSED",
+            failed_check_count: 0,
+            total_check_count: 7,
+            results_summary: {},
+            failure_reason: null,
+            validated_by: "saran",
+            validation_timestamp: "2026-12-24T00:00:00Z",
+            invalidated_reason: null,
+            invalidated_at: null,
+            created_at: "2026-12-24T00:00:00Z",
+          },
+        ]);
+      }
       if (url.includes("/governance/versions") && (!init?.method || init.method === "GET")) {
         return jsonOk([versionItem]);
       }
@@ -258,11 +312,26 @@ describe("GovernanceWorkspace (Phase 5.5)", () => {
       expect(screen.getByText(/Simulated Paper Performance/i)).toBeInTheDocument();
       expect(screen.getByText(/Realized: 1250\.00/i)).toBeInTheDocument();
       expect(screen.getByText(/VERSION_CREATED/i)).toBeInTheDocument();
+      expect(screen.getByText(/Val: PASSED \(7\/7\)/i)).toBeInTheDocument();
+    });
+
+    // Browser must never trust or expose an editable Reviewer ID field
+    expect(screen.queryByLabelText(/Reviewer ID/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText(/Run Independent Validation/i));
+    await waitFor(() => {
+      expect(screen.getByText(/Independent validation PASSED/i)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByText(/Evaluate Research Eligibility/i));
     await waitFor(() => {
       expect(screen.getByText(/Gate Result: REVIEW_REQUIRED/i)).toBeInTheDocument();
     });
+
+    // Token is held only in memory (not stored in localStorage/sessionStorage)
+    const tokenInput = screen.getByLabelText(/Reviewer Token/i);
+    fireEvent.change(tokenInput, { target: { value: "local-secret-token" } });
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
   });
 });

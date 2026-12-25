@@ -10,7 +10,7 @@ from backend.api.v1.schemas import StrictDecimal
 
 
 class EligibilityPolicyRequest(BaseModel):
-    require_independent_validation: bool = True
+    max_validation_age_hours: int = Field(default=168, ge=1, le=8760)
     require_walk_forward: bool = True
     min_oos_windows: int = Field(default=2, ge=1, le=50)
     require_valid_dataset: bool = True
@@ -53,7 +53,7 @@ class EvaluateEligibilityRequest(BaseModel):
 
 class ReviewPromotionRequest(BaseModel):
     decision: str = Field(min_length=6, max_length=16)  # APPROVED | REJECTED
-    reviewer_id: str = Field(min_length=1, max_length=64)
+    reviewer_id: str | None = Field(default=None, max_length=64)
     reviewer_role: str = Field(default="PORTFOLIO_MANAGER", max_length=32)
     approval_notes: str = Field(default="", max_length=1000)
     rejection_reason: str | None = Field(default=None, max_length=500)
@@ -68,19 +68,50 @@ class ReviewPromotionRequest(BaseModel):
 
 
 class DeploymentLifecycleRequest(BaseModel):
-    actor: str = Field(default="operator", min_length=2, max_length=64)
+    actor: str | None = Field(default=None, max_length=64)
+    reviewer_role: str = Field(default="PORTFOLIO_MANAGER", max_length=32)
     reason: str = Field(default="Operator lifecycle update", min_length=1, max_length=500)
     session_name: str | None = Field(default=None, max_length=128)
 
 
 class ControlledSnapshotRevisionRequest(BaseModel):
-    reviewer_id: str = Field(min_length=1, max_length=64)
+    reviewer_id: str | None = Field(default=None, max_length=64)
     reviewer_role: str = Field(default="PORTFOLIO_MANAGER", max_length=32)
     starting_paper_capital: StrictDecimal
     slippage_bps: StrictDecimal | None = None
     max_participation_rate: StrictDecimal | None = None
     gap_policy: str | None = Field(default=None, max_length=32)
     reason: str = Field(min_length=3, max_length=500)
+
+
+class RunValidationRequest(BaseModel):
+    actor: str = Field(default="validation_runner", min_length=2, max_length=64)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class ValidationRunResponse(BaseModel):
+    id: uuid.UUID
+    strategy_version_id: uuid.UUID
+    strategy_id: str
+    version_number: int
+    config_hash_sha256: str
+    backtest_run_id: uuid.UUID
+    dataset_id: uuid.UUID
+    dataset_checksum_sha256: str
+    quant_engine_version: str
+    reference_validation_version: str
+    test_suite_id: str
+    tolerance_profile: dict[str, object]
+    validation_status: str
+    failed_check_count: int
+    total_check_count: int
+    results_summary: dict[str, object]
+    failure_reason: str | None
+    validated_by: str
+    validation_timestamp: datetime
+    invalidated_reason: str | None
+    invalidated_at: datetime | None
+    created_at: datetime
 
 
 class StrategyVersionResponse(BaseModel):

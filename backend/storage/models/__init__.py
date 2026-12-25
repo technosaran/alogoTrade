@@ -10,6 +10,7 @@ from backend.storage.models.governance import (
     PromotionAuditEventModel,
     StrategyPromotionModel,
     StrategyVersionModel,
+    ValidationRunModel,
 )
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.market_data import IngestionRunModel, OhlcvBarModel
@@ -88,5 +89,6 @@ __all__ = [
     "StrategyPromotionModel",
     "StrategyVersionModel",
     "TradingCalendarModel",
+    "ValidationRunModel",
     "WalkForwardWindowModel",
 ]

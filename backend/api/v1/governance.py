@@ -17,8 +17,10 @@ from backend.api.v1.schemas_governance import (
     PromotionAuditEventResponse,
     PromotionReviewBundleResponse,
     ReviewPromotionRequest,
+    RunValidationRequest,
     StrategyPromotionResponse,
     StrategyVersionResponse,
+    ValidationRunResponse,
 )
 from backend.core.exceptions import ResourceNotFoundError
 from backend.core.money import format_decimal
@@ -33,6 +35,7 @@ from backend.storage.models.governance import (
     PromotionAuditEventModel,
     StrategyPromotionModel,
     StrategyVersionModel,
+    ValidationRunModel,
 )
 
 router = APIRouter(prefix="/governance", tags=["governance-phase55"])
@@ -153,6 +156,33 @@ def _serialize_audit(row: PromotionAuditEventModel) -> PromotionAuditEventRespon
     )
 
 
+def _serialize_validation(row: ValidationRunModel) -> ValidationRunResponse:
+    return ValidationRunResponse(
+        id=row.id,
+        strategy_version_id=row.strategy_version_id,
+        strategy_id=row.strategy_id,
+        version_number=row.version_number,
+        config_hash_sha256=row.config_hash_sha256,
+        backtest_run_id=row.backtest_run_id,
+        dataset_id=row.dataset_id,
+        dataset_checksum_sha256=row.dataset_checksum_sha256,
+        quant_engine_version=row.quant_engine_version,
+        reference_validation_version=row.reference_validation_version,
+        test_suite_id=row.test_suite_id,
+        tolerance_profile=dict(row.tolerance_profile_json or {}),
+        validation_status=row.validation_status,
+        failed_check_count=row.failed_check_count,
+        total_check_count=row.total_check_count,
+        results_summary=dict(row.results_summary_json or {}),
+        failure_reason=row.failure_reason,
+        validated_by=row.validated_by,
+        validation_timestamp=row.validation_timestamp,
+        invalidated_reason=row.invalidated_reason,
+        invalidated_at=row.invalidated_at,
+        created_at=row.created_at,
+    )
+
+
 @router.post(
     "/versions",
     response_model=ApiResponse[CreateVersionBundleResponse],
@@ -267,7 +297,7 @@ def evaluate_promotion_eligibility(
     """Run configurable research eligibility checks without auto-approving."""
     p_req = body.policy
     pol = EligibilityPolicyConfig(
-        require_independent_validation=p_req.require_independent_validation,
+        max_validation_age_hours=p_req.max_validation_age_hours,
         require_walk_forward=p_req.require_walk_forward,
         min_oos_windows=p_req.min_oos_windows,
         require_valid_dataset=p_req.require_valid_dataset,
@@ -350,6 +380,50 @@ def review_promotion(
 
 
 @router.post(
+    "/versions/{version_id}/validate",
+    response_model=ApiResponse[ValidationRunResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+def run_version_validation(
+    version_id: uuid.UUID,
+    body: RunValidationRequest,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[ValidationRunResponse]:
+    """Execute independent quant reference verification and persist ValidationRunModel."""
+    val_run = PromotionGovernanceService(settings=settings).run_independent_validation(
+        session,
+        version_id,
+        actor=body.actor,
+        idempotency_key=body.idempotency_key,
+        request_id=request_id,
+    )
+    return build_success_response(
+        data=_serialize_validation(val_run),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get("/validations", response_model=ApiResponse[list[ValidationRunResponse]])
+def list_validations(
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    strategy_version_id: Annotated[uuid.UUID | None, Query()] = None,
+) -> ApiResponse[list[ValidationRunResponse]]:
+    rows = PromotionGovernanceService(settings=settings).list_validations(
+        session, strategy_version_id=strategy_version_id
+    )
+    return build_success_response(
+        data=[_serialize_validation(r) for r in rows],
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.post(
     "/promotions/{promotion_id}/archive",
     response_model=ApiResponse[StrategyPromotionResponse],
 )
@@ -359,12 +433,15 @@ def archive_promotion(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[StrategyPromotionResponse]:
-    """Stop bound paper sessions cleanly and archive promotion (reactivation requires review)."""
+    """Stop bound paper sessions cleanly and archive promotion (authenticated)."""
     promo = PromotionGovernanceService(settings=settings).archive_paper_deployment(
         session,
         promotion_id,
         actor=body.actor,
+        reviewer_role=body.reviewer_role,
+        provided_token=x_reviewer_token,
         reason=body.reason,
         request_id=request_id,
     )
@@ -399,6 +476,7 @@ def activate_deployment(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[DeploymentActivationResponse]:
     """Create and start an isolated simulated paper session from an approved snapshot."""
     RiskPolicyService().seed_default_policy(session)
@@ -406,6 +484,8 @@ def activate_deployment(
         session,
         snapshot_id,
         actor=body.actor,
+        reviewer_role=body.reviewer_role,
+        provided_token=x_reviewer_token,
         session_name=body.session_name,
         request_id=request_id,
     )
@@ -430,11 +510,14 @@ def pause_deployment(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[PaperDeploymentSnapshotResponse]:
     snap = PromotionGovernanceService(settings=settings).pause_paper_deployment(
         session,
         snapshot_id,
         actor=body.actor,
+        reviewer_role=body.reviewer_role,
+        provided_token=x_reviewer_token,
         reason=body.reason,
         request_id=request_id,
     )
@@ -455,12 +538,15 @@ def resume_deployment(
     session: DbSession,
     settings: AppSettings,
     request_id: RequestId,
+    x_reviewer_token: Annotated[str | None, Header(alias="X-Reviewer-Token")] = None,
 ) -> ApiResponse[PaperDeploymentSnapshotResponse]:
     RiskPolicyService().seed_default_policy(session)
     snap = PromotionGovernanceService(settings=settings).resume_paper_deployment(
         session,
         snapshot_id,
         actor=body.actor,
+        reviewer_role=body.reviewer_role,
+        provided_token=x_reviewer_token,
         reason=body.reason,
         request_id=request_id,
     )

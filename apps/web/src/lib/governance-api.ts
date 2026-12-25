@@ -179,6 +179,31 @@ export interface PromotionAuditEventItem {
   occurred_at: string;
 }
 
+export interface ValidationRunItem {
+  id: string;
+  strategy_version_id: string;
+  strategy_id: string;
+  version_number: number;
+  config_hash_sha256: string;
+  backtest_run_id: string;
+  dataset_id: string;
+  dataset_checksum_sha256: string;
+  quant_engine_version: string;
+  reference_validation_version: string;
+  test_suite_id: string;
+  tolerance_profile: Record<string, unknown>;
+  validation_status: "PENDING" | "PASSED" | "FAILED" | "INVALIDATED" | string;
+  failed_check_count: number;
+  total_check_count: number;
+  results_summary: Record<string, unknown>;
+  failure_reason: string | null;
+  validated_by: string;
+  validation_timestamp: string;
+  invalidated_reason: string | null;
+  invalidated_at: string | null;
+  created_at: string;
+}
+
 export interface CreateVersionBundlePayload {
   version: StrategyVersionItem;
   promotion: StrategyPromotionItem;
@@ -220,12 +245,31 @@ export function fetchPromotions(): Promise<BackendCheckResult<StrategyPromotionI
   return requestEndpoint<StrategyPromotionItem[]>("/api/v1/governance/promotions");
 }
 
+export function fetchValidations(
+  strategyVersionId?: string,
+): Promise<BackendCheckResult<ValidationRunItem[]>> {
+  const qs = strategyVersionId
+    ? `?strategy_version_id=${encodeURIComponent(strategyVersionId)}`
+    : "";
+  return requestEndpoint<ValidationRunItem[]>(`/api/v1/governance/validations${qs}`);
+}
+
+export function runIndependentValidation(
+  versionId: string,
+  body: { actor: string; idempotency_key?: string },
+): Promise<BackendCheckResult<ValidationRunItem>> {
+  return requestEndpoint<ValidationRunItem>(
+    `/api/v1/governance/versions/${versionId}/validate`,
+    { method: "POST", body },
+  );
+}
+
 export function evaluatePromotionEligibility(
   promotionId: string,
   body: {
     actor: string;
     policy: {
-      require_independent_validation: boolean;
+      max_validation_age_hours: number;
       require_walk_forward: boolean;
       min_oos_windows: number;
       require_valid_dataset: boolean;
@@ -246,7 +290,6 @@ export function reviewPromotion(
   promotionId: string,
   body: {
     decision: "APPROVED" | "REJECTED";
-    reviewer_id: string;
     reviewer_role: string;
     approval_notes: string;
     rejection_reason?: string;
@@ -254,25 +297,26 @@ export function reviewPromotion(
     starting_paper_capital?: string;
     override_warnings: boolean;
   },
-  reviewerToken?: string,
+  reviewerToken: string,
 ): Promise<BackendCheckResult<PromotionReviewBundlePayload>> {
   return requestEndpoint<PromotionReviewBundlePayload>(
     `/api/v1/governance/promotions/${promotionId}/review`,
     {
       method: "POST",
       body,
-      headers: reviewerToken ? { "X-Reviewer-Token": reviewerToken } : undefined,
+      headers: { "X-Reviewer-Token": reviewerToken },
     },
   );
 }
 
 export function archivePromotion(
   promotionId: string,
-  body: { actor: string; reason: string },
+  body: { reviewer_role: string; reason: string },
+  reviewerToken: string,
 ): Promise<BackendCheckResult<StrategyPromotionItem>> {
   return requestEndpoint<StrategyPromotionItem>(
     `/api/v1/governance/promotions/${promotionId}/archive`,
-    { method: "POST", body },
+    { method: "POST", body, headers: { "X-Reviewer-Token": reviewerToken } },
   );
 }
 
@@ -282,31 +326,34 @@ export function fetchDeployments(): Promise<BackendCheckResult<PaperDeploymentSn
 
 export function activateDeployment(
   snapshotId: string,
-  body: { actor: string; reason: string; session_name?: string },
+  body: { reviewer_role: string; reason: string; session_name?: string },
+  reviewerToken: string,
 ): Promise<BackendCheckResult<DeploymentActivationPayload>> {
   return requestEndpoint<DeploymentActivationPayload>(
     `/api/v1/governance/deployments/${snapshotId}/activate`,
-    { method: "POST", body },
+    { method: "POST", body, headers: { "X-Reviewer-Token": reviewerToken } },
   );
 }
 
 export function pauseDeployment(
   snapshotId: string,
-  body: { actor: string; reason: string },
+  body: { reviewer_role: string; reason: string },
+  reviewerToken: string,
 ): Promise<BackendCheckResult<PaperDeploymentSnapshotItem>> {
   return requestEndpoint<PaperDeploymentSnapshotItem>(
     `/api/v1/governance/deployments/${snapshotId}/pause`,
-    { method: "POST", body },
+    { method: "POST", body, headers: { "X-Reviewer-Token": reviewerToken } },
   );
 }
 
 export function resumeDeployment(
   snapshotId: string,
-  body: { actor: string; reason: string },
+  body: { reviewer_role: string; reason: string },
+  reviewerToken: string,
 ): Promise<BackendCheckResult<PaperDeploymentSnapshotItem>> {
   return requestEndpoint<PaperDeploymentSnapshotItem>(
     `/api/v1/governance/deployments/${snapshotId}/resume`,
-    { method: "POST", body },
+    { method: "POST", body, headers: { "X-Reviewer-Token": reviewerToken } },
   );
 }
 

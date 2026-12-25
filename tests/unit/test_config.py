@@ -3,7 +3,13 @@
 from pydantic import ValidationError
 import pytest
 
-from backend.core.config import Settings, clear_settings_cache, get_settings
+from backend.core.config import (
+    Settings,
+    clear_settings_cache,
+    get_settings,
+    hash_reviewer_token,
+    verify_reviewer_token_hash,
+)
 
 
 def test_default_settings_are_safe_for_phase_zero(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -89,3 +95,31 @@ def test_get_settings_cache_returns_singleton_until_cleared() -> None:
     second = get_settings()
     assert first is second
     clear_settings_cache()
+
+
+def test_reviewer_token_hash_generation_validation_and_rejection() -> None:
+    """PBKDF2 reviewer token hashes validate securely and reject weak or malformed entries."""
+    encoded = hash_reviewer_token("local-secret-token-32-chars", salt_hex="a1b2c3d4e5f60718")
+    assert encoded.startswith("pbkdf2_sha256$210000$a1b2c3d4e5f60718$")
+    assert verify_reviewer_token_hash("local-secret-token-32-chars", encoded) is True
+    assert verify_reviewer_token_hash("wrong-secret-token", encoded) is False
+
+    settings = Settings(
+        _env_file=None,
+        PROMOTION_REVIEWER_TOKEN_HASHES={"saran": encoded},
+    )
+    assert "saran" in settings.PROMOTION_REVIEWER_TOKEN_HASHES
+    assert encoded not in str(settings.PROMOTION_REVIEWER_TOKEN_HASHES["saran"])
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            PROMOTION_REVIEWER_TOKEN_HASHES={
+                "saran": f"pbkdf2_sha256$1000$a1b2c3d4e5f60718${'0' * 64}"
+            },
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            PROMOTION_REVIEWER_TOKEN_HASHES={"saran": "sha256$not-pbkdf2"},
+        )

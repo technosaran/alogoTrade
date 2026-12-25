@@ -1,18 +1,18 @@
 """Phase 5.5 immutable versioning, promotion state machine, approval, and paper deployment."""
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import hashlib
 import hmac
 import json
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend.core.config import Settings, get_settings
+from backend.core.config import Settings, get_settings, verify_reviewer_token_hash
 from backend.core.domain import ExecutionEnvironment, PaperSessionStatus
 from backend.core.exceptions import (
     AuthorizationError,
@@ -40,6 +40,7 @@ from backend.storage.models.governance import (
     PromotionAuditEventModel,
     StrategyPromotionModel,
     StrategyVersionModel,
+    ValidationRunModel,
 )
 from backend.storage.models.orders_and_audit import (
     OrderFillModel,
@@ -54,6 +55,9 @@ from backend.storage.models.phase5_research import ResearchExperimentModel
 from backend.storage.models.portfolio import PortfolioAccountModel, PositionModel
 from backend.storage.models.research import BacktestRunModel, HistoricalDatasetModel
 from backend.strategies.registry import StrategyRegistry
+from backend.validation.reference_verifier import IndependentValidationService
+
+_GOVERNANCE_LOCK_KEY = 5512026
 
 ALLOWED_REVIEWER_ROLES: frozenset[str] = frozenset(
     {"PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"}
@@ -122,6 +126,11 @@ class PromotionGovernanceService:
             portfolio=self._portfolio,
             audit=self._audit,
         )
+        self._verifier = IndependentValidationService(audit=self._audit)
+
+    def _acquire_governance_lock(self, session: Session) -> None:
+        if session.get_bind().dialect.name == "postgresql":
+            session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _GOVERNANCE_LOCK_KEY})
 
     def _assert_no_live_trading(self) -> None:
         if self._settings.LIVE_TRADING_ENABLED:
@@ -198,35 +207,83 @@ class PromotionGovernanceService:
     def validate_reviewer_authorization(
         self,
         *,
-        reviewer_id: str,
-        reviewer_role: str,
+        claimed_reviewer_id: str | None = None,
+        reviewer_role: str = "PORTFOLIO_MANAGER",
         provided_token: str | None = None,
     ) -> tuple[str, str]:
-        """Verify explicit human reviewer identity, role, allowlist, and optional token."""
-        clean_id = reviewer_id.strip()
-        if len(clean_id) < 2 or clean_id.lower() in _FORBIDDEN_REVIEWER_IDS:
-            raise AuthorizationError(
-                "Human reviewer_id is required; automated or anonymous approvals are forbidden."
-            )
+        """Fail-closed server-side reviewer authentication; never trusts client identity."""
         clean_role = reviewer_role.strip().upper()
         if clean_role not in ALLOWED_REVIEWER_ROLES:
             raise AuthorizationError(
                 f"Reviewer role '{reviewer_role}' is unauthorized; must be one of "
                 f"{sorted(ALLOWED_REVIEWER_ROLES)}."
             )
-        allowlist = [
-            r.strip().lower() for r in self._settings.PROMOTION_AUTHORIZED_REVIEWERS if r.strip()
-        ]
-        if allowlist and clean_id.lower() not in allowlist:
+
+        if not provided_token or not provided_token.strip():
+            raise AuthorizationError("Missing required X-Reviewer-Token credential.")
+        candidate_token = provided_token.strip()
+
+        token_hash_map = self._settings.PROMOTION_REVIEWER_TOKEN_HASHES
+        token_map = self._settings.PROMOTION_REVIEWER_TOKENS
+        authenticated_reviewer: str | None = None
+
+        if token_hash_map or token_map:
+            matched_reviewers: list[str] = []
+            for rid, hash_obj in token_hash_map.items():
+                if verify_reviewer_token_hash(candidate_token, hash_obj.get_secret_value()):
+                    matched_reviewers.append(rid.strip())
+            for rid, secret_obj in token_map.items():
+                if rid.strip() in token_hash_map:
+                    continue
+                if hmac.compare_digest(candidate_token, secret_obj.get_secret_value()):
+                    matched_reviewers.append(rid.strip())
+            if len(matched_reviewers) > 1:
+                raise AuthorizationError(
+                    "Ambiguous reviewer credential matches multiple identities; fail-closed."
+                )
+            if len(matched_reviewers) == 1:
+                authenticated_reviewer = matched_reviewers[0]
+        else:
+            allowlist = [
+                r.strip() for r in self._settings.PROMOTION_AUTHORIZED_REVIEWERS if r.strip()
+            ]
+            if not allowlist:
+                raise AuthorizationError(
+                    "Server reviewer allowlist PROMOTION_AUTHORIZED_REVIEWERS is empty; "
+                    "fail-closed."
+                )
+            if len(allowlist) > 1:
+                raise AuthorizationError(
+                    "Multiple reviewers configured without distinct PROMOTION_REVIEWER_TOKENS; "
+                    "fail-closed."
+                )
+            expected_secret = self._settings.PROMOTION_REVIEWER_TOKEN
+            if expected_secret is None:
+                raise AuthorizationError(
+                    "Server reviewer secret PROMOTION_REVIEWER_TOKEN is not configured; "
+                    "fail-closed."
+                )
+            if hmac.compare_digest(candidate_token, expected_secret.get_secret_value()):
+                authenticated_reviewer = allowlist[0]
+
+        if not authenticated_reviewer:
+            raise AuthorizationError("Invalid X-Reviewer-Token credential.")
+
+        if (
+            len(authenticated_reviewer) < 2
+            or authenticated_reviewer.lower() in _FORBIDDEN_REVIEWER_IDS
+        ):
             raise AuthorizationError(
-                f"Reviewer '{clean_id}' is not in PROMOTION_AUTHORIZED_REVIEWERS."
+                "Configured reviewer identity is forbidden (cannot be bot/system/anonymous)."
             )
-        expected_secret = self._settings.PROMOTION_REVIEWER_TOKEN
-        if expected_secret is not None:
-            expected_val = expected_secret.get_secret_value()
-            if not provided_token or not hmac.compare_digest(provided_token.strip(), expected_val):
-                raise AuthorizationError("Invalid or missing X-Reviewer-Token.")
-        return clean_id, clean_role
+
+        if claimed_reviewer_id is not None and claimed_reviewer_id.strip():
+            if claimed_reviewer_id.strip().lower() != authenticated_reviewer.lower():
+                raise AuthorizationError(
+                    "Spoofed reviewer identity: request identity does not match token."
+                )
+
+        return authenticated_reviewer, clean_role
 
     def create_strategy_version(
         self,
@@ -378,6 +435,7 @@ class PromotionGovernanceService:
             "corporate_actions": ca_list,
         }
 
+        clean_risk_cfg = _json_dict(risk_cfg)
         config_payload = {
             "strategy_id": strat_meta.strategy_id,
             "version_number": next_ver_num,
@@ -385,7 +443,7 @@ class PromotionGovernanceService:
             "parameters": clean_params,
             "universe": universe,
             "timeframe": backtest.timeframe,
-            "risk_config": risk_cfg,
+            "risk_config": clean_risk_cfg,
             "backtest_run_id": str(backtest.id),
             "dataset_checksum_sha256": dataset.checksum_sha256,
             "fee_schedule_code": backtest.fee_schedule_code,
@@ -585,7 +643,7 @@ class PromotionGovernanceService:
         promotion_id: uuid.UUID,
         *,
         decision: str,
-        reviewer_id: str,
+        reviewer_id: str | None = None,
         reviewer_role: str = "PORTFOLIO_MANAGER",
         provided_token: str | None = None,
         approval_notes: str = "",
@@ -600,16 +658,18 @@ class PromotionGovernanceService:
         idempotency_key: str | None = None,
         request_id: str = "governance-review",
     ) -> tuple[StrategyPromotionModel, PaperDeploymentSnapshotModel | None]:
-        """Execute explicit human approval or rejection for paper promotion."""
+        """Execute authenticated human approval or rejection for paper promotion."""
         self._assert_no_live_trading()
         clean_reviewer, clean_role = self.validate_reviewer_authorization(
-            reviewer_id=reviewer_id,
+            claimed_reviewer_id=reviewer_id,
             reviewer_role=reviewer_role,
             provided_token=provided_token,
         )
         clean_decision = decision.strip().upper()
         if clean_decision not in {"APPROVED", "REJECTED"}:
             raise DomainValidationError("decision must be 'APPROVED' or 'REJECTED'.")
+
+        self._acquire_governance_lock(session)
 
         if idempotency_key:
             existing_snap = session.execute(
@@ -618,6 +678,10 @@ class PromotionGovernanceService:
                 )
             ).scalar_one_or_none()
             if existing_snap is not None:
+                if existing_snap.promotion_id != promotion_id:
+                    raise ConflictError(
+                        "idempotency_key is already bound to a different promotion."
+                    )
                 promo_existing = self._lock_promotion(session, existing_snap.promotion_id)
                 return promo_existing, existing_snap
 
@@ -684,16 +748,53 @@ class PromotionGovernanceService:
                 f"Cannot promote version using invalidated/non-VALID dataset ({dataset.status})."
             )
 
+        # Re-verify persistent independent validation evidence atomically at approval time
+        backtest = session.get(BacktestRunModel, sv.backtest_run_id)
+        latest_val = session.execute(
+            select(ValidationRunModel)
+            .where(ValidationRunModel.strategy_version_id == sv.id)
+            .order_by(ValidationRunModel.validation_timestamp.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if (
+            latest_val is None
+            or latest_val.validation_status != "PASSED"
+            or latest_val.failed_check_count != 0
+            or latest_val.config_hash_sha256 != sv.config_hash_sha256
+            or latest_val.dataset_checksum_sha256 != dataset.checksum_sha256
+            or latest_val.backtest_run_id != sv.backtest_run_id
+            or backtest is None
+            or latest_val.quant_engine_version != backtest.engine_version
+        ):
+            raise ConflictError(
+                "Approval blocked: valid non-stale PASSED ValidationRunModel matching strategy "
+                "fingerprint and checksums is required."
+            )
+        max_val_hours = int(
+            str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+        )
+        val_ts = _ensure_utc(latest_val.validation_timestamp)
+        if val_ts is None or (now_utc - val_ts) > timedelta(hours=max_val_hours):
+            raise ConflictError("Approval blocked: independent validation evidence is stale.")
+
         if account_id is None:
             raise DomainValidationError("account_id is required when approving for paper trading.")
         if starting_paper_capital is None or starting_paper_capital <= ZERO:
             raise DomainValidationError("starting_paper_capital must be strictly positive.")
 
-        account = session.get(PortfolioAccountModel, account_id)
+        acct_stmt = select(PortfolioAccountModel).where(PortfolioAccountModel.id == account_id)
+        if session.get_bind().dialect.name == "postgresql":
+            acct_stmt = acct_stmt.with_for_update()
+        account = session.execute(acct_stmt).scalar_one_or_none()
         if account is None:
             raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
         if account.environment != ExecutionEnvironment.PAPER.value:
             raise DomainValidationError("Promotions may only deploy to PAPER portfolio accounts.")
+        if starting_paper_capital > account.cash_balance:
+            raise DomainValidationError(
+                f"starting_paper_capital ({starting_paper_capital}) exceeds PAPER account "
+                f"cash balance ({account.cash_balance})."
+            )
 
         universe = list(sv.instrument_universe_json or [])
         if not universe:
@@ -898,12 +999,20 @@ class PromotionGovernanceService:
         session: Session,
         snapshot_id: uuid.UUID,
         *,
-        actor: str = "operator",
+        actor: str | None = None,
+        reviewer_role: str = "PORTFOLIO_MANAGER",
+        provided_token: str | None = None,
         session_name: str | None = None,
         request_id: str = "governance-activate",
     ) -> tuple[PaperDeploymentSnapshotModel, PaperTradingSessionModel]:
         """Bind an approved deployment snapshot to a new RUNNING paper session atomically."""
         self._assert_no_live_trading()
+        auth_actor, _ = self.validate_reviewer_authorization(
+            claimed_reviewer_id=actor,
+            reviewer_role=reviewer_role,
+            provided_token=provided_token,
+        )
+        self._acquire_governance_lock(session)
         snap = session.get(PaperDeploymentSnapshotModel, snapshot_id)
         if snap is None:
             raise ResourceNotFoundError(f"Deployment snapshot '{snapshot_id}' not found.")
@@ -997,7 +1106,7 @@ class PromotionGovernanceService:
             version=sv,
             to_state="PAPER_ACTIVE",
             action="PAPER_ACTIVATED",
-            actor=actor.strip() or "operator",
+            actor=auth_actor,
             request_id=request_id,
             reason=(
                 f"Activated simulated paper session '{started_sess.id}' "
@@ -1012,11 +1121,19 @@ class PromotionGovernanceService:
         session: Session,
         snapshot_id: uuid.UUID,
         *,
-        actor: str = "operator",
+        actor: str | None = None,
+        reviewer_role: str = "PORTFOLIO_MANAGER",
+        provided_token: str | None = None,
         reason: str = "Paused by operator",
         request_id: str = "governance-pause",
     ) -> PaperDeploymentSnapshotModel:
         """Pause an active governed paper deployment and its bound PaperTradingSession."""
+        auth_actor, _ = self.validate_reviewer_authorization(
+            claimed_reviewer_id=actor,
+            reviewer_role=reviewer_role,
+            provided_token=provided_token,
+        )
+        self._acquire_governance_lock(session)
         snap = session.get(PaperDeploymentSnapshotModel, snapshot_id)
         if snap is None:
             raise ResourceNotFoundError(f"Deployment snapshot '{snapshot_id}' not found.")
@@ -1041,7 +1158,7 @@ class PromotionGovernanceService:
             version=sv,
             to_state="PAPER_PAUSED",
             action="PAPER_PAUSED",
-            actor=actor.strip() or "operator",
+            actor=auth_actor,
             request_id=request_id,
             reason=reason,
             evidence={
@@ -1055,12 +1172,20 @@ class PromotionGovernanceService:
         session: Session,
         snapshot_id: uuid.UUID,
         *,
-        actor: str = "operator",
+        actor: str | None = None,
+        reviewer_role: str = "PORTFOLIO_MANAGER",
+        provided_token: str | None = None,
         reason: str = "Resumed by operator",
         request_id: str = "governance-resume",
     ) -> PaperDeploymentSnapshotModel:
         """Resume a paused governed paper deployment after verifying safety and calendar checks."""
         self._assert_no_live_trading()
+        auth_actor, _ = self.validate_reviewer_authorization(
+            claimed_reviewer_id=actor,
+            reviewer_role=reviewer_role,
+            provided_token=provided_token,
+        )
+        self._acquire_governance_lock(session)
         snap = session.get(PaperDeploymentSnapshotModel, snapshot_id)
         if snap is None:
             raise ResourceNotFoundError(f"Deployment snapshot '{snapshot_id}' not found.")
@@ -1096,7 +1221,7 @@ class PromotionGovernanceService:
             version=sv,
             to_state="PAPER_ACTIVE",
             action="PAPER_RESUMED",
-            actor=actor.strip() or "operator",
+            actor=auth_actor,
             request_id=request_id,
             reason=reason,
             evidence={
@@ -1110,11 +1235,19 @@ class PromotionGovernanceService:
         session: Session,
         promotion_id: uuid.UUID,
         *,
-        actor: str = "operator",
+        actor: str | None = None,
+        reviewer_role: str = "PORTFOLIO_MANAGER",
+        provided_token: str | None = None,
         reason: str = "Archived by operator",
         request_id: str = "governance-archive",
     ) -> StrategyPromotionModel:
         """Stop active paper sessions/snapshots cleanly and archive the promotion."""
+        auth_actor, _ = self.validate_reviewer_authorization(
+            claimed_reviewer_id=actor,
+            reviewer_role=reviewer_role,
+            provided_token=provided_token,
+        )
+        self._acquire_governance_lock(session)
         promo = self._lock_promotion(session, promotion_id)
         sv = session.get(StrategyVersionModel, promo.strategy_version_id)
         if sv is None:
@@ -1150,7 +1283,7 @@ class PromotionGovernanceService:
             version=sv,
             to_state="PAPER_ARCHIVED",
             action="ARCHIVED",
-            actor=actor.strip() or "operator",
+            actor=auth_actor,
             request_id=request_id,
             reason=reason,
         )
@@ -1343,7 +1476,7 @@ class PromotionGovernanceService:
         session: Session,
         snapshot_id: uuid.UUID,
         *,
-        reviewer_id: str,
+        reviewer_id: str | None = None,
         reviewer_role: str = "PORTFOLIO_MANAGER",
         provided_token: str | None = None,
         starting_paper_capital: Decimal,
@@ -1356,10 +1489,11 @@ class PromotionGovernanceService:
         """Create a controlled new immutable deployment snapshot version safely."""
         self._assert_no_live_trading()
         clean_reviewer, clean_role = self.validate_reviewer_authorization(
-            reviewer_id=reviewer_id,
+            claimed_reviewer_id=reviewer_id,
             reviewer_role=reviewer_role,
             provided_token=provided_token,
         )
+        self._acquire_governance_lock(session)
         old_snap = session.get(PaperDeploymentSnapshotModel, snapshot_id)
         if old_snap is None:
             raise ResourceNotFoundError(f"Deployment snapshot '{snapshot_id}' not found.")
@@ -1536,6 +1670,56 @@ class PromotionGovernanceService:
             .scalars()
             .all()
         )
+
+    def run_independent_validation(
+        self,
+        session: Session,
+        strategy_version_id: uuid.UUID,
+        *,
+        actor: str = "validation_runner",
+        idempotency_key: str | None = None,
+        request_id: str = "governance-validate",
+    ) -> ValidationRunModel:
+        """Execute and persist independent verification checks for a StrategyVersion."""
+        return self._verifier.run_validation(
+            session,
+            strategy_version_id,
+            actor=actor,
+            idempotency_key=idempotency_key,
+            request_id=request_id,
+        )
+
+    def invalidate_validation(
+        self,
+        session: Session,
+        validation_run_id: uuid.UUID,
+        *,
+        reason: str,
+        actor: str | None = None,
+        reviewer_role: str = "PORTFOLIO_MANAGER",
+        provided_token: str | None = None,
+        request_id: str = "governance-invalidate-validation",
+    ) -> ValidationRunModel:
+        auth_actor, _ = self.validate_reviewer_authorization(
+            claimed_reviewer_id=actor,
+            reviewer_role=reviewer_role,
+            provided_token=provided_token,
+        )
+        return self._verifier.invalidate_validation_run(
+            session,
+            validation_run_id,
+            reason=reason,
+            actor=auth_actor,
+            request_id=request_id,
+        )
+
+    def list_validations(
+        self, session: Session, *, strategy_version_id: uuid.UUID | None = None
+    ) -> list[ValidationRunModel]:
+        stmt = select(ValidationRunModel).order_by(ValidationRunModel.validation_timestamp.desc())
+        if strategy_version_id is not None:
+            stmt = stmt.where(ValidationRunModel.strategy_version_id == strategy_version_id)
+        return list(session.execute(stmt).scalars().all())
 
     def list_audit_events(
         self, session: Session, *, promotion_id: uuid.UUID | None = None

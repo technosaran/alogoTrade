@@ -72,6 +72,8 @@ def _run_live_postgresql_suite(db_url: str) -> None:
         DATABASE_URL=db_url,
         TRADING_MODE="paper",
         LIVE_TRADING_ENABLED=False,
+        PROMOTION_AUTHORIZED_REVIEWERS=["pg-pm"],
+        PROMOTION_REVIEWER_TOKEN="pg-local-secret-token",
     )
     assert check_database_connection(settings) is True, (
         "Configured PostgreSQL instance is unreachable."
@@ -340,7 +342,10 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                 conn2.commit()
             conn2.rollback()
 
-            # Phase 5.5 PostgreSQL verification: immutable promotion audit & deployment guards
+            # Phase 5.5 + 5.5.1 PostgreSQL verification: validation, audit immutability, & race lock
+            import threading as _gov_th
+
+            from backend.core.exceptions import ConflictError as _GovConflict
             from backend.governance.eligibility import EligibilityPolicyConfig
             from backend.governance.service import PromotionGovernanceService
 
@@ -351,6 +356,10 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     backtest_run_id=bt_run.id,
                     created_by="pg-researcher",
                 )
+                pg_val = gov_svc.run_independent_validation(
+                    pg_gov_sess, pg_sv.id, actor="pg-validator"
+                )
+                assert pg_val.validation_status == "PASSED"
                 pg_promo_eval, pg_rep = gov_svc.evaluate_eligibility(
                     pg_gov_sess,
                     pg_promo.id,
@@ -365,23 +374,74 @@ def _run_live_postgresql_suite(db_url: str) -> None:
                     actor="pg-researcher",
                 )
                 assert pg_promo_eval.current_state == "ELIGIBLE_FOR_REVIEW", pg_rep.get("blockers")
-                pg_promo_app, pg_snap = gov_svc.review_promotion(
+
+                # Prepare a second competing StrategyVersion targeting same strategy/account/inst
+                pg_sv_race, pg_promo_race = gov_svc.create_strategy_version(
                     pg_gov_sess,
-                    pg_promo.id,
-                    decision="APPROVED",
-                    reviewer_id="pg-pm",
-                    reviewer_role="PORTFOLIO_MANAGER",
-                    account_id=acct_id,
-                    starting_paper_capital=Decimal("50000.00"),
-                    approval_notes="PG integration test governance approval.",
-                    override_warnings=True,
+                    backtest_run_id=bt_run.id,
+                    created_by="pg-researcher",
                 )
-                assert pg_snap is not None and pg_promo_app.current_state == "APPROVED_FOR_PAPER"
-                pg_snap_act, pg_ps = gov_svc.activate_paper_deployment(
-                    pg_gov_sess, pg_snap.id, actor="pg-operator"
+                assert (
+                    gov_svc.run_independent_validation(pg_gov_sess, pg_sv_race.id).validation_status
+                    == "PASSED"
+                )
+                pg_promo_race_eval, _ = gov_svc.evaluate_eligibility(
+                    pg_gov_sess,
+                    pg_promo_race.id,
+                    policy=EligibilityPolicyConfig(
+                        require_walk_forward=False,
+                        require_verified_calendar=False,
+                        max_drawdown_pct=None,
+                        max_annualized_volatility_pct=None,
+                        min_sample_bars=5,
+                        min_trades_count=0,
+                    ),
+                    actor="pg-researcher",
+                )
+                assert pg_promo_race_eval.current_state == "ELIGIBLE_FOR_REVIEW"
+                pg_gov_sess.commit()
+                p1_id, p2_id = pg_promo.id, pg_promo_race.id
+
+            gov_barrier = _gov_th.Barrier(2)
+
+            def _race_approve(pid: uuid.UUID) -> tuple[str, str | None]:
+                gov_barrier.wait(timeout=10.0)
+                with manager.get_session_factory()() as race_sess:
+                    try:
+                        _, snap = PromotionGovernanceService(settings=settings).review_promotion(
+                            race_sess,
+                            pid,
+                            decision="APPROVED",
+                            reviewer_role="PORTFOLIO_MANAGER",
+                            provided_token="pg-local-secret-token",
+                            account_id=acct_id,
+                            starting_paper_capital=Decimal("50000.00"),
+                            approval_notes="Concurrent PG governance race.",
+                            override_warnings=True,
+                        )
+                        race_sess.commit()
+                        return "APPROVED", str(snap.id) if snap else None
+                    except _GovConflict:
+                        race_sess.rollback()
+                        return "CONFLICT", None
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                gov_race_res = list(pool.map(_race_approve, [p1_id, p2_id]))
+            approved_snaps = [sid for st, sid in gov_race_res if st == "APPROVED" and sid]
+            assert len(approved_snaps) == 1
+            assert sum(1 for st, _ in gov_race_res if st == "CONFLICT") == 1
+            winning_snap_id = uuid.UUID(approved_snaps[0])
+
+            with manager.get_session_factory()() as pg_act_sess:
+                pg_snap_act, pg_ps = PromotionGovernanceService(
+                    settings=settings
+                ).activate_paper_deployment(
+                    pg_act_sess,
+                    winning_snap_id,
+                    provided_token="pg-local-secret-token",
                 )
                 assert pg_ps.status == "RUNNING" and pg_snap_act.deployment_status == "ACTIVE"
-                pg_gov_sess.commit()
+                pg_act_sess.commit()
 
             with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                 conn2.execute(text("UPDATE promotion_audit_events SET reason = 'tampered'"))

@@ -1,7 +1,7 @@
 """Configurable multi-gate research eligibility evaluator for paper promotion."""
 
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import math
 
@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from backend.core.money import ZERO, format_decimal
 from backend.market_data.calendars import MarketCalendarService
 from backend.storage.models.calendars import TradingCalendarModel
-from backend.storage.models.governance import StrategyVersionModel
+from backend.storage.models.governance import StrategyVersionModel, ValidationRunModel
 from backend.storage.models.phase5_research import (
     ResearchExperimentModel,
     RobustnessResultModel,
@@ -24,7 +24,7 @@ from backend.storage.models.research import BacktestRunModel, HistoricalDatasetM
 class EligibilityPolicyConfig:
     """Configurable gate thresholds (no universal profitability assumptions imposed)."""
 
-    require_independent_validation: bool = True
+    max_validation_age_hours: int = 168
     require_walk_forward: bool = True
     min_oos_windows: int = 2
     require_valid_dataset: bool = True
@@ -138,35 +138,77 @@ class ResearchEligibilityEvaluator:
             elif status == "REVIEW_REQUIRED":
                 warnings.append(f"[{code}] {summary}")
 
-        # 1. Independent validation & immutable backtest integrity
+        # 1. Persistent independent quant validation gate (never skippable)
         metrics = dict(backtest.metrics or {})
         all_finite = (
             all(_is_finite_metric(metrics.get(k)) for k in _NUMERIC_METRIC_KEYS)
             and _as_decimal(metrics.get("final_equity")) is not None
         )
-        indep_ok = (
-            backtest.status == "SUCCEEDED"
-            and bool(backtest.engine_version)
-            and all_finite
-            and backtest.dataset_checksum_sha256 == version.dataset_checksum_sha256
-        )
+        latest_val = session.execute(
+            select(ValidationRunModel)
+            .where(ValidationRunModel.strategy_version_id == version.id)
+            .order_by(ValidationRunModel.validation_timestamp.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        val_failure_reasons: list[str] = []
+        if latest_val is None:
+            val_failure_reasons.append("No persisted ValidationRunModel exists for this version.")
+        else:
+            if latest_val.validation_status != "PASSED":
+                val_failure_reasons.append(
+                    f"Validation status is '{latest_val.validation_status}' (must be PASSED)."
+                )
+            if latest_val.failed_check_count != 0 or latest_val.total_check_count < 5:
+                val_failure_reasons.append(
+                    f"Validation failed_check_count={latest_val.failed_check_count}, "
+                    f"total={latest_val.total_check_count}."
+                )
+            if latest_val.config_hash_sha256 != version.config_hash_sha256:
+                val_failure_reasons.append("Strategy config fingerprint mismatch.")
+            if (
+                latest_val.backtest_run_id != version.backtest_run_id
+                or backtest.id != version.backtest_run_id
+            ):
+                val_failure_reasons.append("Backtest run ID mismatch.")
+            if (
+                latest_val.dataset_checksum_sha256 != version.dataset_checksum_sha256
+                or dataset.checksum_sha256 != version.dataset_checksum_sha256
+            ):
+                val_failure_reasons.append("Dataset SHA-256 checksum mismatch.")
+            if latest_val.quant_engine_version != backtest.engine_version:
+                val_failure_reasons.append("Quant engine version mismatch.")
+            val_ts = latest_val.validation_timestamp
+            if val_ts.tzinfo is None:
+                val_ts = val_ts.replace(tzinfo=UTC)
+            else:
+                val_ts = val_ts.astimezone(UTC)
+            if (now_utc - val_ts) > timedelta(hours=policy.max_validation_age_hours):
+                val_failure_reasons.append(
+                    f"Validation evidence is stale (> {policy.max_validation_age_hours}h old)."
+                )
+        if backtest.status != "SUCCEEDED" or not all_finite:
+            val_failure_reasons.append("Backtest metrics incomplete or non-SUCCEEDED.")
+
+        indep_ok = not val_failure_reasons
         add_check(
             "independent_validation_status",
             "VALIDATION",
-            "PASS"
-            if indep_ok
-            else ("BLOCKED" if policy.require_independent_validation else "REVIEW_REQUIRED"),
+            "PASS" if indep_ok else "BLOCKED",
             (
-                f"Backtest {backtest.id} SUCCEEDED under engine {backtest.engine_version} "
-                f"with verified dataset checksum."
-                if indep_ok
-                else "Backtest metrics incomplete, failed, or dataset checksum mismatched."
+                f"Independent validation {latest_val.id} PASSED "
+                f"({latest_val.total_check_count} checks) for version {version.version_tag}."
+                if indep_ok and latest_val is not None
+                else "; ".join(val_failure_reasons)
             ),
             {
+                "validation_run_id": str(latest_val.id) if latest_val else None,
+                "validation_status": latest_val.validation_status if latest_val else "MISSING",
+                "validation_timestamp": latest_val.validation_timestamp.isoformat()
+                if latest_val
+                else None,
                 "backtest_status": backtest.status,
                 "engine_version": backtest.engine_version,
-                "checksum_match": backtest.dataset_checksum_sha256
-                == version.dataset_checksum_sha256,
+                "checksum_match": dataset.checksum_sha256 == version.dataset_checksum_sha256,
             },
         )
 
