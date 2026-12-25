@@ -393,7 +393,7 @@ def upgrade() -> None:
                 ELSIF OLD.invalidated_reason IS DISTINCT FROM NEW.invalidated_reason
                     OR OLD.invalidated_at IS DISTINCT FROM NEW.invalidated_at
                 THEN
-                    RAISE EXCEPTION 'Invalidation metadata cannot change without invalidation.',
+                    RAISE EXCEPTION 'Invalidation metadata cannot change without invalidation.'
                         USING ERRCODE = 'check_violation';
                 END IF;
             END IF;
