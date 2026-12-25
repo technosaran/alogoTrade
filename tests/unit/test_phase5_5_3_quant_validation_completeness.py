@@ -941,3 +941,322 @@ def test_phase553_2_fx_mixed_currency_portfolio_passes_validation(
     sess.flush()
     vr_fx_missing = gov.run_independent_validation(sess, sv_fx.id)
     assert vr_fx_missing.validation_status == "FAILED"
+
+
+def _create_controlled_vol_sleeves(
+    sess: Session,
+    *,
+    ds: HistoricalDatasetModel,
+    template_bt: Any,
+    bars_ts: list[datetime],
+    r_series_a: list[float],
+    r_series_b: list[float],
+) -> tuple[Any, Any]:
+    """Persist two VALID-dataset SUCCEEDED sleeve backtests with controlled return series."""
+    from backend.storage.models.research import BacktestEquityPointModel, BacktestRunModel
+
+    out: list[BacktestRunModel] = []
+    for idx, r_seq in enumerate((r_series_a, r_series_b)):
+        bt = BacktestRunModel(
+            dataset_id=ds.id,
+            dataset_version=ds.version,
+            dataset_checksum_sha256=ds.checksum_sha256,
+            instrument_id=ds.instrument_id,
+            timeframe=ds.timeframe,
+            strategy_id="sma_crossover" if idx == 0 else "ema_crossover",
+            strategy_version="1.0.0",
+            strategy_params={"fast_period": 2, "slow_period": 5},
+            initial_capital=Decimal("100000.00"),
+            final_equity=Decimal("100000.00"),
+            fee_schedule_code=template_bt.fee_schedule_code,
+            fee_schedule_snapshot=dict(template_bt.fee_schedule_snapshot),
+            slippage_bps=Decimal("5"),
+            volume_impact_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.00"),
+            session_minutes_per_day=template_bt.session_minutes_per_day,
+            risk_config=dict(template_bt.risk_config),
+            assumptions=dict(template_bt.assumptions),
+            metrics=dict(template_bt.metrics),
+            gap_policy="REJECT_INCOMPLETE",
+            execution_model="deterministic-ohlc-v2.0",
+            risk_free_rate=Decimal("0"),
+            finished_with_open_position=False,
+            engine_version=template_bt.engine_version,
+            start_timestamp=bars_ts[0],
+            end_timestamp=bars_ts[-1],
+            status="SUCCEEDED",
+        )
+        sess.add(bt)
+        sess.flush()
+
+        eq = 100000.0
+        for b_i, ts in enumerate(bars_ts):
+            if b_i > 0:
+                eq = eq * (1.0 + r_seq[b_i - 1])
+            eq_dec = Decimal(f"{eq:.2f}")
+            sess.add(
+                BacktestEquityPointModel(
+                    backtest_run_id=bt.id,
+                    bar_index=b_i,
+                    bar_timestamp=ts,
+                    cash_balance=eq_dec,
+                    market_value=Decimal("0.00"),
+                    position_quantity=Decimal("0"),
+                    equity=eq_dec,
+                    drawdown_amount=Decimal("0.00"),
+                    drawdown_pct=Decimal("0.00"),
+                    daily_realized_pnl=Decimal("0.00"),
+                )
+            )
+        sess.flush()
+        out.append(bt)
+    return out[0], out[1]
+
+
+def test_phase553_3_scale_aware_covariance_low_vol_and_high_vol(
+    p553_db: tuple[sessionmaker[Session], Session],
+) -> None:
+    """Tight tolerance must reject low-vol and high-vol cov tampering while allowing rounding."""
+    from sqlalchemy import select as _sel
+
+    from backend.storage.models.research import HistoricalDatasetBarModel
+    from backend.validation.reference_verifier import IndependentValidationService
+
+    _, sess = p553_db
+    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    ds_obj, bt1, _ = _seed_market_and_backtests(sess, settings)
+    bars_ts = [
+        b.bar_timestamp
+        for b in sess.execute(
+            _sel(HistoricalDatasetBarModel)
+            .where(HistoricalDatasetBarModel.dataset_id == ds_obj.id)
+            .order_by(HistoricalDatasetBarModel.bar_timestamp.asc())
+        )
+        .scalars()
+        .all()
+    ]
+    n_rets = len(bars_ts) - 1
+
+    # 1. Low-volatility (~2% ann vol -> variance ~ 0.0004)
+    low_a = [0.0012 * math.sin(i * 0.6) for i in range(n_rets)]
+    low_b = [0.0012 * math.cos(i * 0.6) for i in range(n_rets)]
+    bt_la, bt_lb = _create_controlled_vol_sleeves(
+        sess, ds=ds_obj, template_bt=bt1, bars_ts=bars_ts, r_series_a=low_a, r_series_b=low_b
+    )
+    pr_low_exp, pr_low_run = PortfolioResearchService(settings=settings).run_portfolio_research(
+        sess,
+        name="PR-LowVol",
+        backtest_run_ids=[bt_la.id, bt_lb.id],
+        optimization_method="EQUAL_WEIGHT",
+        estimation_ratio=Decimal("0.60"),
+    )
+    sess.commit()
+
+    gov = PromotionGovernanceService(settings=settings)
+    sv_low, _ = gov.create_strategy_version(
+        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_low_exp.id
+    )
+    vr_low = gov.run_independent_validation(sess, sv_low.id)
+    assert vr_low.validation_status == "PASSED", vr_low.failure_reason
+
+    verifier = IndependentValidationService()
+    labels_low = list(pr_low_run.weights_json.keys())
+    assert isinstance(pr_low_run.covariance_matrix_json, dict)
+    orig_cov_low = {
+        k: dict(v) for k, v in pr_low_run.covariance_matrix_json.items() if isinstance(v, dict)
+    }
+    assert isinstance(pr_low_run.correlation_matrix_json, dict)
+    orig_corr_low = {
+        k: dict(v) for k, v in pr_low_run.correlation_matrix_json.items() if isinstance(v, dict)
+    }
+    orig_metrics_low = dict(pr_low_run.in_sample_metrics_json or {})
+    orig_rc_low = dict(pr_low_run.risk_contributions_json)
+
+    # Small serialization-level rounding (+4e-9 on diagonal) must PASS
+    rnd_cov = {k: dict(v) for k, v in orig_cov_low.items()}
+    rnd_val = Decimal(str(rnd_cov[labels_low[0]][labels_low[0]])) + Decimal("0.000000004")
+    rnd_cov[labels_low[0]][labels_low[0]] = str(rnd_val)
+    pr_low_run.covariance_matrix_json = {k: dict(v) for k, v in rnd_cov.items()}
+    sess.flush()
+    ok_rnd, msg_rnd = verifier._verify_portfolio(
+        session=sess, pr_exp=pr_low_exp, pr_run=pr_low_run, sv=sv_low
+    )
+    assert ok_rnd is True, msg_rnd
+
+    # Low-vol covariance tampering (+0.0001 and +0.0005, both << old 0.05!) must FAIL
+    for delta_str in ("0.00010000", "0.00050000"):
+        bad_cov_low: dict[str, object] = {k: dict(v) for k, v in orig_cov_low.items()}
+        row0 = dict(orig_cov_low[labels_low[0]])
+        row0[labels_low[0]] = str(Decimal(str(row0[labels_low[0]])) + Decimal(delta_str))
+        bad_cov_low[labels_low[0]] = row0
+        pr_low_run.covariance_matrix_json = bad_cov_low
+        sess.flush()
+        ok_bad, msg_bad = verifier._verify_portfolio(
+            session=sess, pr_exp=pr_low_exp, pr_run=pr_low_run, sv=sv_low
+        )
+        assert ok_bad is False, f"Expected rejection for low-vol tamper +{delta_str}"
+        assert "covariance" in msg_bad.lower()
+    pr_low_run.covariance_matrix_json = {k: dict(v) for k, v in orig_cov_low.items()}
+
+    # Low-vol correlation tampering (+0.002 << old 0.02) must FAIL
+    bad_corr_low: dict[str, object] = {k: dict(v) for k, v in orig_corr_low.items()}
+    c_r0 = dict(orig_corr_low[labels_low[0]])
+    c_r1 = dict(orig_corr_low[labels_low[1]])
+    bumped_c = str(Decimal(str(c_r0[labels_low[1]])) + Decimal("0.002"))
+    c_r0[labels_low[1]] = bumped_c
+    c_r1[labels_low[0]] = bumped_c
+    bad_corr_low[labels_low[0]] = c_r0
+    bad_corr_low[labels_low[1]] = c_r1
+    pr_low_run.correlation_matrix_json = bad_corr_low
+    sess.flush()
+    ok_bc, _ = verifier._verify_portfolio(
+        session=sess, pr_exp=pr_low_exp, pr_run=pr_low_run, sv=sv_low
+    )
+    assert ok_bc is False
+    pr_low_run.correlation_matrix_json = {k: dict(v) for k, v in orig_corr_low.items()}
+
+    # Low-vol annualized volatility tampering (+0.02% << old 0.05%) must FAIL
+    pr_low_run.in_sample_metrics_json = {
+        **orig_metrics_low,
+        "annualized_volatility_pct": str(
+            Decimal(str(orig_metrics_low["annualized_volatility_pct"])) + Decimal("0.02")
+        ),
+    }
+    sess.flush()
+    ok_bv, _ = verifier._verify_portfolio(
+        session=sess, pr_exp=pr_low_exp, pr_run=pr_low_run, sv=sv_low
+    )
+    assert ok_bv is False
+    pr_low_run.in_sample_metrics_json = orig_metrics_low
+
+    # Low-vol risk contribution tampering (+0.1% << old 0.5%) must FAIL
+    bad_rc0 = Decimal(str(orig_rc_low[labels_low[0]])) + Decimal("0.10")
+    bad_rc1 = Decimal("100") - bad_rc0
+    pr_low_run.risk_contributions_json = {labels_low[0]: str(bad_rc0), labels_low[1]: str(bad_rc1)}
+    sess.flush()
+    ok_brc, _ = verifier._verify_portfolio(
+        session=sess, pr_exp=pr_low_exp, pr_run=pr_low_run, sv=sv_low
+    )
+    assert ok_brc is False
+
+    # 2. High-volatility (~80%+ ann vol -> variance ~ 0.65): valid passes, +0.002 fails
+    high_a = [0.052 * math.sin(i * 0.55) for i in range(n_rets)]
+    high_b = [0.052 * math.cos(i * 0.55) for i in range(n_rets)]
+    bt_ha, bt_hb = _create_controlled_vol_sleeves(
+        sess, ds=ds_obj, template_bt=bt1, bars_ts=bars_ts, r_series_a=high_a, r_series_b=high_b
+    )
+    pr_high_exp, pr_high_run = PortfolioResearchService(settings=settings).run_portfolio_research(
+        sess,
+        name="PR-HighVol",
+        backtest_run_ids=[bt_ha.id, bt_hb.id],
+        optimization_method="EQUAL_WEIGHT",
+        estimation_ratio=Decimal("0.60"),
+    )
+    sess.commit()
+
+    sv_high, _ = gov.create_strategy_version(
+        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_high_exp.id
+    )
+    vr_high = gov.run_independent_validation(sess, sv_high.id)
+    assert vr_high.validation_status == "PASSED", vr_high.failure_reason
+
+    labels_high = list(pr_high_run.weights_json.keys())
+    assert isinstance(pr_high_run.covariance_matrix_json, dict)
+    orig_cov_high = {
+        k: dict(v) for k, v in pr_high_run.covariance_matrix_json.items() if isinstance(v, dict)
+    }
+    bad_cov_high: dict[str, object] = {k: dict(v) for k, v in orig_cov_high.items()}
+    h_r0 = dict(orig_cov_high[labels_high[0]])
+    h_r0[labels_high[0]] = str(Decimal(str(h_r0[labels_high[0]])) + Decimal("0.00200000"))
+    bad_cov_high[labels_high[0]] = h_r0
+    pr_high_run.covariance_matrix_json = bad_cov_high
+    sess.flush()
+    vr_high_fail = gov.run_independent_validation(sess, sv_high.id)
+    assert vr_high_fail.validation_status == "FAILED"
+
+
+def test_phase553_3_asymmetric_non_psd_and_ridge_regularization(
+    p553_db: tuple[sessionmaker[Session], Session],
+) -> None:
+    """Verify flat/ridge-regularized portfolios pass, while asymmetric/non-PSD are rejected."""
+    from sqlalchemy import select as _sel
+
+    from backend.storage.models.research import HistoricalDatasetBarModel
+    from backend.validation.reference_verifier import IndependentValidationService
+
+    _, sess = p553_db
+    settings = Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+    ds_obj, bt1, _ = _seed_market_and_backtests(sess, settings)
+    bars_ts = [
+        b.bar_timestamp
+        for b in sess.execute(
+            _sel(HistoricalDatasetBarModel)
+            .where(HistoricalDatasetBarModel.dataset_id == ds_obj.id)
+            .order_by(HistoricalDatasetBarModel.bar_timestamp.asc())
+        )
+        .scalars()
+        .all()
+    ]
+    n_rets = len(bars_ts) - 1
+
+    # Flat zero-variance sleeves trigger ridge_epsilon_added = 1e-10
+    flat_r = [0.0 for _ in range(n_rets)]
+    bt_fa, bt_fb = _create_controlled_vol_sleeves(
+        sess, ds=ds_obj, template_bt=bt1, bars_ts=bars_ts, r_series_a=flat_r, r_series_b=flat_r
+    )
+    pr_flat_exp, pr_flat_run = PortfolioResearchService(settings=settings).run_portfolio_research(
+        sess,
+        name="PR-RidgeFlat",
+        backtest_run_ids=[bt_fa.id, bt_fb.id],
+        optimization_method="EQUAL_WEIGHT",
+        estimation_ratio=Decimal("0.60"),
+    )
+    sess.commit()
+
+    cons_flat = dict(pr_flat_run.constraints_json)
+    cov_diag = cons_flat.get("covariance_diagnostics")
+    assert isinstance(cov_diag, dict) and cov_diag.get("regularization_applied") is True
+
+    gov = PromotionGovernanceService(settings=settings)
+    sv_flat, _ = gov.create_strategy_version(
+        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_flat_exp.id
+    )
+    vr_flat = gov.run_independent_validation(sess, sv_flat.id)
+    assert vr_flat.validation_status == "PASSED", vr_flat.failure_reason
+
+    # Asymmetric and non-PSD matrices must still fail closed on standard portfolio
+    pr_std_exp, pr_std_run = PortfolioResearchService(settings=settings).run_portfolio_research(
+        sess,
+        name="PR-NonPSD",
+        backtest_run_ids=[bt1.id, bt_fa.id],
+        optimization_method="EQUAL_WEIGHT",
+        estimation_ratio=Decimal("0.60"),
+    )
+    sess.commit()
+    sv_std, _ = gov.create_strategy_version(
+        sess, backtest_run_id=bt1.id, portfolio_experiment_id=pr_std_exp.id
+    )
+    verifier = IndependentValidationService()
+    lbl = list(pr_std_run.weights_json.keys())
+
+    # Asymmetric matrix
+    pr_std_run.covariance_matrix_json = {
+        lbl[0]: {lbl[0]: "0.01", lbl[1]: "0.02"},
+        lbl[1]: {lbl[0]: "0.00", lbl[1]: "0.01"},
+    }
+    sess.flush()
+    ok_asym, msg_asym = verifier._verify_portfolio(
+        session=sess, pr_exp=pr_std_exp, pr_run=pr_std_run, sv=sv_std
+    )
+    assert ok_asym is False and "symmetric" in msg_asym.lower()
+
+    # Symmetric non-PSD matrix (eigenvalues 0.051 and -0.049)
+    pr_std_run.covariance_matrix_json = {
+        lbl[0]: {lbl[0]: "0.001", lbl[1]: "0.05"},
+        lbl[1]: {lbl[0]: "0.05", lbl[1]: "0.001"},
+    }
+    sess.flush()
+    ok_psd, msg_psd = verifier._verify_portfolio(
+        session=sess, pr_exp=pr_std_exp, pr_run=pr_std_run, sv=sv_std
+    )
+    assert ok_psd is False and "psd" in msg_psd.lower()

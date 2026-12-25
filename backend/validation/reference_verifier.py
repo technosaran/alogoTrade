@@ -46,6 +46,18 @@ TEST_SUITE_ID = "phase54_independent_reference_suite"
 APPROVED_TOLERANCE_PROFILE_ID = "phase54-strict-v1"
 MACHINE_VALIDATOR_IDENTITY = "system:independent_verifier"
 
+# Portfolio scale-aware verification tolerances:
+# Producer serializes matrix cells, weights, vol%, and RC% via round_money(..., 1e-8)
+# (max quantization error 5e-9 per entry) and applies PSD clipping / 1e-10 ridge.
+_PORTFOLIO_COV_RTOL = 1e-4
+_PORTFOLIO_COV_ATOL = 1e-6
+_PORTFOLIO_CORR_RTOL = 1e-4
+_PORTFOLIO_CORR_ATOL = 1e-5
+_PORTFOLIO_VOL_PCT_RTOL = 1e-4
+_PORTFOLIO_VOL_PCT_ATOL = 0.002
+_PORTFOLIO_RC_PCT_RTOL = 1e-4
+_PORTFOLIO_RC_PCT_ATOL = 0.01
+
 APPROVED_TOLERANCE_PROFILE: dict[str, object] = {
     "profile_id": APPROVED_TOLERANCE_PROFILE_ID,
     "money_abs_tol": "0.01",
@@ -57,6 +69,14 @@ APPROVED_TOLERANCE_PROFILE: dict[str, object] = {
     "trade_stat_abs_tol": "0.01",
     "portfolio_weight_abs_tol": "0.0001",
     "portfolio_metric_abs_tol": "0.01",
+    "portfolio_cov_rel_tol": "0.0001",
+    "portfolio_cov_abs_tol": "0.000001",
+    "portfolio_corr_rel_tol": "0.0001",
+    "portfolio_corr_abs_tol": "0.00001",
+    "portfolio_vol_pct_rel_tol": "0.0001",
+    "portfolio_vol_pct_abs_tol": "0.002",
+    "portfolio_rc_pct_rel_tol": "0.0001",
+    "portfolio_rc_pct_abs_tol": "0.01",
     "robustness_abs_tol": "0.02",
 }
 
@@ -2133,6 +2153,7 @@ class IndependentValidationService:
         cov_s = 0.5 * (cov_raw + cov_raw.T)
         eigs, vecs = np.linalg.eigh(cov_s)
         cov_p = (vecs * np.maximum(eigs, 0.0)) @ vecs.T
+        cov_p = 0.5 * (cov_p + cov_p.T)
         cov_scale_flag = str(cons.get("covariance_scale", "")).strip().upper()
         raw_ppy = cons.get("periods_per_year")
         if cov_scale_flag == "PER_BAR_UNANNUALIZED" or raw_ppy == "Unavailable":
@@ -2146,12 +2167,31 @@ class IndependentValidationService:
                 )
             ppy_p = parsed_ppy
         cov_ref = cov_p * ppy_p
-        if float(np.min(np.linalg.eigvalsh(cov_ref))) < 1e-10:
+        min_eig_unreg = float(np.min(np.linalg.eigvalsh(cov_ref)))
+        if min_eig_unreg < 1e-10:
             cov_ref = cov_ref + (np.eye(n_sleeves) * 1e-10)
-        if not bool(np.allclose(cov_mat, cov_ref, atol=0.05)):
+        cov_ref = 0.5 * (cov_ref + cov_ref.T)
+
+        cov_diag = cons.get("covariance_diagnostics")
+        if isinstance(cov_diag, dict) and "ridge_epsilon_added" in cov_diag:
+            ridge_rep = self._parse_strict_finite(cov_diag.get("ridge_epsilon_added"))
+            if ridge_rep is None or ridge_rep < 0.0 or ridge_rep > 1e-8:
+                return False, f"Portfolio covariance ridge_epsilon_added '{ridge_rep}' invalid."
+
+        if not bool(
+            np.allclose(
+                cov_mat,
+                cov_ref,
+                rtol=_PORTFOLIO_COV_RTOL,
+                atol=_PORTFOLIO_COV_ATOL,
+            )
+        ):
+            max_diff = float(np.max(np.abs(cov_mat - cov_ref)))
             return (
                 False,
-                "Portfolio covariance matrix differs from independent sleeve recomputation.",
+                f"Portfolio covariance matrix differs from independent sleeve recomputation "
+                f"(max_abs_diff={max_diff:.3e}, rtol={_PORTFOLIO_COV_RTOL}, "
+                f"atol={_PORTFOLIO_COV_ATOL}).",
             )
 
         stds_ref = np.std(est_mat, axis=0, ddof=1)
@@ -2164,38 +2204,71 @@ class IndependentValidationService:
                     val = float(sub_corr[a_i, a_j])
                     corr_ref[i, j] = val if math.isfinite(val) else 0.0
         np.fill_diagonal(corr_ref, 1.0)
-        if not bool(np.allclose(corr_mat, corr_ref, atol=0.02)):
-            return False, "Portfolio correlation matrix differs from independent recomputation."
+        if not bool(
+            np.allclose(
+                corr_mat,
+                corr_ref,
+                rtol=_PORTFOLIO_CORR_RTOL,
+                atol=_PORTFOLIO_CORR_ATOL,
+            )
+        ):
+            max_corr_diff = float(np.max(np.abs(corr_mat - corr_ref)))
+            return (
+                False,
+                f"Portfolio correlation matrix differs from independent recomputation "
+                f"(max_abs_diff={max_corr_diff:.3e}).",
+            )
 
         p_vol_cov = math.sqrt(max(0.0, float(w_vec @ cov_mat @ w_vec)))
         p_vol_ref = math.sqrt(max(0.0, float(w_vec @ cov_ref @ w_vec)))
+        vol_tol_pct = _PORTFOLIO_VOL_PCT_ATOL + (_PORTFOLIO_VOL_PCT_RTOL * (p_vol_ref * 100.0))
         prod_p_vol = self._parse_strict_finite(
             (pr_run.in_sample_metrics_json or {}).get("annualized_volatility_pct")
         )
         if cov_scale_flag != "PER_BAR_UNANNUALIZED" and raw_ppy != "Unavailable":
             if (
                 prod_p_vol is None
-                or abs((p_vol_cov * 100.0) - prod_p_vol) > 0.05
-                or abs((p_vol_ref * 100.0) - prod_p_vol) > 0.05
+                or abs((p_vol_cov * 100.0) - prod_p_vol) > vol_tol_pct
+                or abs((p_vol_ref * 100.0) - prod_p_vol) > vol_tol_pct
             ):
                 return (
                     False,
                     f"Portfolio volatility mismatch "
-                    f"(prod={prod_p_vol}, ref={p_vol_ref * 100.0:.4f}).",
+                    f"(prod={prod_p_vol}, ref={p_vol_ref * 100.0:.4f}, tol={vol_tol_pct:.4f}).",
                 )
 
         if p_vol_ref > 1e-12:
-            rc_abs_cov = w_vec * ((cov_mat @ w_vec) / max(p_vol_cov, 1e-12))
             rc_abs_ref = w_vec * ((cov_ref @ w_vec) / p_vol_ref)
-            rc_den_cov = float(np.sum(rc_abs_cov))
             rc_den_ref = float(np.sum(rc_abs_ref))
-            if rc_den_cov > 1e-12 and rc_den_ref > 1e-12:
-                rc_pct_cov = (rc_abs_cov / rc_den_cov) * 100.0
+            if rc_den_ref > 1e-12:
                 rc_pct_ref = (rc_abs_ref / rc_den_ref) * 100.0
-                if not bool(np.allclose(rc_vec, rc_pct_cov, atol=0.1)) or not bool(
-                    np.allclose(rc_vec, rc_pct_ref, atol=0.5)
+                if not bool(
+                    np.allclose(
+                        rc_vec,
+                        rc_pct_ref,
+                        rtol=_PORTFOLIO_RC_PCT_RTOL,
+                        atol=_PORTFOLIO_RC_PCT_ATOL,
+                    )
                 ):
                     return False, "Portfolio risk contributions mismatch independent recomputation."
+            if p_vol_cov >= 1e-4:
+                rc_abs_cov = w_vec * ((cov_mat @ w_vec) / p_vol_cov)
+                rc_den_cov = float(np.sum(rc_abs_cov))
+                if rc_den_cov > 1e-12:
+                    rc_pct_cov = (rc_abs_cov / rc_den_cov) * 100.0
+                    rc_cov_atol = _PORTFOLIO_RC_PCT_ATOL + (1e-6 / max(p_vol_cov**2, 1e-8))
+                    if not bool(
+                        np.allclose(
+                            rc_vec,
+                            rc_pct_cov,
+                            rtol=_PORTFOLIO_RC_PCT_RTOL,
+                            atol=rc_cov_atol,
+                        )
+                    ):
+                        return (
+                            False,
+                            "Portfolio risk contributions mismatch persisted covariance.",
+                        )
 
         return (
             True,
