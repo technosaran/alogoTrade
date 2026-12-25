@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.core.config import Settings
 from backend.core.exceptions import DomainValidationError
 from backend.core.money import ZERO
+from backend.market_data.calendars import MarketCalendarService, detect_bar_interval_gap
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers import ProviderIngestionBatch
 from backend.market_data.providers.csv_provider import validate_ohlcv_bar
@@ -343,3 +344,124 @@ class MarketDataIngestionService:
                 ),
             )
         return self.get_latest_bar(session, instrument_id, timeframe="1d")
+
+    def assess_bar_stream_quality(
+        self,
+        session: Session,
+        instrument_id: uuid.UUID,
+        *,
+        timeframe: str = "1d",
+        as_of_utc: datetime | None = None,
+        settings: Settings | None = None,
+    ) -> dict[str, object]:
+        """Inspect persisted OHLCV bars for completeness, delay, provenance, and freshness."""
+        clean_tf = timeframe.strip()
+        if clean_tf not in SUPPORTED_BAR_TIMEFRAMES:
+            raise DomainValidationError(f"Unsupported timeframe '{timeframe}'.")
+
+        instrument = self._instruments.get_instrument(session, instrument_id)
+        cal_service = MarketCalendarService()
+        cal = cal_service.get_calendar(session, instrument.calendar_code)
+        bars = self.query_bars(session, instrument.id, timeframe=clean_tf, limit=2000)
+        eval_now = (
+            datetime.now(UTC)
+            if as_of_utc is None
+            else (
+                as_of_utc.replace(tzinfo=UTC)
+                if as_of_utc.tzinfo is None
+                else as_of_utc.astimezone(UTC)
+            )
+        )
+        cfg = settings or Settings(_env_file=None)
+
+        warnings: list[str] = []
+        sources = sorted({b.source for b in bars})
+        license_notes = sorted({b.license_note for b in bars if b.license_note})
+        has_delayed_data = any(b.is_delayed for b in bars)
+        max_delay_minutes = max((b.delay_minutes for b in bars), default=0)
+        is_adjusted_any = any(b.is_adjusted for b in bars)
+
+        if cal.verification_status != "VERIFIED":
+            warnings.append(
+                f"Exchange calendar '{cal.code}' is '{cal.verification_status}' "
+                "(not independently verified)."
+            )
+
+        if has_delayed_data:
+            warnings.append(
+                f"Feed contains delayed market bars (max delay={max_delay_minutes}m, "
+                f"sources={sources}); never use delayed/EOD bars as real-time prices."
+            )
+
+        missing_interval_count = 0
+        gap_details: list[str] = []
+        prev_ts: datetime | None = None
+        for b in bars:
+            b_ts = (
+                b.bar_timestamp.replace(tzinfo=UTC)
+                if b.bar_timestamp.tzinfo is None
+                else b.bar_timestamp.astimezone(UTC)
+            )
+            if prev_ts is not None:
+                has_gap, gap_reason, _ = detect_bar_interval_gap(
+                    session,
+                    cal=cal,
+                    timeframe=clean_tf,
+                    last_bar_ts=prev_ts,
+                    current_bar_ts=b_ts,
+                )
+                if has_gap:
+                    missing_interval_count += 1
+                    if gap_reason and len(gap_details) < 5:
+                        gap_details.append(gap_reason)
+            prev_ts = b_ts
+
+        if missing_interval_count > 0:
+            warnings.append(
+                f"Detected {missing_interval_count} bar gap(s)/coverage boundary issue(s): "
+                + " | ".join(gap_details)
+            )
+
+        latest_bar = bars[-1] if bars else None
+        exec_ok, exec_status, exec_detail = validate_execution_bar(
+            latest_bar,
+            instrument_timezone=instrument.timezone,
+            as_of_utc=eval_now,
+            settings=cfg,
+            expected_timeframe=clean_tf,
+        )
+        if not exec_ok:
+            warnings.append(f"Latest bar execution check ({exec_status}): {exec_detail}")
+
+        earliest_ts = (
+            bars[0].bar_timestamp.replace(tzinfo=UTC)
+            if bars and bars[0].bar_timestamp.tzinfo is None
+            else (bars[0].bar_timestamp.astimezone(UTC) if bars else None)
+        )
+        latest_ts = (
+            latest_bar.bar_timestamp.replace(tzinfo=UTC)
+            if latest_bar is not None and latest_bar.bar_timestamp.tzinfo is None
+            else (latest_bar.bar_timestamp.astimezone(UTC) if latest_bar is not None else None)
+        )
+
+        return {
+            "instrument_id": instrument.id,
+            "symbol": instrument.symbol,
+            "exchange": instrument.exchange,
+            "timeframe": clean_tf,
+            "calendar_code": cal.code,
+            "calendar_verification_status": cal.verification_status,
+            "bar_count": len(bars),
+            "earliest_timestamp": earliest_ts,
+            "latest_timestamp": latest_ts,
+            "sources": sources,
+            "license_notes": license_notes,
+            "has_delayed_data": has_delayed_data,
+            "max_delay_minutes": max_delay_minutes,
+            "is_adjusted_any": is_adjusted_any,
+            "missing_interval_count": missing_interval_count,
+            "execution_ready": exec_ok,
+            "execution_status": exec_status,
+            "execution_detail": exec_detail,
+            "warnings": warnings,
+        }

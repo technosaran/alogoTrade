@@ -841,3 +841,179 @@ class ReconciliationRunResponse(BaseModel):
     discrepancies: list[dict[str, object]]
     actions_taken: list[dict[str, object]]
     occurred_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: Market-Data Quality & Paper Trading Operations Reporting Schemas
+# ---------------------------------------------------------------------------
+
+
+class MarketDataQualityResponse(BaseModel):
+    instrument_id: uuid.UUID
+    symbol: str
+    exchange: str
+    timeframe: str
+    calendar_code: str
+    calendar_verification_status: str
+    bar_count: int
+    earliest_timestamp: datetime | None
+    latest_timestamp: datetime | None
+    sources: list[str]
+    license_notes: list[str]
+    has_delayed_data: bool
+    max_delay_minutes: int
+    is_adjusted_any: bool
+    missing_interval_count: int
+    execution_ready: bool
+    execution_status: str
+    execution_detail: str
+    warnings: list[str]
+
+
+class PaperEquityPointResponse(BaseModel):
+    timestamp: datetime
+    cash_balance: StrictDecimal
+    market_value: StrictDecimal
+    equity: StrictDecimal
+    peak_equity: StrictDecimal
+    drawdown_amount: StrictDecimal
+    drawdown_pct: StrictDecimal
+
+
+class PaperRiskStatusResponse(BaseModel):
+    policy_name: str | None
+    trading_date: date
+    reporting_timezone: str
+    today_realized_pnl: StrictDecimal
+    daily_loss_used: StrictDecimal
+    daily_loss_limit: StrictDecimal | None
+    daily_loss_remaining: StrictDecimal | None
+    daily_loss_breached: bool
+    gross_exposure_amount: StrictDecimal | None
+    gross_exposure_pct: StrictDecimal | None
+    max_position_concentration_pct: StrictDecimal | None
+    max_position_pct_limit: StrictDecimal | None
+    max_order_notional_limit: StrictDecimal | None
+    open_orders_count: int
+    max_open_orders_limit: int | None
+    kill_switch_enabled: bool
+    enforce_market_hours: bool
+    allow_short_selling: bool
+    unvalued_positions_count: int
+
+
+class PaperExecutionQualityResponse(BaseModel):
+    total_orders: int
+    filled_orders: int
+    partially_filled_orders: int
+    rejected_orders: int
+    cancelled_orders: int
+    expired_orders: int
+    open_orders: int
+    total_fills: int
+    partial_fill_events: int
+    ambiguous_path_events: int = 0
+    no_liquidity_events: int = 0
+    fill_rate_pct: StrictDecimal | None
+    partial_fill_rate_pct: StrictDecimal | None
+    total_traded_notional: StrictDecimal
+    avg_realized_slippage_bps: StrictDecimal | None
+    max_slippage_bps: StrictDecimal | None
+    total_slippage_cost: StrictDecimal
+    total_commission: StrictDecimal
+    total_tax_cost: StrictDecimal
+    total_exchange_fee: StrictDecimal
+    total_other_charges: StrictDecimal
+    total_fees: StrictDecimal
+    fees_are_estimate: bool
+
+
+class PaperDailySummaryResponse(BaseModel):
+    trading_date: date
+    timezone: str
+    orders_submitted: int
+    orders_filled: int
+    orders_rejected: int
+    orders_cancelled: int
+    orders_expired: int
+    fills_count: int
+    traded_notional: StrictDecimal
+    realized_pnl: StrictDecimal
+    total_fees: StrictDecimal
+    total_slippage_cost: StrictDecimal
+    net_cash_flow: StrictDecimal
+    ending_cash: StrictDecimal
+    ending_equity: StrictDecimal | None
+    drawdown_pct: StrictDecimal | None
+
+
+class PaperStrategyPerformanceResponse(BaseModel):
+    strategy_id: str
+    sessions_count: int
+    running_sessions_count: int
+    bars_processed: int
+    orders_submitted: int
+    orders_filled: int
+    orders_rejected: int
+    orders_cancelled: int
+    orders_expired: int
+    fills_count: int
+    traded_notional: StrictDecimal
+    realized_pnl: StrictDecimal
+    total_fees: StrictDecimal
+    total_slippage_cost: StrictDecimal
+    winning_sell_fills: int
+    losing_sell_fills: int
+
+
+class PaperRiskBreachResponse(BaseModel):
+    evaluation_id: uuid.UUID
+    order_id: uuid.UUID
+    client_order_id: str
+    strategy_id: str
+    symbol: str
+    side: str
+    quantity: StrictDecimal
+    breached_rules: list[str]
+    reason: str
+    evaluated_at: datetime
+
+
+class PaperDataQualityWarningResponse(BaseModel):
+    severity: str
+    category: str
+    source: str
+    message: str
+    occurred_at: datetime
+
+
+class PaperLatestReconciliationSummaryResponse(BaseModel):
+    run_id: uuid.UUID | None
+    status: str
+    discrepancy_count: int
+    occurred_at: datetime | None
+
+
+class PaperOperationsReportResponse(BaseModel):
+    account_id: uuid.UUID
+    account_name: str
+    base_currency: str
+    reporting_timezone: str
+    as_of_utc: datetime
+    cash_balance: StrictDecimal
+    reserved_cash: StrictDecimal
+    available_cash: StrictDecimal
+    realized_pnl: StrictDecimal
+    unrealized_pnl: StrictDecimal | None
+    equity_value: StrictDecimal | None
+    max_drawdown_amount: StrictDecimal
+    max_drawdown_pct: StrictDecimal
+    current_drawdown_pct: StrictDecimal
+    risk_status: PaperRiskStatusResponse
+    execution_quality: PaperExecutionQualityResponse
+    equity_curve: list[PaperEquityPointResponse]
+    daily_summaries: list[PaperDailySummaryResponse]
+    strategy_performance: list[PaperStrategyPerformanceResponse]
+    risk_breaches: list[PaperRiskBreachResponse]
+    data_quality_warnings: list[PaperDataQualityWarningResponse]
+    latest_reconciliation: PaperLatestReconciliationSummaryResponse

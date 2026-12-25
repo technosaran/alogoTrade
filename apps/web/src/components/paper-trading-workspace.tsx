@@ -4,15 +4,19 @@ import * as React from "react";
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   CheckCircle2,
   ClipboardList,
+  Database,
   Pause,
   Play,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Square,
   Wallet,
 } from "lucide-react";
+import { DrawdownChart, EquityCurveChart } from "@/components/research-charts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,19 +36,28 @@ import {
   type InstrumentItem,
   type OrderItem,
 } from "@/lib/api";
-import { fetchStrategies, type StrategyDefinitionItem } from "@/lib/research-api";
+import {
+  type BacktestEquityPointItem,
+  fetchStrategies,
+  type StrategyDefinitionItem,
+} from "@/lib/research-api";
 import {
   cancelPaperOrder,
   createPaperAccount,
   createPaperSession,
   expirePaperOrder,
   fetchMarketBars,
+  fetchMarketDataQuality,
   fetchOrderDetail,
+  fetchPaperOperationsReport,
   fetchPaperSessionEvents,
   fetchPaperSessions,
   fetchReconciliationRuns,
+  ingestMarketData,
+  type MarketDataQualityItem,
   type OhlcvBarItem,
   type OrderDetailItem,
+  type PaperOperationsReportItem,
   type PaperSessionEventItem,
   type PaperSessionItem,
   pausePaperSession,
@@ -121,6 +134,20 @@ export function PaperTradingWorkspace() {
   );
   const [reconciliationRuns, setReconciliationRuns] = React.useState<ReconciliationRunItem[]>([]);
   const [auditEvents, setAuditEvents] = React.useState<AuditEventItem[]>([]);
+  const [opsReport, setOpsReport] = React.useState<PaperOperationsReportItem | null>(null);
+  const [marketQuality, setMarketQuality] = React.useState<MarketDataQualityItem | null>(null);
+  const [reportTab, setReportTab] = React.useState<
+    "daily" | "strategy" | "execution" | "risk" | "warnings"
+  >("daily");
+
+  // Market data ingestion inputs
+  const [mdInstrumentId, setMdInstrumentId] = React.useState("");
+  const [mdProvider, setMdProvider] = React.useState<"csv" | "stooq_eod">("csv");
+  const [mdTimeframe, setMdTimeframe] = React.useState("1d");
+  const [mdCsvText, setMdCsvText] = React.useState(
+    "timestamp,open,high,low,close,volume\n2026-12-22T09:15:00Z,100.00,103.00,99.50,102.00,15000",
+  );
+  const [mdStooqSymbol, setMdStooqSymbol] = React.useState("");
 
   // Account creation form
   const [newAcctName, setNewAcctName] = React.useState("Paper Primary INR");
@@ -195,6 +222,7 @@ export function PaperTradingWorkspace() {
       setSelectedAccountId((prev) => prev || acctList[0]?.account_id || "");
       setSessInstrumentId((prev) => prev || instList[0]?.id || "");
       setOrderInstrumentId((prev) => prev || instList[0]?.id || "");
+      setMdInstrumentId((prev) => prev || instList[0]?.id || "");
       setSelectedSessionId((prev) => prev || sessList[0]?.id || "");
       setLoading(false);
     },
@@ -244,6 +272,46 @@ export function PaperTradingWorkspace() {
     () => sessions.find((s) => s.id === selectedSessionId) ?? sessions[0] ?? null,
     [sessions, selectedSessionId],
   );
+
+  React.useEffect(() => {
+    if (!selectedAccount) {
+      return;
+    }
+    let active = true;
+    void (async () => {
+      const repRes = await fetchPaperOperationsReport(selectedAccount.account_id);
+      if (!active) return;
+      const d = repRes.payload?.data;
+      if (repRes.ok && d && !Array.isArray(d)) {
+        setOpsReport(d);
+      } else {
+        setOpsReport(null);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [selectedAccount]);
+
+  React.useEffect(() => {
+    if (!mdInstrumentId) {
+      return;
+    }
+    let active = true;
+    void (async () => {
+      const mqRes = await fetchMarketDataQuality(mdInstrumentId, mdTimeframe);
+      if (!active) return;
+      const d = mqRes.payload?.data;
+      if (mqRes.ok && d && !Array.isArray(d)) {
+        setMarketQuality(d);
+      } else {
+        setMarketQuality(null);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [mdInstrumentId, mdTimeframe]);
 
   React.useEffect(() => {
     if (!selectedSession) {
@@ -324,9 +392,52 @@ export function PaperTradingWorkspace() {
         const evtRes = await fetchPaperSessionEvents(selectedSession.id);
         setSessionEvents(evtRes.payload?.data ?? []);
       }
+      if (selectedAccount) {
+        const repRes = await fetchPaperOperationsReport(selectedAccount.account_id);
+        const repData = repRes.payload?.data;
+        if (repRes.ok && repData && !Array.isArray(repData)) {
+          setOpsReport(repData);
+        }
+      }
+      if (mdInstrumentId) {
+        const mqRes = await fetchMarketDataQuality(mdInstrumentId, mdTimeframe);
+        const mqData = mqRes.payload?.data;
+        if (mqRes.ok && mqData && !Array.isArray(mqData)) {
+          setMarketQuality(mqData);
+        }
+      }
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleIngestMarketData = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mdInstrumentId) {
+      setErrorBanner("Select an instrument before ingesting market data.");
+      return;
+    }
+    void runAction("Ingest Market Data", async () => {
+      const res = await ingestMarketData({
+        instrument_id: mdInstrumentId,
+        provider: mdProvider,
+        timeframe: mdTimeframe,
+        csv_text: mdProvider === "csv" ? mdCsvText : undefined,
+        stooq_symbol: mdProvider === "stooq_eod" ? mdStooqSymbol : undefined,
+      });
+      if (!res.ok || !res.payload?.data) {
+        return {
+          ok: false,
+          errorMsg:
+            res.payload?.error?.message ?? res.networkError ?? "Market data ingestion failed.",
+        };
+      }
+      const sum = res.payload.data;
+      return {
+        ok: true,
+        notice: `Ingested ${sum.bars_inserted} bar(s) (${sum.bars_skipped} skipped) from ${sum.provider}${sum.is_delayed ? ` [Delayed ${sum.delay_minutes}m]` : ""}.`,
+      };
+    });
   };
 
   const handleCreateAccount = (e: React.FormEvent) => {
@@ -663,6 +774,316 @@ export function PaperTradingWorkspace() {
             </CardContent>
           </Card>
         )}
+
+        {selectedAccount && opsReport && (
+          <div className="grid gap-4 lg:grid-cols-3">
+            <Card className="lg:col-span-2">
+              <CardHeader className="pb-2">
+                <div className="flex items-center justify-between gap-2">
+                  <CardTitle className="text-base">
+                    Paper Portfolio Equity &amp; Drawdown
+                  </CardTitle>
+                  <Badge variant="outline">
+                    Max DD: {opsReport.max_drawdown_pct}% (Current{" "}
+                    {opsReport.current_drawdown_pct}%)
+                  </Badge>
+                </div>
+                <CardDescription>
+                  Marked chronologically from double-entry ledger cash and real persisted OHLCV
+                  closes ({opsReport.reporting_timezone}).
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="grid gap-4 sm:grid-cols-2">
+                {(() => {
+                  const chartPts: BacktestEquityPointItem[] = opsReport.equity_curve.map(
+                    (pt, idx) => ({
+                      bar_index: idx,
+                      bar_timestamp: pt.timestamp,
+                      position_quantity: "0",
+                      cash_balance: pt.cash_balance,
+                      market_value: pt.market_value,
+                      equity: pt.equity,
+                      drawdown_amount: pt.drawdown_amount,
+                      drawdown_pct: pt.drawdown_pct,
+                      daily_realized_pnl: "0",
+                    }),
+                  );
+                  return (
+                    <>
+                      <EquityCurveChart points={chartPts} title="Paper Account Equity Curve" />
+                      <DrawdownChart points={chartPts} />
+                    </>
+                  );
+                })()}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="pb-2">
+                <div className="flex items-center justify-between gap-2">
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <ShieldAlert className="h-4 w-4" />
+                    <span>Risk &amp; Exposure Limits</span>
+                  </CardTitle>
+                  <Badge
+                    variant={
+                      opsReport.risk_status.kill_switch_enabled ||
+                      opsReport.risk_status.daily_loss_breached
+                        ? "destructive"
+                        : "success"
+                    }
+                  >
+                    {opsReport.risk_status.kill_switch_enabled
+                      ? "KILL SWITCH ACTIVE"
+                      : opsReport.risk_status.daily_loss_breached
+                        ? "DAILY LOSS HALTED"
+                        : "WITHIN LIMITS"}
+                  </Badge>
+                </div>
+                <CardDescription>
+                  1x long-only cash constraints • Session date{" "}
+                  {opsReport.risk_status.trading_date} ({opsReport.risk_status.reporting_timezone})
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-2 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Today Realized P&amp;L</span>
+                  <span className="font-mono">
+                    {displayDecimal(
+                      opsReport.risk_status.today_realized_pnl,
+                      opsReport.base_currency,
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Daily Loss Headroom</span>
+                  <span className="font-mono">
+                    {displayDecimal(
+                      opsReport.risk_status.daily_loss_remaining,
+                      opsReport.base_currency,
+                    )}{" "}
+                    /{" "}
+                    {displayDecimal(
+                      opsReport.risk_status.daily_loss_limit,
+                      opsReport.base_currency,
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Gross Exposure</span>
+                  <span className="font-mono">
+                    {opsReport.risk_status.gross_exposure_pct ?? "Unavailable"}% (
+                    {displayDecimal(
+                      opsReport.risk_status.gross_exposure_amount,
+                      opsReport.base_currency,
+                    )}
+                    )
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Max Single-Position %</span>
+                  <span className="font-mono">
+                    {opsReport.risk_status.max_position_concentration_pct ?? "Unavailable"}% /{" "}
+                    {opsReport.risk_status.max_position_pct_limit ?? "Unavailable"}% cap
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Open Orders / Limit</span>
+                  <span className="font-mono">
+                    {opsReport.risk_status.open_orders_count} /{" "}
+                    {opsReport.risk_status.max_open_orders_limit ?? "Unavailable"}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Cumulative Fees / Slippage</span>
+                  <span className="font-mono">
+                    {opsReport.execution_quality.total_fees} /{" "}
+                    {opsReport.execution_quality.total_slippage_cost} {opsReport.base_currency}
+                  </span>
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        )}
+      </section>
+
+      {/* 1B. MARKET DATA INGESTION & QUALITY MONITORING */}
+      <section aria-label="Market Data Ingestion and Quality" className="grid gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Database className="h-4 w-4" />
+              <span>Market Data Ingestion (CSV &amp; Free Delayed EOD)</span>
+            </CardTitle>
+            <CardDescription>
+              Zero-cost CSV import or optional free Stooq EOD feed with explicit timestamp,
+              timezone, and delay provenance. Never fabricates candles.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleIngestMarketData} className="grid gap-2.5 sm:grid-cols-3">
+              <select
+                aria-label="Market Data Instrument"
+                className="rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                value={mdInstrumentId}
+                onChange={(e) => setMdInstrumentId(e.target.value)}
+              >
+                {instruments.length === 0 && <option value="">No instruments registered</option>}
+                {instruments.map((inst) => (
+                  <option key={inst.id} value={inst.id}>
+                    {inst.exchange}:{inst.symbol}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Market Data Provider"
+                className="rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                value={mdProvider}
+                onChange={(e) => setMdProvider(e.target.value as "csv" | "stooq_eod")}
+              >
+                <option value="csv">csv (Local Verified CSV)</option>
+                <option value="stooq_eod">stooq_eod (Delayed Free Daily EOD)</option>
+              </select>
+              <select
+                aria-label="Market Data Timeframe"
+                className="rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                value={mdTimeframe}
+                onChange={(e) => setMdTimeframe(e.target.value)}
+              >
+                <option value="1m">1m</option>
+                <option value="5m">5m</option>
+                <option value="15m">15m</option>
+                <option value="1h">1h</option>
+                <option value="1d">1d</option>
+              </select>
+
+              {mdProvider === "csv" ? (
+                <div className="space-y-2 sm:col-span-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                    <span>Load local `.csv` file or paste OHLCV rows directly:</span>
+                    <input
+                      aria-label="Upload CSV File"
+                      type="file"
+                      accept=".csv,text/csv"
+                      className="text-xs file:mr-2 file:rounded-md file:border file:border-border file:bg-muted file:px-2.5 file:py-1 file:text-xs"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        void file.text().then((txt) => {
+                          setMdCsvText(txt);
+                        });
+                      }}
+                    />
+                  </div>
+                  <textarea
+                    aria-label="Market Data CSV Text"
+                    rows={4}
+                    className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs"
+                    value={mdCsvText}
+                    onChange={(e) => setMdCsvText(e.target.value)}
+                    required
+                  />
+                </div>
+              ) : (
+                <input
+                  aria-label="Stooq Symbol"
+                  placeholder="e.g. aapl.us or infy.ns (EOD 1d delayed only)"
+                  className="rounded-md border border-border bg-background px-3 py-1.5 text-sm sm:col-span-3"
+                  value={mdStooqSymbol}
+                  onChange={(e) => setMdStooqSymbol(e.target.value)}
+                  required
+                />
+              )}
+              <Button
+                type="submit"
+                size="sm"
+                className="sm:col-span-3"
+                disabled={!mdInstrumentId || busyAction !== null}
+              >
+                Ingest Market Bars
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="text-base">Market Data Quality &amp; Provenance</CardTitle>
+              {marketQuality && (
+                <Badge variant={marketQuality.execution_ready ? "success" : "warning"}>
+                  {marketQuality.execution_status}
+                </Badge>
+              )}
+            </div>
+            <CardDescription>
+              Persisted OHLCV completeness, delay labels, calendar coverage, and staleness guard.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {!marketQuality ? (
+              <p className="text-muted-foreground">
+                Select a registered instrument to inspect persisted bar quality.
+              </p>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-1 text-muted-foreground">
+                  <div>
+                    Instrument:{" "}
+                    <span className="font-mono text-foreground">
+                      {marketQuality.exchange}:{marketQuality.symbol} ({marketQuality.timeframe})
+                    </span>
+                  </div>
+                  <div>
+                    Persisted Bars:{" "}
+                    <span className="font-mono text-foreground">{marketQuality.bar_count}</span>
+                  </div>
+                  <div>
+                    Missing Intervals:{" "}
+                    <span className="font-mono text-foreground">
+                      {marketQuality.missing_interval_count}
+                    </span>
+                  </div>
+                  <div>
+                    Delayed Feed:{" "}
+                    <span className="font-mono text-foreground">
+                      {marketQuality.has_delayed_data
+                        ? `YES (${marketQuality.max_delay_minutes}m)`
+                        : "NO"}
+                    </span>
+                  </div>
+                  <div>
+                    Sources:{" "}
+                    <span className="font-mono text-foreground">
+                      {marketQuality.sources.join(", ") || "None"}
+                    </span>
+                  </div>
+                  <div>
+                    Calendar:{" "}
+                    <span className="font-mono text-foreground">
+                      {marketQuality.calendar_code} ({marketQuality.calendar_verification_status})
+                    </span>
+                  </div>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  Latest check: {marketQuality.execution_detail}
+                </p>
+                {marketQuality.warnings.length > 0 && (
+                  <ul className="space-y-1">
+                    {marketQuality.warnings.map((w, idx) => (
+                      <li
+                        key={idx}
+                        className="rounded border border-amber-500/40 bg-amber-500/10 p-1.5 text-[11px]"
+                      >
+                        {w}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+          </CardContent>
+        </Card>
       </section>
 
       {/* 2. PAPER TRADING SESSION MANAGEMENT */}
@@ -1439,6 +1860,216 @@ export function PaperTradingWorkspace() {
             ))}
             {reconciliationRuns.length === 0 && auditEvents.length === 0 && (
               <p className="text-muted-foreground">No audit history available yet.</p>
+            )}
+          </CardContent>
+        </Card>
+      </section>
+
+      {/* 5. PHASE 6 PAPER OPERATIONS REPORTING */}
+      <section aria-label="Phase 6 Operations Reporting">
+        <Card>
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <BarChart3 className="h-4 w-4" />
+                  <span>Paper Trading Operational Reports</span>
+                </CardTitle>
+                <CardDescription>
+                  Daily summaries, strategy breakdown, execution quality &amp; slippage, risk
+                  breaches, and data-quality warnings from persisted PostgreSQL records.
+                </CardDescription>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ["daily", "Daily Summary"],
+                    ["strategy", "Strategy Performance"],
+                    ["execution", "Execution Quality"],
+                    ["risk", "Risk Breaches"],
+                    ["warnings", "Data Warnings"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <Button
+                    key={key}
+                    type="button"
+                    size="sm"
+                    variant={reportTab === key ? "default" : "outline"}
+                    onClick={() => setReportTab(key)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="text-xs">
+            {!opsReport ? (
+              <p className="text-muted-foreground">
+                Select or create a paper trading account to inspect Phase 6 operational reports.
+              </p>
+            ) : reportTab === "daily" ? (
+              opsReport.daily_summaries.length === 0 ? (
+                <p className="text-muted-foreground">No daily trading activity recorded yet.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left">
+                    <thead>
+                      <tr className="border-b border-border text-muted-foreground">
+                        <th className="py-2 pr-3">Date ({opsReport.reporting_timezone})</th>
+                        <th className="py-2 pr-3">Orders (Fill/Rej)</th>
+                        <th className="py-2 pr-3">Fills</th>
+                        <th className="py-2 pr-3">Traded Notional</th>
+                        <th className="py-2 pr-3">Realized P&amp;L</th>
+                        <th className="py-2 pr-3">Fees / Slippage</th>
+                        <th className="py-2">Ending Equity (DD%)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {opsReport.daily_summaries.map((row) => (
+                        <tr key={row.trading_date} className="border-b border-border/50">
+                          <td className="py-2 pr-3 font-mono">{row.trading_date}</td>
+                          <td className="py-2 pr-3 font-mono">
+                            {row.orders_submitted} ({row.orders_filled}/{row.orders_rejected})
+                          </td>
+                          <td className="py-2 pr-3 font-mono">{row.fills_count}</td>
+                          <td className="py-2 pr-3 font-mono">{row.traded_notional}</td>
+                          <td className="py-2 pr-3 font-mono">{row.realized_pnl}</td>
+                          <td className="py-2 pr-3 font-mono">
+                            {row.total_fees} / {row.total_slippage_cost}
+                          </td>
+                          <td className="py-2 font-mono">
+                            {row.ending_equity ?? "Unavailable"} ({row.drawdown_pct ?? "—"}%)
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : reportTab === "strategy" ? (
+              opsReport.strategy_performance.length === 0 ? (
+                <p className="text-muted-foreground">No strategy activity recorded yet.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left">
+                    <thead>
+                      <tr className="border-b border-border text-muted-foreground">
+                        <th className="py-2 pr-3">Strategy</th>
+                        <th className="py-2 pr-3">Sessions (Run)</th>
+                        <th className="py-2 pr-3">Bars</th>
+                        <th className="py-2 pr-3">Orders (Fill/Rej)</th>
+                        <th className="py-2 pr-3">Notional</th>
+                        <th className="py-2 pr-3">Realized P&amp;L</th>
+                        <th className="py-2">Fees / Slippage</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {opsReport.strategy_performance.map((row) => (
+                        <tr key={row.strategy_id} className="border-b border-border/50">
+                          <td className="py-2 pr-3 font-medium">{row.strategy_id}</td>
+                          <td className="py-2 pr-3 font-mono">
+                            {row.sessions_count} ({row.running_sessions_count})
+                          </td>
+                          <td className="py-2 pr-3 font-mono">{row.bars_processed}</td>
+                          <td className="py-2 pr-3 font-mono">
+                            {row.orders_submitted} ({row.orders_filled}/{row.orders_rejected})
+                          </td>
+                          <td className="py-2 pr-3 font-mono">{row.traded_notional}</td>
+                          <td className="py-2 pr-3 font-mono">{row.realized_pnl}</td>
+                          <td className="py-2 font-mono">
+                            {row.total_fees} / {row.total_slippage_cost}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : reportTab === "execution" ? (
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="rounded border border-border p-2.5">
+                  <div className="text-muted-foreground">Orders Breakdown</div>
+                  <div className="mt-1 font-mono">
+                    Total: {opsReport.execution_quality.total_orders} • Filled:{" "}
+                    {opsReport.execution_quality.filled_orders} • Partial:{" "}
+                    {opsReport.execution_quality.partially_filled_orders} • Rej:{" "}
+                    {opsReport.execution_quality.rejected_orders} • Exp:{" "}
+                    {opsReport.execution_quality.expired_orders}
+                  </div>
+                </div>
+                <div className="rounded border border-border p-2.5">
+                  <div className="text-muted-foreground">Fill &amp; Slippage Quality</div>
+                  <div className="mt-1 font-mono">
+                    Fill Rate: {opsReport.execution_quality.fill_rate_pct ?? "Unavailable"}% • Avg
+                    Slip: {opsReport.execution_quality.avg_realized_slippage_bps ?? "Unavailable"}{" "}
+                    bps • Max: {opsReport.execution_quality.max_slippage_bps ?? "Unavailable"} bps •
+                    OHLC Ambiguous: {opsReport.execution_quality.ambiguous_path_events ?? 0} • No
+                    Liquidity: {opsReport.execution_quality.no_liquidity_events ?? 0}
+                  </div>
+                </div>
+                <div className="rounded border border-border p-2.5">
+                  <div className="text-muted-foreground">
+                    Fees Breakdown (
+                    {opsReport.execution_quality.fees_are_estimate ? "Estimate" : "Exact"})
+                  </div>
+                  <div className="mt-1 font-mono">
+                    Comm: {opsReport.execution_quality.total_commission} • Tax:{" "}
+                    {opsReport.execution_quality.total_tax_cost} • Exch:{" "}
+                    {opsReport.execution_quality.total_exchange_fee} • Total:{" "}
+                    {opsReport.execution_quality.total_fees} {opsReport.base_currency}
+                  </div>
+                </div>
+              </div>
+            ) : reportTab === "risk" ? (
+              opsReport.risk_breaches.length === 0 ? (
+                <p className="text-muted-foreground">
+                  No pre-trade risk-limit breaches recorded for this account.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {opsReport.risk_breaches.map((b) => (
+                    <div
+                      key={b.evaluation_id}
+                      className="rounded border border-destructive/40 bg-destructive/10 p-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold">
+                          {b.client_order_id} • {b.side} {b.quantity} {b.symbol} ({b.strategy_id})
+                        </span>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {b.evaluated_at}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px]">
+                        Breached rules: [{b.breached_rules.join(", ") || "policy"}] — {b.reason}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : opsReport.data_quality_warnings.length === 0 ? (
+              <p className="text-muted-foreground">No active data-quality warnings.</p>
+            ) : (
+              <div className="space-y-2">
+                {opsReport.data_quality_warnings.map((w, idx) => (
+                  <div
+                    key={`${w.category}-${idx}`}
+                    className="rounded border border-border p-2 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span>
+                        <Badge variant={w.severity === "HIGH" ? "destructive" : "outline"}>
+                          {w.severity}
+                        </Badge>{" "}
+                        <strong>{w.category}</strong> ({w.source})
+                      </span>
+                      <span className="font-mono text-muted-foreground">{w.occurred_at}</span>
+                    </div>
+                    <p className="mt-1">{w.message}</p>
+                  </div>
+                ))}
+              </div>
             )}
           </CardContent>
         </Card>

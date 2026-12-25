@@ -1,5 +1,6 @@
 """Phase 3 paper trading sessions, event execution, and reconciliation endpoints."""
 
+from datetime import datetime
 from typing import Annotated
 import uuid
 
@@ -9,6 +10,7 @@ from backend.api.deps import AppSettings, DbSession, RequestId
 from backend.api.v1.schemas import (
     BarProcessingResponse,
     CreatePaperSessionRequest,
+    PaperOperationsReportResponse,
     PaperSessionEventResponse,
     PaperSessionResponse,
     PaperSessionStopRequest,
@@ -20,6 +22,7 @@ from backend.api.v1.schemas import (
 from backend.core.exceptions import ResourceNotFoundError
 from backend.core.responses import ApiResponse, build_success_response
 from backend.execution.fees import FeeScheduleService
+from backend.execution.operations_report import PaperOperationsReportService
 from backend.execution.paper_engine import BarProcessingResult, PaperTradingEngine
 from backend.execution.reconciliation import ExecutionReconciliationService, ReconciliationReport
 from backend.governance.service import PromotionGovernanceService
@@ -403,6 +406,28 @@ def list_reconciliation_runs(
     )
     return build_success_response(
         data=[_serialize_reconciliation_model(r) for r in rows],
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get(
+    "/accounts/{account_id}/operations-report",
+    response_model=ApiResponse[PaperOperationsReportResponse],
+)
+def get_account_operations_report(
+    account_id: uuid.UUID,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    as_of_utc: datetime | None = None,
+) -> ApiResponse[PaperOperationsReportResponse]:
+    """Return read-only Phase 6 paper portfolio monitoring, equity curve, risk, and reporting."""
+    rep = PaperOperationsReportService(settings=settings).build_account_report(
+        session, account_id=account_id, as_of_utc=as_of_utc
+    )
+    return build_success_response(
+        data=PaperOperationsReportResponse.model_validate(rep, from_attributes=True),
         request_id=request_id,
         version=settings.APP_VERSION,
     )

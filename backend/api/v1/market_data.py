@@ -10,6 +10,7 @@ from backend.api.deps import AppSettings, DbSession, RequestId
 from backend.api.v1.schemas import (
     IngestionSummaryResponse,
     IngestMarketDataRequest,
+    MarketDataQualityResponse,
     OhlcvBarResponse,
 )
 from backend.core.exceptions import DomainValidationError
@@ -108,6 +109,31 @@ def get_market_bars(
     )
     return build_success_response(
         data=[OhlcvBarResponse.model_validate(b, from_attributes=True) for b in bars],
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get("/quality", response_model=ApiResponse[MarketDataQualityResponse])
+def get_market_data_quality(
+    instrument_id: uuid.UUID,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    timeframe: str = "1d",
+    as_of_utc: datetime | None = None,
+) -> ApiResponse[MarketDataQualityResponse]:
+    """Inspect persisted OHLCV bars for completeness, delay provenance, and execution readiness."""
+    MarketCalendarService().seed_defaults(session)
+    report = MarketDataIngestionService().assess_bar_stream_quality(
+        session,
+        instrument_id,
+        timeframe=timeframe,
+        as_of_utc=as_of_utc,
+        settings=settings,
+    )
+    return build_success_response(
+        data=MarketDataQualityResponse.model_validate(report),
         request_id=request_id,
         version=settings.APP_VERSION,
     )

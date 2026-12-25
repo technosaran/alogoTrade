@@ -1,6 +1,6 @@
 # Personal Quantitative Algorithmic Trading System
 
-**Phase 0–5.5: Foundation, Core Engine, Strategy Research, Paper Trading, Operational Readiness, Quantitative Optimization & Promotion Governance** — Local-first, zero-cost, modular algorithmic trading platform targeting Indian (NSE/BSE) and global financial markets.
+**Phase 0–6: Foundation, Core Engine, Strategy Research, Paper Trading Operations, Operational Readiness, Quantitative Optimization & Promotion Governance** — Local-first, zero-cost, modular algorithmic trading platform targeting Indian (NSE/BSE) and global financial markets.
 
 > **Safety Notice:** Live broker connectivity and real-money execution remain **strictly disabled** (`LIVE_TRADING_ENABLED=false`). Paper execution is isolated from both live trading and historical backtesting, operating deterministically on persisted OHLCV market data.
 
@@ -36,7 +36,8 @@ See [Local Development Guide](docs/operations/local-development.md) for full Pyt
 ### Key Endpoints & Pages
 - `GET /api/v1/health` & `GET /api/v1/ready` — Liveness & PostgreSQL readiness checks
 - `POST /api/v1/orders`, `POST /api/v1/orders/{id}/cancel`, `POST /api/v1/orders/{id}/expire` — Idempotent Paper OMS
-- `POST /api/v1/paper-trading/sessions` (+ `/start`, `/pause`, `/resume`, `/stop`, `/process-bar`, `/process-pending`) — Persistent Paper Trading Sessions
+- `POST /api/v1/paper-trading/sessions` (+ `/start`, `/pause`, `/resume`, `/stop`, `/process-bar`, `/process-pending`) & `GET /api/v1/paper-trading/accounts/{id}/operations-report` — Persistent Paper Trading Sessions, Equity/Drawdown Monitoring & Phase 6 Operational Reports
+- `GET /api/v1/market-data/quality`, `POST /api/v1/market-data/ingest` — Market Data Ingestion & Gap/Delay/Staleness Diagnostics
 - `POST /api/v1/paper-trading/reconciliation/{account_id}` (+ `/recover`) — Accounting & Execution Recovery
 - `POST /api/v1/research/walk-forward`, `/optimize`, `/robustness/*`, `/portfolio-analysis`, `/execution-analysis`, `/compare-multi` — Phase 5 Quant Research & Optimization
 - `POST /api/v1/governance/versions`, `/promotions/{id}/review`, `/deployments/{id}/activate` — Phase 5.5 Promotion Governance

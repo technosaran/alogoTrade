@@ -146,6 +146,185 @@ export interface OhlcvBarItem {
   is_adjusted: boolean;
 }
 
+export interface IngestionSummaryItem {
+  run_id: string;
+  provider: string;
+  bars_inserted: number;
+  bars_skipped: number;
+  is_delayed: boolean;
+  delay_minutes: number;
+  license_note: string;
+}
+
+export interface MarketDataQualityItem {
+  instrument_id: string;
+  symbol: string;
+  exchange: string;
+  timeframe: string;
+  calendar_code: string;
+  calendar_verification_status: string;
+  bar_count: number;
+  earliest_timestamp: string | null;
+  latest_timestamp: string | null;
+  sources: string[];
+  license_notes: string[];
+  has_delayed_data: boolean;
+  max_delay_minutes: number;
+  is_adjusted_any: boolean;
+  missing_interval_count: number;
+  execution_ready: boolean;
+  execution_status: string;
+  execution_detail: string;
+  warnings: string[];
+}
+
+export interface PaperEquityPointItem {
+  timestamp: string;
+  cash_balance: string;
+  market_value: string;
+  equity: string;
+  peak_equity: string;
+  drawdown_amount: string;
+  drawdown_pct: string;
+}
+
+export interface PaperRiskStatusItem {
+  policy_name: string | null;
+  trading_date: string;
+  reporting_timezone: string;
+  today_realized_pnl: string;
+  daily_loss_used: string;
+  daily_loss_limit: string | null;
+  daily_loss_remaining: string | null;
+  daily_loss_breached: boolean;
+  gross_exposure_amount: string | null;
+  gross_exposure_pct: string | null;
+  max_position_concentration_pct: string | null;
+  max_position_pct_limit: string | null;
+  max_order_notional_limit: string | null;
+  open_orders_count: number;
+  max_open_orders_limit: number | null;
+  kill_switch_enabled: boolean;
+  enforce_market_hours: boolean;
+  allow_short_selling: boolean;
+  unvalued_positions_count: number;
+}
+
+export interface PaperExecutionQualityItem {
+  total_orders: number;
+  filled_orders: number;
+  partially_filled_orders: number;
+  rejected_orders: number;
+  cancelled_orders: number;
+  expired_orders: number;
+  open_orders: number;
+  total_fills: number;
+  partial_fill_events: number;
+  ambiguous_path_events?: number;
+  no_liquidity_events?: number;
+  fill_rate_pct: string | null;
+  partial_fill_rate_pct: string | null;
+  total_traded_notional: string;
+  avg_realized_slippage_bps: string | null;
+  max_slippage_bps: string | null;
+  total_slippage_cost: string;
+  total_commission: string;
+  total_tax_cost: string;
+  total_exchange_fee: string;
+  total_other_charges: string;
+  total_fees: string;
+  fees_are_estimate: boolean;
+}
+
+export interface PaperDailySummaryItem {
+  trading_date: string;
+  timezone: string;
+  orders_submitted: number;
+  orders_filled: number;
+  orders_rejected: number;
+  orders_cancelled: number;
+  orders_expired: number;
+  fills_count: number;
+  traded_notional: string;
+  realized_pnl: string;
+  total_fees: string;
+  total_slippage_cost: string;
+  net_cash_flow: string;
+  ending_cash: string;
+  ending_equity: string | null;
+  drawdown_pct: string | null;
+}
+
+export interface PaperStrategyPerformanceItem {
+  strategy_id: string;
+  sessions_count: number;
+  running_sessions_count: number;
+  bars_processed: number;
+  orders_submitted: number;
+  orders_filled: number;
+  orders_rejected: number;
+  orders_cancelled: number;
+  orders_expired: number;
+  fills_count: number;
+  traded_notional: string;
+  realized_pnl: string;
+  total_fees: string;
+  total_slippage_cost: string;
+  winning_sell_fills: number;
+  losing_sell_fills: number;
+}
+
+export interface PaperRiskBreachItem {
+  evaluation_id: string;
+  order_id: string;
+  client_order_id: string;
+  strategy_id: string;
+  symbol: string;
+  side: string;
+  quantity: string;
+  breached_rules: string[];
+  reason: string;
+  evaluated_at: string;
+}
+
+export interface PaperDataQualityWarningItem {
+  severity: string;
+  category: string;
+  source: string;
+  message: string;
+  occurred_at: string;
+}
+
+export interface PaperOperationsReportItem {
+  account_id: string;
+  account_name: string;
+  base_currency: string;
+  reporting_timezone: string;
+  as_of_utc: string;
+  cash_balance: string;
+  reserved_cash: string;
+  available_cash: string;
+  realized_pnl: string;
+  unrealized_pnl: string | null;
+  equity_value: string | null;
+  max_drawdown_amount: string;
+  max_drawdown_pct: string;
+  current_drawdown_pct: string;
+  risk_status: PaperRiskStatusItem;
+  execution_quality: PaperExecutionQualityItem;
+  equity_curve: PaperEquityPointItem[];
+  daily_summaries: PaperDailySummaryItem[];
+  strategy_performance: PaperStrategyPerformanceItem[];
+  risk_breaches: PaperRiskBreachItem[];
+  data_quality_warnings: PaperDataQualityWarningItem[];
+  latest_reconciliation: {
+    run_id: string | null;
+    status: string;
+    discrepancy_count: number;
+    occurred_at: string | null;
+  };
+}
+
 export function createPaperAccount(body: {
   name: string;
   base_currency: string;
@@ -336,5 +515,36 @@ export function fetchReconciliationRuns(
   const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
   return requestEndpoint<ReconciliationRunItem[]>(
     `/api/v1/paper-trading/reconciliation${qs}`,
+  );
+}
+
+export function ingestMarketData(body: {
+  instrument_id: string;
+  provider: "csv" | "stooq_eod";
+  timeframe: string;
+  csv_text?: string;
+  stooq_symbol?: string;
+  is_adjusted?: boolean;
+}): Promise<BackendCheckResult<IngestionSummaryItem>> {
+  return requestEndpoint<IngestionSummaryItem>("/api/v1/market-data/ingest", {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchMarketDataQuality(
+  instrumentId: string,
+  timeframe: string,
+): Promise<BackendCheckResult<MarketDataQualityItem>> {
+  return requestEndpoint<MarketDataQualityItem>(
+    `/api/v1/market-data/quality?instrument_id=${encodeURIComponent(instrumentId)}&timeframe=${encodeURIComponent(timeframe)}`,
+  );
+}
+
+export function fetchPaperOperationsReport(
+  accountId: string,
+): Promise<BackendCheckResult<PaperOperationsReportItem>> {
+  return requestEndpoint<PaperOperationsReportItem>(
+    `/api/v1/paper-trading/accounts/${encodeURIComponent(accountId)}/operations-report`,
   );
 }

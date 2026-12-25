@@ -1224,3 +1224,191 @@ class MarketCalendarService:
         if fallback_dt.astimezone(UTC) <= utc_ts:
             fallback_dt = fallback_dt + timedelta(days=1)
         return fallback_dt.astimezone(UTC)
+
+
+_BAR_TIMEFRAME_DELTAS: dict[str, timedelta] = {
+    "1m": timedelta(minutes=1),
+    "5m": timedelta(minutes=5),
+    "15m": timedelta(minutes=15),
+    "1h": timedelta(hours=1),
+    "1d": timedelta(days=1),
+}
+
+
+def detect_bar_interval_gap(
+    session: Session,
+    *,
+    cal: TradingCalendarModel,
+    timeframe: str,
+    last_bar_ts: datetime | None,
+    current_bar_ts: datetime,
+) -> tuple[bool, str | None, dict[str, object]]:
+    """Detect missing trading bars vs normal weekends/holidays using declared calendars.
+
+    Never invents or assumes calendar coverage: if coverage bounds are absent or do not
+    cover [last_local_date, current_local_date], treats the interval as an unknown coverage gap.
+    """
+    if last_bar_ts is None:
+        return False, None, {"type": "FIRST_BAR"}
+    if timeframe not in _BAR_TIMEFRAME_DELTAS:
+        raise DomainValidationError(f"Unsupported market bar timeframe '{timeframe}'.")
+
+    last_utc = (
+        last_bar_ts.replace(tzinfo=UTC)
+        if last_bar_ts.tzinfo is None
+        else last_bar_ts.astimezone(UTC)
+    )
+    cur_utc = (
+        current_bar_ts.replace(tzinfo=UTC)
+        if current_bar_ts.tzinfo is None
+        else current_bar_ts.astimezone(UTC)
+    )
+    tz = validate_timezone_name(cal.timezone)
+    last_local = last_utc.astimezone(tz)
+    cur_local = cur_utc.astimezone(tz)
+    last_date = last_local.date()
+    cur_date = cur_local.date()
+
+    if (
+        cal.coverage_start_date is None
+        or cal.coverage_end_date is None
+        or last_date < cal.coverage_start_date
+        or cur_date > cal.coverage_end_date
+    ):
+        reason = (
+            f"Calendar '{cal.code}' coverage "
+            f"({cal.coverage_start_date}..{cal.coverage_end_date}) does not cover "
+            f"[{last_date.isoformat()}..{cur_date.isoformat()}]; failing closed on unknown "
+            "holiday/session schedule."
+        )
+        return (
+            True,
+            reason,
+            {
+                "type": "UNKNOWN_CALENDAR_COVERAGE",
+                "calendar_code": cal.code,
+                "interval_start": last_utc.isoformat(),
+                "interval_end": cur_utc.isoformat(),
+            },
+        )
+
+    overrides = {
+        row.session_date: row
+        for row in session.execute(
+            select(CalendarOverrideModel).where(
+                CalendarOverrideModel.calendar_code == cal.code,
+                CalendarOverrideModel.session_date >= last_date,
+                CalendarOverrideModel.session_date <= cur_date,
+            )
+        )
+        .scalars()
+        .all()
+    }
+    trading_weekdays = set(cal.trading_weekdays)
+
+    def _session_bounds(day: date) -> tuple[bool, datetime | None, datetime | None]:
+        ov = overrides.get(day)
+        if ov is not None:
+            if ov.is_closed:
+                return False, None, None
+            open_t = ov.open_local or cal.session_open_local
+            close_t = ov.close_local or cal.session_close_local
+        else:
+            if day.weekday() not in trading_weekdays:
+                return False, None, None
+            open_t = cal.session_open_local
+            close_t = cal.session_close_local
+        open_dt = datetime(
+            day.year, day.month, day.day, open_t.hour, open_t.minute, open_t.second, tzinfo=tz
+        ).astimezone(UTC)
+        close_dt = datetime(
+            day.year,
+            day.month,
+            day.day,
+            close_t.hour,
+            close_t.minute,
+            close_t.second,
+            tzinfo=tz,
+        ).astimezone(UTC)
+        return True, open_dt, close_dt
+
+    if timeframe == "1d":
+        missing_dates: list[str] = []
+        probe = last_date + timedelta(days=1)
+        while probe < cur_date:
+            is_open, _, _ = _session_bounds(probe)
+            if is_open:
+                missing_dates.append(probe.isoformat())
+            probe += timedelta(days=1)
+        if missing_dates:
+            reason = (
+                f"Missing daily session bar(s) between {last_date.isoformat()} and "
+                f"{cur_date.isoformat()}: {missing_dates[:5]}."
+            )
+            return (
+                True,
+                reason,
+                {
+                    "type": "MISSING_DAILY_SESSION",
+                    "missing_dates": missing_dates,
+                    "missing_count": len(missing_dates),
+                },
+            )
+        return False, None, {"type": "NONE"}
+
+    step = _BAR_TIMEFRAME_DELTAS[timeframe]
+    if last_date == cur_date:
+        is_open, open_dt, close_dt = _session_bounds(last_date)
+        diff = cur_utc - last_utc
+        if is_open and diff > step:
+            missing_slots: list[str] = []
+            slot = last_utc + step
+            while slot < cur_utc:
+                if open_dt is not None and close_dt is not None and open_dt <= slot <= close_dt:
+                    missing_slots.append(slot.isoformat())
+                slot += step
+            if missing_slots:
+                reason = (
+                    f"Missing {len(missing_slots)} {timeframe} bar(s) between "
+                    f"{last_utc.isoformat()} and {cur_utc.isoformat()}."
+                )
+                return (
+                    True,
+                    reason,
+                    {
+                        "type": "MISSING_INTRADAY_BARS",
+                        "missing_count": len(missing_slots),
+                        "missing_slots": missing_slots[:10],
+                    },
+                )
+        return False, None, {"type": "NONE"}
+
+    missing_dates_intra: list[str] = []
+    last_open, _, last_close_dt = _session_bounds(last_date)
+    if last_open and last_close_dt is not None and (last_close_dt - last_utc) > step:
+        missing_dates_intra.append(f"{last_date.isoformat()} (trailing)")
+
+    probe = last_date + timedelta(days=1)
+    while probe < cur_date:
+        mid_open, _, _ = _session_bounds(probe)
+        if mid_open:
+            missing_dates_intra.append(probe.isoformat())
+        probe += timedelta(days=1)
+
+    cur_open, cur_open_dt, _ = _session_bounds(cur_date)
+    if cur_open and cur_open_dt is not None and (cur_utc - cur_open_dt) > step:
+        missing_dates_intra.append(f"{cur_date.isoformat()} (opening)")
+
+    if missing_dates_intra:
+        reason = (
+            f"Missing {timeframe} interval(s) across trading sessions: {missing_dates_intra[:5]}."
+        )
+        return (
+            True,
+            reason,
+            {
+                "type": "MISSING_INTRADAY_SESSIONS",
+                "missing_windows": missing_dates_intra,
+            },
+        )
+    return False, None, {"type": "NONE"}

@@ -115,8 +115,10 @@ docker compose --env-file .env down
 3. Create & start a session (`POST /api/v1/paper-trading/sessions` -> `/start` with default `gap_policy="REJECT_INCOMPLETE"`).
 4. Submit orders with unique `Idempotency-Key` headers (`POST /api/v1/orders` with `simulate_fill=false` and `paper_session_id`).
 5. Process incoming bars chronologically (`/process-bar` or `/process-pending`).
-6. Inspect `/paper`:
-   - **Balances:** Cash, Reserved Cash, Available Cash, Market Value, Realized & Unrealized P&L (automatically marked to the freshest stored bar, or explicitly `"Unavailable"` if no `ohlcv_bars` exist).
+6. Inspect `/paper` (and `GET /api/v1/paper-trading/accounts/{account_id}/operations-report` + `GET /api/v1/market-data/quality`):
+   - **Balances, Equity Curve & Risk Limits:** Cash, Reserved Cash, Available Cash, Equity Curve, Drawdown, Gross Exposure %, and Daily Loss Headroom (`today_realized_pnl` vs `max_daily_loss` in `reporting_timezone`). Any position without a stored `ohlcv_bars` mark shows `"Unavailable"` rather than fabricated equity.
+   - **Market Data Ingestion & Quality Panel:** Ingest CSV or optional delayed daily Stooq EOD bars directly on `/paper` and verify `missing_interval_count`, delay flags, and `execution_ready` status before firing bars.
+   - **Phase 6 Operational Reports:** Switch between Daily Summary, Strategy Performance, Execution Quality & Slippage (`avg_realized_slippage_bps`, itemized fee estimates), Risk Breaches, and Data-Quality Warnings.
    - **Order Lifecycle Inspector:** View immutable `OrderStateTransitionModel` records, `OrderFillModel` fee/slippage receipts, and `RiskEvaluationModel` decisions.
    - **Corporate Actions (`POST /api/v1/portfolio/accounts/{account_id}/corporate-actions`):** Record manual `SPLIT` / `DIVIDEND` adjustments chronologically (`effective_at` must not predate already-settled fills).
 
@@ -212,7 +214,12 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 2. **OHLC-Only Bar Simulation Limits:** Candles lack tick sequence; partial fills estimate liquidity using `bar.volume * max_participation_rate`, and ambiguous `STOP_LIMIT` bars stay resting (`AMBIGUOUS_PATH`) rather than assuming favorable intrabar pullbacks.
 3. **Unverified Holiday Schedules & Corporate Actions:** Bundled 2026 calendars ship as `SAMPLE_DEFAULT`, and manual calendar imports remain `USER_ATTESTED`. Corporate actions are manual (`UNVERIFIED_MANUAL`).
 4. **Database Role Assumption:** PostgreSQL cluster superusers or table owners can still alter triggers (`ALTER TABLE ... DISABLE TRIGGER`); run runtime API services under non-owner `quant_app` provisioned by `scripts/provision_app_role.py` (using `grant_quant_runtime_privileges`, which sets `ALTER DEFAULT PRIVILEGES`, revokes `PUBLIC`/`TEMP` creation, and restricts immutable/evidence tables). Note that default privileges apply only to tables subsequently created by the exact migration owner role that ran `grant_quant_runtime_privileges`.
-5. **Single-Process Local Operation:** No external job scheduler or broker gateway daemon is active; bar processing (`/process-bar` / `/process-pending`) is triggered explicitly via API/UI or local scripts.
+5. **Automated Local Paper Cycle Runner (`scripts/run_paper_cycle.py`):** Instead of manually triggering every bar and reconciliation click in `/paper`, operators can run `scripts/run_paper_cycle.py` either via Windows Task Scheduler (one-shot) or locally supervised with `--watch`:
+   ```powershell
+   # One-shot CSV ingest + pending bar processing + reconciliation across accounts (as quant_app):
+   .\.venv\Scripts\python.exe scripts\run_paper_cycle.py --csv NSE:INFY@1d=.\data\infy.csv --watch --interval-seconds 60
+   ```
+   Live trading stays permanently disabled (`LIVE_TRADING_ENABLED=false`) and free/offline market data adapters never fabricate prices.
 
 ---
 

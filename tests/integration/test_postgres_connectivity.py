@@ -2253,6 +2253,22 @@ def _verify_least_privilege_runtime_role_postgres(
                 lp_conn.commit()
             lp_conn.rollback()
 
+            # Verify Phase 6 operations report & reconciliation run cleanly as quant_app
+            from backend.execution.operations_report import PaperOperationsReportService
+
+            with lp_mgr.get_session_factory()() as lp_ro_sess:
+                lp_rec = ExecutionReconciliationService(settings=lp_settings).reconcile_account(
+                    lp_ro_sess, account_id=account_id, persist=True, request_id="lp-p6-rec"
+                )
+                assert lp_rec.status == "BALANCED"
+                ops_pg = PaperOperationsReportService(settings=lp_settings).build_account_report(
+                    lp_ro_sess, account_id=account_id
+                )
+                assert ops_pg.account_id == account_id
+                assert len(ops_pg.daily_summaries) >= 1
+                assert ops_pg.latest_reconciliation["status"] == "BALANCED"
+                lp_ro_sess.commit()
+
             # GUC spoofing attack: setting alogotrade.tx_pae_events manually must NOT authorize
             # promotion transition without real SECURITY DEFINER governance_internal marks.
             with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
