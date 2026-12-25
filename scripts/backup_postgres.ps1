@@ -18,7 +18,7 @@ if ([string]::IsNullOrWhiteSpace($BackupDir)) {
 
 function Import-DotEnvIfPresent {
     param([string]$EnvFilePath)
-    if (-not (Test-Path $EnvFilePath)) { return }
+    if ($env:PQTS_SKIP_DOTENV -eq "1" -or -not (Test-Path $EnvFilePath)) { return }
     Get-Content $EnvFilePath | ForEach-Object {
         $line = $_.Trim()
         if (-not $line -or $line.StartsWith("#")) { return }
@@ -79,8 +79,10 @@ try {
         $dockerCmd = Get-Command docker -ErrorAction Stop
         $ContainerTmp = "/tmp/$DumpFileName"
         try {
+            # Preserve ownership, table/sequence/function ACLs, and ALTER DEFAULT PRIVILEGES
+            # inside the custom archive while keeping cluster-global password hashes out of backups.
             & $dockerCmd.Source exec -e "PGPASSWORD=$DbPassword" $ContainerName pg_dump `
-                -U $DbUser -d $DbName --format=custom --no-owner --no-privileges --file=$ContainerTmp
+                -U $DbUser -d $DbName --format=custom --file=$ContainerTmp
             if ($LASTEXITCODE -ne 0) { throw "pg_dump inside container '$ContainerName' failed." }
 
             & $dockerCmd.Source exec $ContainerName pg_restore --list $ContainerTmp | Out-Null
@@ -94,8 +96,10 @@ try {
     } else {
         $pgDump = Get-Command pg_dump -ErrorAction Stop
         $pgRestore = Get-Command pg_restore -ErrorAction Stop
+        # Preserve ownership, table/sequence/function ACLs, and ALTER DEFAULT PRIVILEGES
+        # inside the custom archive while keeping cluster-global password hashes out of backups.
         & $pgDump.Source -h $DbHost -p $DbPort -U $DbUser -d $DbName `
-            --format=custom --no-owner --no-privileges --file=$DumpPath
+            --format=custom --file=$DumpPath
         if ($LASTEXITCODE -ne 0) { throw "pg_dump failed with exit code $LASTEXITCODE." }
 
         & $pgRestore.Source --list $DumpPath | Out-Null

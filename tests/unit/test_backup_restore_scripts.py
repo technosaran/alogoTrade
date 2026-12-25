@@ -38,22 +38,27 @@ def _write_pg_stubs(bin_dir: Path, state_dir: Path) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     dbs_file = state_dir / "dbs.txt"
     dbs_file.write_text("quant_src\n", encoding="utf-8")
+    roles_file = state_dir / "roles.txt"
+    roles_file.write_text("", encoding="utf-8")
     calls_log = state_dir / "calls.log"
     calls_log.write_text("", encoding="utf-8")
+    role_ops_log = state_dir / "role_ops.log"
+    role_ops_log.write_text("", encoding="utf-8")
 
     py = sys.executable
     helper = state_dir / "pg_stub.py"
-    helper.write_text(
-        f"""
-import pathlib, sys
+    stub_source = """
+import pathlib, re, sys
 
-state = pathlib.Path({str(state_dir)!r})
+state = pathlib.Path(__STATE_DIR__)
 dbs_file = state / "dbs.txt"
+roles_file = state / "roles.txt"
 calls_log = state / "calls.log"
+role_ops_log = state / "role_ops.log"
 tool = sys.argv[1]
 args = sys.argv[2:]
 with calls_log.open("a", encoding="utf-8") as fh:
-    fh.write(f"{{tool}} {{' '.join(args)}}\\n")
+    fh.write(f"{tool} {' '.join(args)}\\n")
 
 def get_dbs():
     lines = dbs_file.read_text(encoding="utf-8").splitlines()
@@ -63,6 +68,18 @@ def add_db(name):
     dbs = get_dbs()
     dbs.add(name)
     dbs_file.write_text("\\n".join(sorted(dbs)) + "\\n", encoding="utf-8")
+
+def get_roles():
+    out = {}
+    for line in roles_file.read_text(encoding="utf-8").splitlines():
+        if ":" in line:
+            name, super_flag, login_flag = line.strip().split(":", 2)
+            out[name] = (super_flag, login_flag)
+    return out
+
+def save_roles(roles_map):
+    lines = [f"{k}:{v[0]}:{v[1]}" for k, v in sorted(roles_map.items())]
+    roles_file.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
 
 if tool == "pg_dump":
     out_file = None
@@ -84,20 +101,36 @@ if tool == "pg_dump":
     sys.exit(0)
 
 if tool == "pg_restore":
+    target = args[-1]
+    data = pathlib.Path(target).read_bytes()
+    if not data.startswith(b"PGDMP"):
+        sys.exit(1)
     if "--list" in args:
-        target = args[-1]
-        data = pathlib.Path(target).read_bytes()
-        if not data.startswith(b"PGDMP"):
-            sys.exit(1)
         print("1; 0 0 TABLE public orders")
         sys.exit(0)
+    if "--schema-only" in args:
+        print("ALTER TABLE public.orders OWNER TO quant_user;")
+        print(
+            "CREATE FUNCTION public.chk() RETURNS void "
+            "AS $$ SELECT * FROM audit_events; $$ LANGUAGE sql;"
+        )
+        print("GRANT USAGE ON SCHEMA public TO quant_app_role;")
+        schema_roles_file = state / "schema_roles.txt"
+        if schema_roles_file.exists():
+            for r in schema_roles_file.read_text(encoding="utf-8").splitlines():
+                if r.strip():
+                    print(f"GRANT SELECT, INSERT ON TABLE public.orders TO {r.strip()};")
+                    print(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE quant_user IN SCHEMA public "
+                        f"GRANT SELECT ON TABLES TO {r.strip()};"
+                    )
+        sys.exit(0)
+    if (state / "restore_fail.txt").exists():
+        sys.exit(1)
     target_db = args[args.index("-d") + 1] if "-d" in args else ""
     if target_db not in get_dbs():
         sys.exit(1)
-    dump_file = args[-1]
-    if not pathlib.Path(dump_file).read_bytes().startswith(b"PGDMP"):
-        sys.exit(1)
-    (state / f"restored_{{target_db}}.ok").write_text("UTC_RESTORED", encoding="utf-8")
+    (state / f"restored_{target_db}.ok").write_text("UTC_RESTORED", encoding="utf-8")
     sys.exit(0)
 
 if tool == "psql":
@@ -107,21 +140,47 @@ if tool == "psql":
         sql = args[args.index("-c") + 1]
     elif "-tAc" in args:
         sql = args[args.index("-tAc") + 1]
+    elif not sys.stdin.isatty():
+        sql = sys.stdin.read()
     if "pg_database" in sql:
         for d in get_dbs():
-            if f"'{{d}}'" in sql:
+            if f"'{d}'" in sql:
                 print("1")
                 sys.exit(0)
         sys.exit(0)
+    if "pg_roles" in sql and "rolsuper" in sql:
+        roles_map = get_roles()
+        m = re.search(r"rolname = '([^']+)'", sql)
+        if m and m.group(1) in roles_map:
+            s_flag, l_flag = roles_map[m.group(1)]
+            print(f"{s_flag}:{l_flag}")
+        sys.exit(0)
+    if "CREATE ROLE quant_app_role" in sql:
+        roles_map = get_roles()
+        roles_map.setdefault("quant_app_role", ("0", "0"))
+        save_roles(roles_map)
+        with role_ops_log.open("a", encoding="utf-8") as rfh:
+            rfh.write("ROLE quant_app_role NOLOGIN\\n")
+    for m in re.finditer(r'CREATE ROLE "([a-z0-9_]+)" WITH LOGIN', sql):
+        roles_map = get_roles()
+        roles_map[m.group(1)] = ("0", "1")
+        save_roles(roles_map)
+        with role_ops_log.open("a", encoding="utf-8") as rfh:
+            rfh.write(f"ROLE {m.group(1)} LOGIN\\n")
+    if "REVOKE TEMP ON DATABASE" in sql:
+        with role_ops_log.open("a", encoding="utf-8") as rfh:
+            rfh.write(sql.strip() + "\\n")
     if "SET timezone TO 'UTC'" in sql:
-        (state / f"tz_{{db}}.txt").write_text("UTC", encoding="utf-8")
+        (state / f"tz_{db}.txt").write_text("UTC", encoding="utf-8")
         sys.exit(0)
     sys.exit(0)
 
 if tool == "createdb":
     add_db(args[-1])
     sys.exit(0)
-""",
+"""
+    helper.write_text(
+        stub_source.replace("__STATE_DIR__", repr(str(state_dir))),
         encoding="utf-8",
     )
 
@@ -155,6 +214,15 @@ def test_powershell_backup_restore_script_matrix(tmp_path: Path) -> None:
     _write_pg_stubs(bin_dir, state_dir)
 
     env = os.environ.copy()
+    for key in (
+        "APP_DB_PASSWORD",
+        "BACKEND_DB_PASSWORD",
+        "APP_DB_USER",
+        "BACKEND_DB_USER",
+        "CONTAINER_NAME",
+    ):
+        env.pop(key, None)
+    env["PQTS_SKIP_DOTENV"] = "1"
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["POSTGRES_HOST"] = "127.0.0.1"
     env["POSTGRES_PORT"] = "5432"
@@ -280,10 +348,76 @@ def test_powershell_backup_restore_script_matrix(tmp_path: Path) -> None:
     call_lines = (state_dir / "calls.log").read_text(encoding="utf-8").splitlines()
     assert any(ln.startswith("pg_restore ") and " -d quant_scratch" in ln for ln in call_lines)
     assert any(ln.startswith("createdb ") and ln.endswith(" quant_scratch") for ln in call_lines)
+    assert not any("--no-owner" in ln or "--no-privileges" in ln for ln in call_lines)
+    assert any(
+        ln.startswith("pg_restore ") and "--exit-on-error" in ln and " -d quant_scratch" in ln
+        for ln in call_lines
+    )
     assert not any(
         ln.startswith(("pg_restore ", "psql ")) and " -d quant_src" in ln for ln in call_lines
     )
     assert not any(ln.startswith("createdb ") and ln.endswith(" quant_src") for ln in call_lines)
+
+    # 12. Security invariants: missing ACL login role fails closed without APP_DB_PASSWORD,
+    #     provisions cleanly when APP_DB_PASSWORD is set without leaking secret in argv,
+    #     rejects superuser ACL roles, and fails immediately on pg_restore error.
+    (state_dir / "schema_roles.txt").write_text("quant_app\n", encoding="utf-8")
+    res_missing_role = run_ps(
+        RESTORE_PS1, ["-BackupFile", str(dump_path), "-TargetDatabase", "quant_ps_role_test"]
+    )
+    assert res_missing_role.returncode != 0
+    assert "APP_DB_PASSWORD" in (res_missing_role.stderr + res_missing_role.stdout)
+
+    env_with_app_pwd = env.copy()
+    env_with_app_pwd["APP_DB_PASSWORD"] = "StrongAppPass#2026"
+    res_prov = subprocess.run(  # noqa: S603
+        [
+            ps,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(RESTORE_PS1),
+            "-BackupFile",
+            str(dump_path),
+            "-TargetDatabase",
+            "quant_ps_role_test",
+        ],
+        env=env_with_app_pwd,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert res_prov.returncode == 0, res_prov.stderr
+    assert "StrongAppPass#2026" not in (state_dir / "calls.log").read_text(encoding="utf-8")
+    assert "ROLE quant_app LOGIN" in (state_dir / "role_ops.log").read_text(encoding="utf-8")
+    assert "REVOKE TEMP ON DATABASE" in (state_dir / "role_ops.log").read_text(encoding="utf-8")
+
+    (state_dir / "roles.txt").write_text("quant_app:1:1\n", encoding="utf-8")
+    assert (
+        run_ps(
+            RESTORE_PS1,
+            [
+                "-BackupFile",
+                str(dump_path),
+                "-TargetDatabase",
+                "quant_ps_role_test",
+                "-ConfirmOverwrite",
+            ],
+            stdin_text="quant_ps_role_test\n",
+        ).returncode
+        != 0
+    )
+
+    (state_dir / "roles.txt").write_text("quant_app:0:1\n", encoding="utf-8")
+    (state_dir / "restore_fail.txt").write_text("fail", encoding="utf-8")
+    assert (
+        run_ps(
+            RESTORE_PS1,
+            ["-BackupFile", str(dump_path), "-TargetDatabase", "quant_ps_fail_test"],
+        ).returncode
+        != 0
+    )
 
 
 def test_bash_backup_restore_script_matrix(tmp_path: Path) -> None:
@@ -306,6 +440,15 @@ def test_bash_backup_restore_script_matrix(tmp_path: Path) -> None:
         return s
 
     env = os.environ.copy()
+    for key in (
+        "APP_DB_PASSWORD",
+        "BACKEND_DB_PASSWORD",
+        "APP_DB_USER",
+        "BACKEND_DB_USER",
+        "CONTAINER_NAME",
+    ):
+        env.pop(key, None)
+    env["PQTS_SKIP_DOTENV"] = "1"
     env["BACKUP_DIR"] = to_posix(backup_dir)
     env["POSTGRES_HOST"] = "127.0.0.1"
     env["POSTGRES_PORT"] = "5432"
@@ -439,3 +582,50 @@ def test_bash_backup_restore_script_matrix(tmp_path: Path) -> None:
         ln.startswith(("pg_restore ", "psql ")) and " -d quant_src" in ln for ln in call_lines
     )
     assert not any(ln.startswith("createdb ") and ln.endswith(" quant_src") for ln in call_lines)
+    all_calls = (state_dir / "calls.log").read_text(encoding="utf-8").splitlines()
+    assert not any("--no-owner" in ln or "--no-privileges" in ln for ln in all_calls)
+    assert any(
+        ln.startswith("pg_restore ") and "--exit-on-error" in ln and " -d quant_sh_scratch" in ln
+        for ln in all_calls
+    )
+
+    # 13. Security invariants for Bash restore script
+    (state_dir / "schema_roles.txt").write_text("quant_app\n", encoding="utf-8")
+    assert (
+        run_bash(
+            RESTORE_SH,
+            f'--backup-file "{to_posix(dump_path)}" --target-db quant_sh_role_test',
+        ).returncode
+        != 0
+    )
+
+    prov_sh_env = env.copy()
+    prov_sh_env["APP_DB_PASSWORD"] = "StrongBashAppPass#2026"
+    res_sh_prov = subprocess.run(  # noqa: S603
+        [
+            bash_exe,
+            "-c",
+            f'export PATH="{bin_posix}:$PATH"; bash "{to_posix(RESTORE_SH)}" '
+            f'--backup-file "{to_posix(dump_path)}" --target-db quant_sh_role_test',
+        ],
+        env=prov_sh_env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert res_sh_prov.returncode == 0, res_sh_prov.stderr
+    assert "StrongBashAppPass#2026" not in (state_dir / "calls.log").read_text(encoding="utf-8")
+    assert "ROLE quant_app LOGIN" in (state_dir / "role_ops.log").read_text(encoding="utf-8")
+
+    (state_dir / "roles.txt").write_text("quant_app:1:1\n", encoding="utf-8")
+    sh_sup = (
+        f'--backup-file "{to_posix(dump_path)}" --target-db quant_sh_role_test --confirm-overwrite'
+    )
+    assert (
+        run_bash(
+            RESTORE_SH,
+            sh_sup,
+            stdin_text="quant_sh_role_test\n",
+        ).returncode
+        != 0
+    )

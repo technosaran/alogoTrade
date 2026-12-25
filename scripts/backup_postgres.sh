@@ -9,7 +9,7 @@ MIN_KEEP="${MIN_KEEP:-5}"
 CONTAINER_NAME="${CONTAINER_NAME:-}"
 
 DOTENV_PATH="${DOTENV_PATH:-${REPO_ROOT}/.env}"
-if [[ -f "${DOTENV_PATH}" ]]; then
+if [[ "${PQTS_SKIP_DOTENV:-0}" != "1" && -f "${DOTENV_PATH}" ]]; then
   while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
     line="${raw_line%$'\r'}"
     [[ -z "${line//[[:space:]]/}" || "${line#"${line%%[![:space:]]*}"}" == \#* ]] && continue
@@ -49,12 +49,14 @@ export PGPASSWORD="${DB_PASSWORD}"
 trap 'unset PGPASSWORD; if [[ "${SUCCESS}" != "true" ]]; then rm -f "${DUMP_PATH}" "${CHECKSUM_PATH}"; fi' EXIT
 
 if [[ -n "${CONTAINER_NAME}" ]]; then
+  # Preserve ownership, table/sequence/function ACLs, and ALTER DEFAULT PRIVILEGES
+  # inside the custom archive while keeping cluster-global password hashes out of backups.
   docker exec -e PGPASSWORD="${DB_PASSWORD}" "${CONTAINER_NAME}" \
-    pg_dump -U "${DB_USER}" -d "${DB_NAME}" --format=custom --no-owner --no-privileges > "${DUMP_PATH}"
+    pg_dump -U "${DB_USER}" -d "${DB_NAME}" --format=custom > "${DUMP_PATH}"
   docker exec -i "${CONTAINER_NAME}" pg_restore --list < "${DUMP_PATH}" >/dev/null
 else
   pg_dump -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d "${DB_NAME}" \
-    --format=custom --no-owner --no-privileges --file="${DUMP_PATH}"
+    --format=custom --file="${DUMP_PATH}"
   pg_restore --list "${DUMP_PATH}" >/dev/null
 fi
 

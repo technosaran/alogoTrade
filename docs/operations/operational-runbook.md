@@ -173,10 +173,14 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 
 ### Safe Restore Into a Separate Test Database
 ```powershell
+# Optional if restoring to a fresh server where quant_app does not exist yet:
+$env:APP_DB_PASSWORD = "<strong_min_12char_app_password>"
 .\scripts\restore_postgres.ps1 -BackupFile .\backups\quant_trading_<TIMESTAMP>.dump -TargetDatabase quant_trading_restore_verify -ContainerName pqts-postgres
 ```
+- Validates the BOM-free SHA-256 checksum and archive integrity (`pg_restore --list`) before touching any target database.
 - Refuses to overwrite an existing database unless `-ConfirmOverwrite` AND interactive exact DB-name typing are supplied.
-- Automatically enforces `ALTER DATABASE <TargetDatabase> SET timezone TO 'UTC';`.
+- Inspects referenced roles in the archive (`pg_restore --schema-only`) and pre-provisions `quant_app_role` (`NOLOGIN`) and non-superuser login roles (`quant_app` when `APP_DB_PASSWORD` is supplied, preserving existing password hashes if already present) before restoration.
+- Restores with ownership, table/column/sequence/function ACLs, and `ALTER DEFAULT PRIVILEGES` preserved (`--exit-on-error`), enforces `ALTER DATABASE ... SET timezone TO 'UTC'` + `REVOKE TEMP ON DATABASE ... FROM PUBLIC, quant_app_role, <app_role>`, and verifies `alembic_version`, `PUBLIC`/`governance_internal` restrictions, and UTC post-restore.
 
 ### External Encrypted SSD Backup Procedure (Zero-Cost)
 > **Important:** Offsite/external backups are **not automatically configured or active** by default; you must perform and verify these manual steps:
@@ -194,8 +198,16 @@ Produces `backups/<db>_<UTC_TIMESTAMP>.dump` + BOM-free `<dump>.sha256`, verifie
 2. Clone `https://github.com/technosaran/alogoTrade.git`.
 3. Recreate `.env` using credentials from your encrypted password manager and start PostgreSQL.
 4. Decrypt your latest SSD backup: `gpg --decrypt -o quant_trading.dump quant_trading_<TIMESTAMP>.dump.gpg`.
-5. Verify SHA-256 checksum matches `.sha256`, then run `.\scripts\restore_postgres.ps1 -BackupFile .\quant_trading.dump -TargetDatabase quant_trading -ContainerName pqts-postgres`.
-6. Apply any schema updates (`.\.venv\Scripts\python.exe -m alembic upgrade head`), recreate `quant_app` (`.\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app` since `--no-privileges` restore drops non-default role ACLs), re-verify `PUBLIC`/`TEMP` revocations (`.\.venv\Scripts\python.exe scripts\check_db.py --require-least-privilege` or `psql -c "\dn+ public"`), start backend + web UI, and run `/reconciliation/{account_id}` to confirm `BALANCED`.
+5. Pre-provision runtime roles safely (or export `$env:APP_DB_PASSWORD` before running `restore_postgres.ps1`):
+   ```powershell
+   $env:APP_DB_PASSWORD = "<strong_min_12char_app_password>"
+   .\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app --roles-only
+   ```
+6. Verify SHA-256 checksum matches `.sha256`, then restore `quant_trading` (with ownership, ACLs, sequences, function restrictions, and default privileges preserved):
+   ```powershell
+   .\scripts\restore_postgres.ps1 -BackupFile .\quant_trading.dump -TargetDatabase quant_trading -ContainerName pqts-postgres -AppUser quant_app
+   ```
+7. Apply any newer migrations (if code is ahead of the dump, temporarily using `quant_user` `DATABASE_URL`), re-verify least-privilege permissions (`.\.venv\Scripts\python.exe scripts\check_db.py --require-least-privilege`), start backend + web UI, and run `/reconciliation/{account_id}` to confirm `BALANCED`.
 
 ---
 

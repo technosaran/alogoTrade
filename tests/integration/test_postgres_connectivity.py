@@ -2343,6 +2343,327 @@ def _verify_least_privilege_runtime_role_postgres(
                 )
                 lp_conn.commit()
             lp_conn.rollback()
+
+            # Real PostgreSQL ACL, sequence, function, default-ACL & future-object restore parity
+            pg_container = os.environ.get("PQTS_PG_CONTAINER", "").strip()
+            bash_exe_acl = shutil.which("bash")
+            ps_exe_acl = shutil.which("powershell.exe") or shutil.which("pwsh")
+            has_native_pg_tools = all(
+                shutil.which(cmd) for cmd in ("pg_dump", "pg_restore", "psql", "createdb")
+            )
+            run_sh_acl = os.name != "nt" and bash_exe_acl is not None and has_native_pg_tools
+            run_ps_acl = (
+                os.name == "nt"
+                and ps_exe_acl is not None
+                and (bool(pg_container) or has_native_pg_tools)
+            )
+            if (run_sh_acl or run_ps_acl) and parsed.username and parsed.password:
+                repo_root = Path(__file__).resolve().parents[2]
+                src_db_acl = parsed.path.lstrip("/")
+                restore_db_acl = f"{src_db_acl}_acl_restore"[:63]
+                host_acl = parsed.hostname or "127.0.0.1"
+                port_acl = parsed.port or 5432
+                restore_admin_url = (
+                    f"postgresql+psycopg://{parsed.username}:{parsed.password}@"
+                    f"{host_acl}:{port_acl}/{restore_db_acl}"
+                )
+                restore_lp_url = f"postgresql+psycopg://{lp_role}:{lp_pwd}@{host_acl}:{port_acl}/{restore_db_acl}"
+
+                def _snapshot_catalog(conn_obj: object, role_name: str) -> dict[str, object]:
+                    from sqlalchemy import Connection
+
+                    assert isinstance(conn_obj, Connection)
+                    tables = conn_obj.execute(
+                        text(
+                            "SELECT c.relname, pg_get_userbyid(c.relowner), "
+                            "has_table_privilege(:r, format('public.%I', c.relname), 'SELECT'), "
+                            "has_table_privilege(:r, format('public.%I', c.relname), 'INSERT'), "
+                            "has_table_privilege(:r, format('public.%I', c.relname), 'UPDATE'), "
+                            "has_table_privilege(:r, format('public.%I', c.relname), 'DELETE'), "
+                            "has_table_privilege(:r, format('public.%I', c.relname), "
+                            "'TRUNCATE'), "
+                            "has_table_privilege(:r, format('public.%I', c.relname), 'TRIGGER'), "
+                            "has_table_privilege('public', format('public.%I', c.relname), "
+                            "'SELECT'), "
+                            "has_table_privilege('public', format('public.%I', c.relname), "
+                            "'INSERT'), "
+                            "has_table_privilege('public', format('public.%I', c.relname), "
+                            "'UPDATE'), "
+                            "has_table_privilege('public', format('public.%I', c.relname), "
+                            "'DELETE') "
+                            "FROM pg_class c "
+                            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') "
+                            "ORDER BY c.relname"
+                        ),
+                        {"r": role_name},
+                    ).fetchall()
+                    col_privs = conn_obj.execute(
+                        text(
+                            "SELECT table_name, column_name, privilege_type "
+                            "FROM information_schema.column_privileges "
+                            "WHERE table_schema = 'public' AND grantee = :r "
+                            "ORDER BY table_name, column_name, privilege_type"
+                        ),
+                        {"r": role_name},
+                    ).fetchall()
+                    sequences = conn_obj.execute(
+                        text(
+                            "SELECT c.relname, pg_get_userbyid(c.relowner), "
+                            "has_sequence_privilege(:r, format('public.%I', c.relname), "
+                            "'USAGE'), "
+                            "has_sequence_privilege(:r, format('public.%I', c.relname), "
+                            "'SELECT'), "
+                            "has_sequence_privilege(:r, format('public.%I', c.relname), "
+                            "'UPDATE'), "
+                            "has_sequence_privilege('public', format('public.%I', c.relname), "
+                            "'USAGE') "
+                            "FROM pg_class c "
+                            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                            "WHERE n.nspname = 'public' AND c.relkind = 'S' "
+                            "ORDER BY c.relname"
+                        ),
+                        {"r": role_name},
+                    ).fetchall()
+                    functions = conn_obj.execute(
+                        text(
+                            "SELECT p.proname, p.oid::regprocedure::text, "
+                            "has_function_privilege(:r, p.oid, 'EXECUTE'), "
+                            "has_function_privilege('public', p.oid, 'EXECUTE') "
+                            "FROM pg_proc p "
+                            "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                            "WHERE n.nspname = 'public' "
+                            "ORDER BY p.oid::regprocedure::text"
+                        ),
+                        {"r": role_name},
+                    ).fetchall()
+                    default_acls = conn_obj.execute(
+                        text(
+                            "SELECT pg_get_userbyid(d.defaclrole), n.nspname, d.defaclobjtype, "
+                            "COALESCE(array_to_string(d.defaclacl, ','), '') "
+                            "FROM pg_default_acl d "
+                            "LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace "
+                            "ORDER BY 1, 2, 3, 4"
+                        )
+                    ).fetchall()
+                    role_info = conn_obj.execute(
+                        text(
+                            "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, "
+                            "rolinherit, rolbypassrls, "
+                            "EXISTS(SELECT 1 FROM pg_auth_members m "
+                            "JOIN pg_roles g ON g.oid = m.roleid "
+                            "JOIN pg_roles u ON u.oid = m.member "
+                            "WHERE g.rolname = 'quant_app_role' AND u.rolname = :r) "
+                            "FROM pg_roles WHERE rolname = :r"
+                        ),
+                        {"r": role_name},
+                    ).fetchone()
+                    schema_sec = {
+                        "pub_usage_lp": conn_obj.execute(
+                            text("SELECT has_schema_privilege(:r, 'public', 'USAGE')"),
+                            {"r": role_name},
+                        ).scalar_one(),
+                        "pub_create_lp": conn_obj.execute(
+                            text("SELECT has_schema_privilege(:r, 'public', 'CREATE')"),
+                            {"r": role_name},
+                        ).scalar_one(),
+                        "pub_create_public": conn_obj.execute(
+                            text("SELECT has_schema_privilege('public', 'public', 'CREATE')")
+                        ).scalar_one(),
+                        "gov_usage_lp": conn_obj.execute(
+                            text("SELECT has_schema_privilege(:r, 'governance_internal', 'USAGE')"),
+                            {"r": role_name},
+                        ).scalar_one(),
+                        "gov_usage_public": conn_obj.execute(
+                            text(
+                                "SELECT has_schema_privilege("
+                                "'public', 'governance_internal', 'USAGE')"
+                            )
+                        ).scalar_one(),
+                        "db_temp_lp": conn_obj.execute(
+                            text("SELECT has_database_privilege(:r, current_database(), 'TEMP')"),
+                            {"r": role_name},
+                        ).scalar_one(),
+                        "db_temp_public": conn_obj.execute(
+                            text(
+                                "SELECT has_database_privilege("
+                                "'public', current_database(), 'TEMP')"
+                            )
+                        ).scalar_one(),
+                        "tz": str(conn_obj.execute(text("SHOW TIMEZONE;")).scalar_one()).strip(),
+                    }
+                    return {
+                        "tables": [tuple(r) for r in tables],
+                        "col_privs": [tuple(r) for r in col_privs],
+                        "sequences": [tuple(r) for r in sequences],
+                        "functions": [tuple(r) for r in functions],
+                        "default_acls": [tuple(r) for r in default_acls],
+                        "role_info": tuple(role_info) if role_info is not None else None,
+                        "schema_sec": schema_sec,
+                    }
+
+                with manager.get_engine().connect() as src_cat_conn:
+                    src_cat = _snapshot_catalog(src_cat_conn, lp_role)
+
+                with tempfile.TemporaryDirectory() as tmpdir_acl:
+                    env_acl = os.environ.copy()
+                    for acl_k in (
+                        "APP_DB_PASSWORD",
+                        "BACKEND_DB_PASSWORD",
+                        "APP_DB_USER",
+                        "BACKEND_DB_USER",
+                        "CONTAINER_NAME",
+                    ):
+                        env_acl.pop(acl_k, None)
+                    env_acl["PQTS_SKIP_DOTENV"] = "1"
+                    env_acl["BACKUP_DIR"] = tmpdir_acl
+                    env_acl["POSTGRES_HOST"] = parsed.hostname or "127.0.0.1"
+                    env_acl["POSTGRES_PORT"] = str(parsed.port or 5432)
+                    env_acl["POSTGRES_DB"] = src_db_acl
+                    env_acl["POSTGRES_USER"] = parsed.username
+                    env_acl["POSTGRES_PASSWORD"] = parsed.password
+
+                    if run_ps_acl and ps_exe_acl is not None:
+                        b_args = [
+                            ps_exe_acl,
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            str(repo_root / "scripts" / "backup_postgres.ps1"),
+                            "-BackupDir",
+                            tmpdir_acl,
+                        ]
+                        if pg_container:
+                            b_args.extend(["-ContainerName", pg_container])
+                        subprocess.run(b_args, env=env_acl, check=True)  # noqa: S603
+                    else:
+                        assert bash_exe_acl is not None
+                        subprocess.run(  # noqa: S603
+                            [bash_exe_acl, str(repo_root / "scripts" / "backup_postgres.sh")],
+                            env=env_acl,
+                            check=True,
+                        )
+
+                    dumps_acl = list(Path(tmpdir_acl).glob(f"{src_db_acl}_*.dump"))
+                    assert len(dumps_acl) == 1
+
+                    # Ensure restore works cleanly even if lp_role is pre-created from a clean state
+                    # (existing lp_role password preserved while membership & ACLs are restored)
+                    if run_ps_acl and ps_exe_acl is not None:
+                        r_args = [
+                            ps_exe_acl,
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            str(repo_root / "scripts" / "restore_postgres.ps1"),
+                            "-BackupFile",
+                            str(dumps_acl[0]),
+                            "-TargetDatabase",
+                            restore_db_acl,
+                        ]
+                        if pg_container:
+                            r_args.extend(["-ContainerName", pg_container])
+                        subprocess.run(r_args, env=env_acl, check=True)  # noqa: S603
+                    else:
+                        assert bash_exe_acl is not None
+                        subprocess.run(  # noqa: S603
+                            [
+                                bash_exe_acl,
+                                str(repo_root / "scripts" / "restore_postgres.sh"),
+                                "--backup-file",
+                                str(dumps_acl[0]),
+                                "--target-db",
+                                restore_db_acl,
+                            ],
+                            env=env_acl,
+                            check=True,
+                        )
+
+                rest_admin_mgr = DatabaseManager(
+                    Settings(_env_file=None, DATABASE_URL=restore_admin_url, TRADING_MODE="paper")
+                )
+                rest_lp_mgr = DatabaseManager(
+                    Settings(_env_file=None, DATABASE_URL=restore_lp_url, TRADING_MODE="paper")
+                )
+                try:
+                    with rest_admin_mgr.get_engine().connect() as rest_cat_conn:
+                        rest_cat = _snapshot_catalog(rest_cat_conn, lp_role)
+
+                    assert rest_cat == src_cat
+                    rest_tables = rest_cat["tables"]
+                    assert isinstance(rest_tables, list) and len(rest_tables) >= 39
+                    rest_sec = rest_cat["schema_sec"]
+                    assert isinstance(rest_sec, dict)
+                    assert rest_sec["tz"] == "UTC"
+                    assert rest_sec["db_temp_lp"] is False
+                    assert rest_sec["db_temp_public"] is False
+                    assert rest_sec["pub_create_public"] is False
+                    assert rest_sec["gov_usage_lp"] is False
+
+                    # Verify future table + sequence created on restored DB inherit default ACLs
+                    with rest_admin_mgr.get_engine().begin() as fut_conn:
+                        fut_conn.execute(
+                            text(
+                                "CREATE TABLE public._acl_restore_future_tbl ("
+                                "id SERIAL PRIMARY KEY, val text NOT NULL);"
+                            )
+                        )
+                    with rest_admin_mgr.get_engine().connect() as fut_chk:
+                        assert fut_chk.execute(
+                            text(
+                                "SELECT "
+                                "has_table_privilege(:r, 'public._acl_restore_future_tbl', "
+                                "'SELECT'), "
+                                "has_table_privilege(:r, 'public._acl_restore_future_tbl', "
+                                "'INSERT'), "
+                                "has_table_privilege(:r, 'public._acl_restore_future_tbl', "
+                                "'UPDATE'), "
+                                "has_table_privilege(:r, 'public._acl_restore_future_tbl', "
+                                "'DELETE'), "
+                                "has_table_privilege('public', "
+                                "'public._acl_restore_future_tbl', 'SELECT'), "
+                                "has_sequence_privilege(:r, "
+                                "'public._acl_restore_future_tbl_id_seq', 'USAGE')"
+                            ),
+                            {"r": lp_role},
+                        ).fetchone() == (True, True, True, False, False, True)
+                    with rest_admin_mgr.get_engine().begin() as fut_drop:
+                        fut_drop.execute(
+                            text("DROP TABLE IF EXISTS public._acl_restore_future_tbl;")
+                        )
+
+                    # Restored DB must enforce function, schema, and immutable audit blocks
+                    with rest_lp_mgr.get_engine().connect() as r_lp_conn:
+                        for blocked_sql in (
+                            "SELECT public.grant_quant_runtime_privileges(current_user)",
+                            "SELECT * FROM governance_internal.tx_audit_marks",
+                            "DELETE FROM audit_events",
+                            "UPDATE journal_entries SET memo = 'tamper'",
+                        ):
+                            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                                r_lp_conn.execute(text(blocked_sql))
+                                r_lp_conn.commit()
+                            r_lp_conn.rollback()
+
+                    with rest_lp_mgr.get_session_factory()() as r_lp_sess:
+                        rep_rest_lp = ExecutionReconciliationService(
+                            settings=lp_settings
+                        ).reconcile_account(r_lp_sess, account_id=account_id)
+                        assert rep_rest_lp.status == "BALANCED"
+                        assert rep_rest_lp.discrepancy_count == 0
+                finally:
+                    rest_lp_mgr.dispose()
+                    rest_admin_mgr.dispose()
+                    with (
+                        manager.get_engine()
+                        .connect()
+                        .execution_options(isolation_level="AUTOCOMMIT") as drop_acl
+                    ):
+                        drop_acl.execute(
+                            text(f'DROP DATABASE IF EXISTS "{restore_db_acl}" WITH (FORCE);')
+                        )
     finally:
         lp_mgr.dispose()
         with (
