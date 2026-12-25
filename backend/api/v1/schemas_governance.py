@@ -10,29 +10,45 @@ from backend.api.v1.schemas import StrictDecimal
 
 
 class EligibilityPolicyRequest(BaseModel):
-    max_validation_age_hours: int = Field(default=168, ge=1, le=8760)
+    max_validation_age_hours: int = Field(default=168, ge=1, le=720)
     require_walk_forward: bool = True
     min_oos_windows: int = Field(default=2, ge=1, le=50)
     require_valid_dataset: bool = True
     require_verified_calendar: bool = True
     require_slippage_above_zero: bool = False
-    max_drawdown_pct: StrictDecimal | None = Decimal("35")
-    max_annualized_volatility_pct: StrictDecimal | None = Decimal("60")
-    min_sharpe_ratio: StrictDecimal | None = None
-    min_calmar_ratio: StrictDecimal | None = None
-    min_oos_return_pct: StrictDecimal | None = None
+    max_drawdown_pct: StrictDecimal | None = Field(
+        default=Decimal("35"), gt=Decimal("0"), le=Decimal("100")
+    )
+    max_annualized_volatility_pct: StrictDecimal | None = Field(
+        default=Decimal("60"), gt=Decimal("0"), le=Decimal("500")
+    )
+    min_sharpe_ratio: StrictDecimal | None = Field(
+        default=None, ge=Decimal("-10"), le=Decimal("20")
+    )
+    min_calmar_ratio: StrictDecimal | None = Field(
+        default=None, ge=Decimal("-10"), le=Decimal("50")
+    )
+    min_oos_return_pct: StrictDecimal | None = Field(
+        default=None, ge=Decimal("-100"), le=Decimal("10000")
+    )
     require_monte_carlo: bool = False
     require_bootstrap: bool = False
-    max_mc_ruin_probability: StrictDecimal | None = Decimal("0.25")
+    max_mc_ruin_probability: StrictDecimal | None = Field(
+        default=Decimal("0.25"), ge=Decimal("0"), le=Decimal("1")
+    )
     require_overfitting_check: bool = False
-    max_pbo: StrictDecimal | None = Decimal("0.50")
-    min_dsr: StrictDecimal | None = None
+    max_pbo: StrictDecimal | None = Field(default=Decimal("0.50"), ge=Decimal("0"), le=Decimal("1"))
+    min_dsr: StrictDecimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("1"))
     require_sensitivity_check: bool = False
     require_portfolio_research: bool = False
     min_sample_bars: int = Field(default=60, ge=10, le=100000)
     min_trades_count: int = Field(default=5, ge=0, le=10000)
-    max_position_pct_limit: StrictDecimal = Decimal("1.00")
-    max_capital_allocation_pct_limit: StrictDecimal = Decimal("1.00")
+    max_position_pct_limit: StrictDecimal = Field(
+        default=Decimal("1.00"), gt=Decimal("0"), le=Decimal("1.00")
+    )
+    max_capital_allocation_pct_limit: StrictDecimal = Field(
+        default=Decimal("1.00"), gt=Decimal("0"), le=Decimal("1.00")
+    )
 
 
 class CreateStrategyVersionRequest(BaseModel):

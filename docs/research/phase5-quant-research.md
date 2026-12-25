@@ -47,7 +47,8 @@ All Phase 5 modules share deterministic in-memory execution (`BacktestingEngine.
 
 ## 4. Operational Readiness & Live Safety Clarification
 
-- Passing Phase 0–5 CI checks confirms automated unit, end-to-end, frontend, Docker, and isolated PostgreSQL migration tests (`0001`–`0011`).
+- Passing Phase 0–5.5 CI checks confirms automated unit, end-to-end, frontend, Docker, and isolated PostgreSQL migration tests (`0001`–`0016`).
+- Phase 5.5 adds immutable `StrategyVersionModel`, independent `ValidationRunModel` (`ReferenceVerifier` isolated from production quant imports), configurable `ResearchEligibilityEvaluator`, PBKDF2-SHA256 `X-Reviewer-Token` authorization with server-bound roles (`PORTFOLIO_MANAGER`, `RISK_REVIEWER`, `RESEARCH_OWNER`) preventing self-approval, immutable `PaperDeploymentSnapshotModel`, and PostgreSQL `0016` unforgeable `governance_internal.tx_audit_marks` transaction coupling.
 - Local operator workstation provisioning (`.env` configuration, local non-test PostgreSQL instance initialization, and operator DR drills per `docs/operations/operational-runbook.md`) remains an explicit local manual verification step distinct from automated CI.
 - `LIVE_TRADING_ENABLED` remains permanently `false` with zero broker SDKs or live execution paths.
 

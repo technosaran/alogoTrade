@@ -447,25 +447,26 @@ class HistoricalDatasetService:
         tz = ZoneInfo(cal.timezone)
         gaps: list[dict[str, str]] = []
 
+        start_date = bars[0].timestamp.astimezone(tz).date()
+        end_date = bars[-1].timestamp.astimezone(tz).date()
+        overrides = list(
+            session.execute(
+                select(CalendarOverrideModel).where(
+                    CalendarOverrideModel.calendar_code == cal.code,
+                    CalendarOverrideModel.session_date >= start_date,
+                    CalendarOverrideModel.session_date <= end_date,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        closed_overrides = {ov.session_date for ov in overrides if ov.is_closed}
+        special_open = {ov.session_date for ov in overrides if not ov.is_closed}
+        weekdays = set(cal.trading_weekdays)
+
         if timeframe == "1d":
             present_dates = {b.timestamp.astimezone(tz).date() for b in bars}
-            start_date = min(present_dates)
-            end_date = max(present_dates)
-            overrides = list(
-                session.execute(
-                    select(CalendarOverrideModel).where(
-                        CalendarOverrideModel.calendar_code == cal.code,
-                        CalendarOverrideModel.session_date >= start_date,
-                        CalendarOverrideModel.session_date <= end_date,
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            closed_overrides = {ov.session_date for ov in overrides if ov.is_closed}
-            special_open = {ov.session_date for ov in overrides if not ov.is_closed}
             cur = start_date
-            weekdays = set(cal.trading_weekdays)
             while cur <= end_date:
                 is_expected = (
                     cur in special_open or cur.weekday() in weekdays
@@ -492,6 +493,15 @@ class HistoricalDatasetService:
                             "missing_count": str(missing_steps),
                         }
                     )
+            elif cur_local.date() > prev_local.date():
+                cur = prev_local.date() + timedelta(days=1)
+                while cur < cur_local.date():
+                    is_expected = (
+                        cur in special_open or cur.weekday() in weekdays
+                    ) and cur not in closed_overrides
+                    if is_expected:
+                        gaps.append({"type": "missing_session", "date": cur.isoformat()})
+                    cur += timedelta(days=1)
         return gaps
 
     def list_datasets(

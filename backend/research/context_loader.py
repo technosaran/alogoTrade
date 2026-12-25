@@ -143,12 +143,20 @@ def load_simulation_context(
             f"Dataset '{dataset.id}' has status '{dataset.status}' with "
             f"{dataset.rejected_count} rejected rows and cannot be used for research."
         )
-    if clean_gap_policy == "REJECT_INCOMPLETE" and (
-        dataset.missing_bars_count > 0 or dataset.status == "INCOMPLETE"
+    if dataset.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
+        dataset.rejected_count > 0
     ):
         raise DomainValidationError(
-            f"Dataset '{dataset.id}' contains {dataset.missing_bars_count} missing bars "
-            f"(status='{dataset.status}') and gap_policy='REJECT_INCOMPLETE' forbids silent use."
+            f"Dataset '{dataset.id}' has status '{dataset.status}' with "
+            f"{dataset.rejected_count} rejected rows and cannot be used for simulation."
+        )
+    if clean_gap_policy == "REJECT_INCOMPLETE" and (
+        dataset.missing_bars_count > 0 or dataset.status != "VALID"
+    ):
+        raise DomainValidationError(
+            f"Dataset '{dataset.id}' has status='{dataset.status}' "
+            f"(missing_bars_count={dataset.missing_bars_count}) and "
+            "gap_policy='REJECT_INCOMPLETE' requires status='VALID'."
         )
     if len(bars) < 2:
         raise DomainValidationError(
@@ -160,7 +168,7 @@ def load_simulation_context(
         )
 
     spec = datasets._instruments.to_spec(instrument)
-    as_of_date = bars[0].timestamp.astimezone(ZoneInfo(spec.timezone)).date()
+    as_of_date = bars[-1].timestamp.astimezone(ZoneInfo(spec.timezone)).date()
     fee_schedule = fees.resolve_for_instrument(
         session,
         schedule_code=fee_schedule_code,
@@ -261,3 +269,23 @@ def extract_objective_score(metrics: dict[str, Any], objective: str) -> Decimal 
     )
     score = (sharpe_dec * Decimal("10")) + (ret_dec * Decimal("0.5")) - (dd_dec * Decimal("0.75"))
     return round_money(score)
+
+
+def candidate_rank_key(
+    val_metrics: dict[str, Any],
+    train_metrics: dict[str, Any],
+    objective: str,
+) -> tuple[int, Decimal, int, Decimal, Decimal, Decimal]:
+    """Rank candidates by true target objective without mixing return-% with ratio scales."""
+    v_obj = extract_objective_score(val_metrics, objective)
+    t_obj = extract_objective_score(train_metrics, objective)
+    v_ret = extract_objective_score(val_metrics, "NET_RETURN_PCT") or ZERO
+    t_ret = extract_objective_score(train_metrics, "NET_RETURN_PCT") or ZERO
+    return (
+        1 if v_obj is not None else 0,
+        v_obj if v_obj is not None else ZERO,
+        1 if t_obj is not None else 0,
+        t_obj if t_obj is not None else ZERO,
+        v_ret,
+        t_ret,
+    )

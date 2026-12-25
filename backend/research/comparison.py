@@ -74,7 +74,11 @@ def _extract_run_assumptions(run: BacktestRunModel) -> dict[str, object]:
     delay_raw = raw_assumptions.get("execution_delay_bars", 0)
     ca_raw = run.corporate_actions or []
     return {
+        "instrument_id": str(run.instrument_id),
+        "dataset_id": str(run.dataset_id),
+        "dataset_version": run.dataset_version,
         "dataset_checksum_sha256": run.dataset_checksum_sha256,
+        "engine_version": run.engine_version,
         "timeframe": run.timeframe,
         "date_range": f"{run.start_timestamp.isoformat()}..{run.end_timestamp.isoformat()}",
         "initial_capital": format_decimal(round_money(run.initial_capital)),
@@ -208,6 +212,10 @@ class MultiCriteriaComparisonService:
                     crit_vals[crit] = None
                 else:
                     dec_v = Decimal(str(raw_v))
+                    if not dec_v.is_finite():
+                        raise DomainValidationError(
+                            f"Comparison run '{run.id}' has non-finite metric '{crit}'."
+                        )
                     crit_vals[crit] = dec_v
                     metric_pools[crit].append(dec_v)
             raw_rows.append(

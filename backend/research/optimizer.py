@@ -25,6 +25,7 @@ from backend.monitoring.audit import AuditService
 from backend.research.context_loader import (
     OBJECTIVE_METRICS,
     ResearchConcurrencyGuard,
+    candidate_rank_key,
     canonical_params_hash,
     extract_objective_score,
     load_simulation_context,
@@ -132,6 +133,8 @@ def generate_candidate_trials(
         raise DomainValidationError(
             f"max_trials ({max_trials}) must be in [1, {system_trials_cap}]."
         )
+    if random_seed < 0:
+        raise DomainValidationError("random_seed must be non-negative (>= 0).")
     if not axes:
         raise DomainValidationError("At least one parameter axis is required for optimization.")
 
@@ -163,6 +166,24 @@ def generate_candidate_trials(
         axis_lists.append((ax.name, vals))
 
     base = dict(fixed_params) if fixed_params else {}
+    for fk, fv in base.items():
+        if fk not in spec_by_name:
+            raise DomainValidationError(
+                f"Unknown fixed parameter '{fk}' for strategy '{strategy_id}'."
+            )
+        pspec = spec_by_name[fk]
+        if pspec.param_type == "int":
+            if isinstance(fv, bool) or not isinstance(fv, int):
+                raise DomainValidationError(f"Fixed parameter '{fk}' must be an integer.")
+        elif pspec.param_type == "decimal":
+            try:
+                dec_v = Decimal(str(fv))
+                if not dec_v.is_finite():
+                    raise DomainValidationError("non-finite")
+            except Exception as exc:
+                raise DomainValidationError(
+                    f"Fixed parameter '{fk}' must be a finite decimal."
+                ) from exc
     valid_candidates: list[dict[str, object]] = []
     pruned_count = 0
     seen_hashes: set[str] = set()
@@ -326,7 +347,12 @@ class StrategyOptimizationService:
             )
         train_len = max(5, int(Decimal(usable_bars) * train_ratio))
         val_len = max(3, int(Decimal(usable_bars) * val_ratio))
-        oos_len = max(0, usable_bars - train_len - val_len)
+        if train_len + val_len > usable_bars:
+            raise DomainValidationError(
+                f"Insufficient usable bars ({usable_bars}) for train ({train_len}) + "
+                f"val ({val_len}) split with requested ratios."
+            )
+        oos_len = usable_bars - train_len - val_len
         if oos_ratio > ZERO and oos_len < 2:
             raise DomainValidationError(
                 "Insufficient bars for OOS holdout split with requested ratios and purge/embargo."
@@ -426,13 +452,14 @@ class StrategyOptimizationService:
             best_trial_params: dict[str, object] | None = None
             best_train_score: Decimal | None = None
             best_val_score: Decimal | None = None
+            best_rank_key: tuple[int, Decimal, int, Decimal, Decimal, Decimal] | None = None
             completed_cnt = 0
             failed_cnt = 0
             evaluated_cnt = 0
             cancelled = False
 
-            with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
-                try:
+            try:
+                with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
                     started = transition_pending_to_running(
                         factory=factory,
                         fallback_session=session,
@@ -500,15 +527,8 @@ class StrategyOptimizationService:
                             )
                             tr_score = extract_objective_score(tr_sim.metrics, clean_obj)
                             v_score = extract_objective_score(val_sim.metrics, clean_obj)
-                            eff_val = (
-                                v_score
-                                if v_score is not None
-                                else extract_objective_score(val_sim.metrics, "NET_RETURN_PCT")
-                            )
-                            eff_tr = (
-                                tr_score
-                                if tr_score is not None
-                                else extract_objective_score(tr_sim.metrics, "NET_RETURN_PCT")
+                            cand_rank = candidate_rank_key(
+                                val_sim.metrics, tr_sim.metrics, clean_obj
                             )
                             trial = OptimizationTrialModel(
                                 experiment_id=exp_id,
@@ -516,25 +536,18 @@ class StrategyOptimizationService:
                                 params_json=dict(serialize_json_value(cand)),
                                 params_hash=chash,
                                 status="COMPLETED",
-                                train_score=round_money(eff_tr) if eff_tr is not None else None,
-                                val_score=round_money(eff_val) if eff_val is not None else None,
+                                train_score=round_money(tr_score) if tr_score is not None else None,
+                                val_score=round_money(v_score) if v_score is not None else None,
                                 train_metrics_json=serialize_metrics(tr_sim.metrics),
                                 val_metrics_json=serialize_metrics(val_sim.metrics),
                                 is_selected=False,
                                 created_at=datetime.now(UTC),
                             )
                             completed_cnt += 1
-                            if eff_val is not None and (
-                                best_val_score is None
-                                or eff_val > best_val_score
-                                or (
-                                    eff_val == best_val_score
-                                    and eff_tr is not None
-                                    and (best_train_score is None or eff_tr > best_train_score)
-                                )
-                            ):
-                                best_val_score = eff_val
-                                best_train_score = eff_tr
+                            if best_rank_key is None or cand_rank > best_rank_key:
+                                best_rank_key = cand_rank
+                                best_val_score = v_score
+                                best_train_score = tr_score
                                 best_trial_index = idx
                                 best_trial_params = dict(trial.params_json)
                         except Exception as trial_exc:
@@ -643,17 +656,17 @@ class StrategyOptimizationService:
                                 },
                                 occurred_at=datetime.now(UTC),
                             )
-                except BaseException as exc:
-                    mark_experiment_failed(
-                        factory=factory,
-                        fallback_session=session,
-                        experiment_id=exp_id,
-                        error=exc,
-                        request_id=request_id,
-                        audit_service=self._audit,
-                    )
-                    if clean_exec_mode == "SYNC":
-                        raise
+            except BaseException as exc:
+                mark_experiment_failed(
+                    factory=factory,
+                    fallback_session=session,
+                    experiment_id=exp_id,
+                    error=exc,
+                    request_id=request_id,
+                    audit_service=self._audit,
+                )
+                if clean_exec_mode == "SYNC":
+                    raise
 
         if clean_exec_mode == "ASYNC":
             if factory is None:

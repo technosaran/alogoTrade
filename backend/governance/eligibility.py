@@ -158,7 +158,7 @@ class ResearchEligibilityEvaluator:
             backtest=backtest,
             dataset=dataset,
             now_utc=now_utc,
-            max_age_hours=policy.max_validation_age_hours,
+            max_age_hours=min(max(1, policy.max_validation_age_hours), 720),
             require_portfolio_research=policy.require_portfolio_research,
         )
         if backtest.status != "SUCCEEDED" or not all_finite:

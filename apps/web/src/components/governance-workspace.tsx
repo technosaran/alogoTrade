@@ -92,6 +92,7 @@ export function GovernanceWorkspace() {
   // Selection & Eligibility policy inputs
   const [selectedPromotionId, setSelectedPromotionId] = React.useState("");
   const [selectedSnapshotId, setSelectedSnapshotId] = React.useState("");
+  const [refreshTick, setRefreshTick] = React.useState(0);
   const [reqWalkForward, setReqWalkForward] = React.useState(true);
   const [reqVerifiedCal, setReqVerifiedCal] = React.useState(true);
   const [maxDrawdownCap, setMaxDrawdownCap] = React.useState("35");
@@ -155,6 +156,7 @@ export function GovernanceWorkspace() {
     setLoading(true);
     setErrorBanner(null);
     await fetchAllData();
+    setRefreshTick((t) => t + 1);
   }, [fetchAllData]);
 
   React.useEffect(() => {
@@ -204,12 +206,16 @@ export function GovernanceWorkspace() {
     if (!selectedSnapshotId) {
       return;
     }
+    let active = true;
     void fetchDeploymentMonitoring(selectedSnapshotId).then((res) => {
-      if (res.ok && res.payload?.data) {
+      if (active && res.ok && res.payload?.data) {
         setMonitoring(res.payload.data);
       }
     });
-  }, [selectedSnapshotId]);
+    return () => {
+      active = false;
+    };
+  }, [selectedSnapshotId, refreshTick]);
 
   const activeMonitoring = selectedSnapshotId ? monitoring : null;
 

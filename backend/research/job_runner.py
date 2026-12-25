@@ -162,6 +162,11 @@ def create_or_get_pending_experiment(
                 )
             ).scalar_one_or_none()
             if existing is not None:
+                if existing.experiment_type != experiment_type:
+                    raise ConflictError(
+                        f"idempotency_key '{idempotency_key}' belongs to a "
+                        f"'{existing.experiment_type}' experiment, not '{experiment_type}'."
+                    )
                 return existing.id, True
 
         active_count = int(

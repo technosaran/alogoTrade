@@ -963,8 +963,9 @@ def test_subbar_missing_windows_never_fallback_to_primary_ohlc(db_session: Sessi
     )
 
     engine = BacktestingEngine(settings=_settings())
-    # Strict REJECT_INCOMPLETE must reject the missing 2026-01-09 sub-bar window upfront
-    with pytest.raises(DomainValidationError, match="missing sub-bars"):
+    # Strict REJECT_INCOMPLETE rejects both dataset-level gaps and missing sub-bar windows upfront
+    assert ds_sub_gapped.status == "INCOMPLETE_GAPS"
+    with pytest.raises(DomainValidationError, match=r"(missing sub-bars|missing gaps/coverage)"):
         engine.run_backtest(
             db_session,
             dataset_id=ds_daily.id,

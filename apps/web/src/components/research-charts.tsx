@@ -196,7 +196,8 @@ export function WalkForwardWindowChart({
   const maxAbs = Math.max(1, ...allVals.map((v) => Math.abs(v)));
   const zeroY = 85;
   const scale = 65 / maxAbs;
-  const colW = Math.max(36, Math.floor(600 / windows.length));
+  const colW = Math.max(42, Math.floor(600 / windows.length));
+  const svgWidth = Math.max(640, 48 + windows.length * colW);
 
   return (
     <div className="space-y-2">
@@ -208,32 +209,42 @@ export function WalkForwardWindowChart({
           <span className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-500" /> Out-of-Sample Return %
         </span>
       </div>
-      <svg
-        viewBox="0 0 640 175"
-        role="img"
-        aria-label="Walk-Forward Validation vs Out-of-Sample Returns"
-        className="h-44 w-full rounded-md border border-border bg-muted/20"
-      >
-        <line x1="16" y1={zeroY} x2="624" y2={zeroY} stroke="#64748b" strokeDasharray="3,3" />
-        {windows.map((w, idx) => {
-          const xBase = 24 + idx * colW;
-          const vVal = w.val_return_pct ?? 0;
-          const oVal = w.oos_return_pct ?? 0;
-          const vH = Math.abs(vVal) * scale;
-          const oH = Math.abs(oVal) * scale;
-          const vY = vVal >= 0 ? zeroY - vH : zeroY;
-          const oY = oVal >= 0 ? zeroY - oH : zeroY;
-          return (
-            <g key={w.window_index}>
-              <rect x={xBase} y={vY} width="12" height={Math.max(2, vH)} fill="#3b82f6" />
-              <rect x={xBase + 15} y={oY} width="12" height={Math.max(2, oH)} fill="#10b981" />
-              <text x={xBase + 6} y="166" fontSize="10" fill="#94a3b8">
-                W{w.window_index}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
+      <div className="overflow-x-auto rounded-md border border-border bg-muted/20">
+        <svg
+          viewBox={`0 0 ${svgWidth} 175`}
+          role="img"
+          aria-label="Walk-Forward Validation vs Out-of-Sample Returns"
+          style={{ minWidth: svgWidth > 640 ? `${svgWidth}px` : undefined }}
+          className="h-44 w-full"
+        >
+          <line
+            x1="16"
+            y1={zeroY}
+            x2={svgWidth - 16}
+            y2={zeroY}
+            stroke="#64748b"
+            strokeDasharray="3,3"
+          />
+          {windows.map((w, idx) => {
+            const xBase = 24 + idx * colW;
+            const vVal = w.val_return_pct ?? 0;
+            const oVal = w.oos_return_pct ?? 0;
+            const vH = Math.abs(vVal) * scale;
+            const oH = Math.abs(oVal) * scale;
+            const vY = vVal >= 0 ? zeroY - vH : zeroY;
+            const oY = oVal >= 0 ? zeroY - oH : zeroY;
+            return (
+              <g key={w.window_index}>
+                <rect x={xBase} y={vY} width="12" height={Math.max(2, vH)} fill="#3b82f6" />
+                <rect x={xBase + 15} y={oY} width="12" height={Math.max(2, oH)} fill="#10b981" />
+                <text x={xBase + 6} y="166" fontSize="10" fill="#94a3b8">
+                  W{w.window_index}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
     </div>
   );
 }
@@ -252,32 +263,43 @@ export function SensitivityBarChart({
   const maxAbs = Math.max(1, ...numericScores.map((s) => Math.abs(s)));
   const zeroY = 80;
   const scale = 60 / maxAbs;
-  const stepX = Math.max(40, Math.floor(580 / points.length));
+  const stepX = Math.max(44, Math.floor(580 / points.length));
+  const svgWidth = Math.max(640, 56 + points.length * stepX);
 
   return (
-    <svg
-      viewBox="0 0 640 165"
-      role="img"
-      aria-label={`Sensitivity Curve for ${parameterName}`}
-      className="h-40 w-full rounded-md border border-border bg-muted/20"
-    >
-      <line x1="16" y1={zeroY} x2="624" y2={zeroY} stroke="#64748b" strokeDasharray="3,3" />
-      {points.map((pt, idx) => {
-        const val = pt.score ?? 0;
-        const h = Math.abs(val) * scale;
-        const y = val >= 0 ? zeroY - h : zeroY;
-        const x = 28 + idx * stepX;
-        const fill = pt.is_baseline ? "#f59e0b" : val >= 0 ? "#10b981" : "#ef4444";
-        return (
-          <g key={`${pt.label}-${idx}`}>
-            <rect x={x} y={y} width="22" height={Math.max(2, h)} fill={fill} rx="2" />
-            <text x={x + 2} y="156" fontSize="10" fill="#94a3b8">
-              {pt.label}
-            </text>
-          </g>
-        );
-      })}
-    </svg>
+    <div className="overflow-x-auto rounded-md border border-border bg-muted/20">
+      <svg
+        viewBox={`0 0 ${svgWidth} 165`}
+        role="img"
+        aria-label={`Sensitivity Curve for ${parameterName}`}
+        style={{ minWidth: svgWidth > 640 ? `${svgWidth}px` : undefined }}
+        className="h-40 w-full"
+      >
+        <line
+          x1="16"
+          y1={zeroY}
+          x2={svgWidth - 16}
+          y2={zeroY}
+          stroke="#64748b"
+          strokeDasharray="3,3"
+        />
+        {points.map((pt, idx) => {
+          const val = pt.score ?? 0;
+          const h = Math.abs(val) * scale;
+          const y = val >= 0 ? zeroY - h : zeroY;
+          const x = 28 + idx * stepX;
+          const fill = pt.is_baseline ? "#f59e0b" : val >= 0 ? "#10b981" : "#ef4444";
+          return (
+            <g key={`${pt.label}-${idx}`}>
+              <rect x={x} y={y} width="22" height={Math.max(2, h)} fill={fill} rx="2" />
+              <text x={x + 2} y="156" fontSize="10" fill="#94a3b8">
+                {pt.label}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
   );
 }
 

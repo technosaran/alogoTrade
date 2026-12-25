@@ -11,10 +11,18 @@ BEGIN
         current_database(),
         'UTC'
     );
+    EXECUTE format(
+        'REVOKE TEMP ON DATABASE %I FROM PUBLIC',
+        current_database()
+    );
 
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quant_app_role') THEN
         CREATE ROLE quant_app_role
             NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
     END IF;
+    EXECUTE format(
+        'REVOKE TEMP ON DATABASE %I FROM quant_app_role',
+        current_database()
+    );
 END
 $$;

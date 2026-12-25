@@ -7,7 +7,7 @@ trade ledger, walk-forward, Monte Carlo, Bootstrap, DSR, CSCV PBO, and portfolio
 independently recomputed via isolated stdlib + NumPy/SciPy math and golden reference fixtures.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import hashlib
 import itertools
@@ -15,6 +15,7 @@ import json
 import math
 import statistics
 import uuid
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy import stats
@@ -24,6 +25,7 @@ from sqlalchemy.orm import Session
 from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, format_decimal
 from backend.monitoring.audit import AuditService
+from backend.storage.models.calendars import CalendarOverrideModel, TradingCalendarModel
 from backend.storage.models.governance import StrategyVersionModel, ValidationRunModel
 from backend.storage.models.instruments import InstrumentModel
 from backend.storage.models.phase5_research import (
@@ -77,7 +79,7 @@ APPROVED_TOLERANCE_PROFILE: dict[str, object] = {
     "portfolio_vol_pct_abs_tol": "0.002",
     "portfolio_rc_pct_rel_tol": "0.0001",
     "portfolio_rc_pct_abs_tol": "0.01",
-    "robustness_abs_tol": "0.02",
+    "robustness_abs_tol": "0.01",
 }
 
 REQUIRED_CORE_CHECKS: tuple[str, ...] = (
@@ -181,7 +183,7 @@ def _indep_path_stats(
     init_col = np.full((paths.shape[0], 1), initial_capital, dtype=np.float64)
     full = np.concatenate([init_col, paths], axis=1)
     peaks = np.maximum.accumulate(full, axis=1)
-    dds = np.where(peaks > 0.0, (peaks - full) / peaks, 1.0)
+    dds = np.where(peaks > 0.0, np.clip((peaks - full) / peaks, 0.0, 1.0), 1.0)
     max_dd_pct = np.max(dds, axis=1) * 100.0
     ret_pct = ((full[:, -1] - initial_capital) / initial_capital) * 100.0
     ruin_prob = float(np.mean(np.any(full <= ruin_floor, axis=1)))
@@ -402,6 +404,8 @@ def verify_persisted_validation_evidence(
                     required_checks.append("bootstrap_verification")
                 if version.overfitting_experiment_id is not None:
                     required_checks.append("overfitting_dsr_pbo_verification")
+                if version.sensitivity_experiment_id is not None:
+                    required_checks.append("sensitivity_verification")
                 if require_portfolio_research or raw_linked_port is not None:
                     required_checks.append("portfolio_math_verification")
                 missing_req = [rk for rk in required_checks if rk not in parsed_checks]
@@ -416,6 +420,8 @@ def verify_persisted_validation_evidence(
         val_ts = val_ts.replace(tzinfo=UTC)
     else:
         val_ts = val_ts.astimezone(UTC)
+    if val_ts > (now_utc + timedelta(seconds=5)):
+        reasons.append("Validation timestamp cannot be in the future.")
     if (now_utc - val_ts) > timedelta(hours=max_age_hours):
         reasons.append(f"Validation evidence is stale (> {max_age_hours}h old).")
 
@@ -860,6 +866,14 @@ class IndependentValidationService:
                 ):
                     ratios_ok = False
                     ratio_notes.append(f"Sortino mismatch (prod={prod_sortino}, ref={ref_sortino})")
+            else:
+                for unavail_k in ("annualized_volatility_pct", "sharpe_ratio", "sortino_ratio"):
+                    if _opt_float(metrics.get(unavail_k)) is not None:
+                        ratios_ok = False
+                        ratio_notes.append(
+                            f"{unavail_k} must be Unavailable when annualization/"
+                            "<2 returns is undefined"
+                        )
 
             ref_calmar = (
                 (cagr_ref / max_dd_pct)
@@ -1038,8 +1052,10 @@ class IndependentValidationService:
                 wf_exp is not None
                 and wf_exp.status == "COMPLETED"
                 and wf_exp.strategy_id == sv.strategy_id
+                and wf_exp.dataset_id == sv.dataset_id
                 and wf_exp.dataset_checksum_sha256 == sv.dataset_checksum_sha256
                 and bool(wf_wins)
+                and (wf_exp.summary_json or {}).get("windows_count") == len(wf_wins)
                 and not bool((wf_exp.summary_json or {}).get("selection_used_oos", True))
             )
             wf_detail = f"Verified {len(wf_wins)} chronological non-overlapping OOS windows."
@@ -1073,16 +1089,16 @@ class IndependentValidationService:
                     wf_sum = dict(wf_exp.summary_json or {})
                     prod_wf_ret = _opt_float(wf_sum.get("oos_compounded_return_pct"))
                     ref_wf_ret = (comp_eq - 1.0) * 100.0
-                    if prod_wf_ret is not None and abs(prod_wf_ret - ref_wf_ret) > 0.02:
+                    if prod_wf_ret is None or abs(prod_wf_ret - ref_wf_ret) > 0.02:
                         wf_ok = False
                         wf_detail = (
                             f"OOS compounded return mismatch: "
                             f"prod={prod_wf_ret}, ref={ref_wf_ret:.4f}."
                         )
                     prod_mean_sh = _opt_float(wf_sum.get("mean_oos_sharpe"))
-                    if oos_sharpes and prod_mean_sh is not None:
+                    if oos_sharpes:
                         ref_mean_sh = statistics.fmean(oos_sharpes)
-                        if abs(prod_mean_sh - ref_mean_sh) > 0.02:
+                        if prod_mean_sh is None or abs(prod_mean_sh - ref_mean_sh) > 0.02:
                             wf_ok = False
                             wf_detail = (
                                 f"OOS mean Sharpe mismatch: "
@@ -1149,6 +1165,35 @@ class IndependentValidationService:
                 bar_returns=bar_rets,
             )
             record("overfitting_dsr_pbo_verification", ov_ok, ov_detail)
+
+        # 11b. Parameter sensitivity check verification
+        if sv.sensitivity_experiment_id is not None:
+            sens_exp = session.get(ResearchExperimentModel, sv.sensitivity_experiment_id)
+            sens_rob = session.execute(
+                select(RobustnessResultModel).where(
+                    RobustnessResultModel.experiment_id == sv.sensitivity_experiment_id,
+                    RobustnessResultModel.analysis_type == "SENSITIVITY",
+                )
+            ).scalar_one_or_none()
+            sens_sum = dict(sens_exp.summary_json or {}) if sens_exp else {}
+            sens_ok = (
+                sens_exp is not None
+                and sens_exp.status == "COMPLETED"
+                and sens_exp.experiment_type == "ROBUSTNESS"
+                and sens_exp.strategy_id == sv.strategy_id
+                and sens_exp.dataset_id == sv.dataset_id
+                and sens_exp.dataset_checksum_sha256 == sv.dataset_checksum_sha256
+                and sens_rob is not None
+                and dict(sens_rob.results_json or {}) == sens_sum
+                and int(str(sens_sum.get("valid_points_count", 0) or 0)) >= 1
+            )
+            record(
+                "sensitivity_verification",
+                sens_ok,
+                "Linked parameter sensitivity experiment verified against dataset and results."
+                if sens_ok
+                else "Linked sensitivity experiment missing, incomplete, or checksum-mismatched.",
+            )
 
         # 12. Portfolio Research independent covariance, correlation, PSD, FX, & vol verification
         if eff_port_id is not None:
@@ -1629,11 +1674,14 @@ class IndependentValidationService:
 
         # 1. Independently recompute DSR
         eff_trials = int(str(res_ov.get("effective_trials_tested", 0) or 0))
-        ppy_dsr = _opt_float(assump.get("periods_per_year")) or (
-            _indep_periods_per_year(backtest.timeframe, backtest.session_minutes_per_day) or 252.0
+        ppy_raw_dsr = assump.get("periods_per_year")
+        ppy_dsr = (
+            _opt_float(ppy_raw_dsr)
+            if ppy_raw_dsr is not None
+            else _indep_periods_per_year(backtest.timeframe, backtest.session_minutes_per_day)
         )
         n_obs = len(bar_returns)
-        if ov_rob.backtest_run_id != backtest.id or n_obs < 20 or eff_trials < 2:
+        if ppy_dsr is None or ov_rob.backtest_run_id != backtest.id or n_obs < 20 or eff_trials < 2:
             if dsr_d.get("status") != "Unavailable" or not str(dsr_d.get("reason", "")).strip():
                 return (
                     False,
@@ -1681,9 +1729,9 @@ class IndependentValidationService:
                         or p_dsr is None
                         or p_sr is None
                         or p_emax is None
-                        or abs(p_dsr - ref_dsr) > 0.02
-                        or abs(p_sr - sr_ann) > 0.02
-                        or abs(p_emax - exp_max_sr) > 0.02
+                        or abs(p_dsr - ref_dsr) > 0.01
+                        or abs(p_sr - sr_ann) > 0.01
+                        or abs(p_emax - exp_max_sr) > 0.01
                     ):
                         return (
                             False,
@@ -2008,6 +2056,70 @@ class IndependentValidationService:
             )
             if len(fx_bars) < 2:
                 return False, f"FX dataset '{fx_ds.id}' has fewer than 2 bars."
+            fx_gap_before: set[datetime] = set()
+            fx_gap_dates: list[date] = []
+            fx_tz: ZoneInfo | None = None
+            if fx_ds.missing_bars_count > 0:
+                fx_cal = session.get(TradingCalendarModel, fx_inst.calendar_code)
+                if fx_cal is not None:
+                    fx_tz = ZoneInfo(fx_cal.timezone)
+                    start_d = self._parse_iso_utc(fx_bars[0].bar_timestamp)
+                    end_d = self._parse_iso_utc(fx_bars[-1].bar_timestamp)
+                    if start_d is not None and end_d is not None:
+                        s_loc = start_d.astimezone(fx_tz).date()
+                        e_loc = end_d.astimezone(fx_tz).date()
+                        ovs = list(
+                            session.execute(
+                                select(CalendarOverrideModel).where(
+                                    CalendarOverrideModel.calendar_code == fx_cal.code,
+                                    CalendarOverrideModel.session_date >= s_loc,
+                                    CalendarOverrideModel.session_date <= e_loc,
+                                )
+                            )
+                            .scalars()
+                            .all()
+                        )
+                        closed_d = {ov.session_date for ov in ovs if ov.is_closed}
+                        open_d = {ov.session_date for ov in ovs if not ov.is_closed}
+                        wds = set(fx_cal.trading_weekdays)
+                        if fx_ds.timeframe == "1d":
+                            pres_d = {
+                                (dt_u.astimezone(fx_tz).date())
+                                for b_row in fx_bars
+                                if (dt_u := self._parse_iso_utc(b_row.bar_timestamp)) is not None
+                            }
+                            cur_d = s_loc
+                            while cur_d <= e_loc:
+                                exp_d = (cur_d in open_d or cur_d.weekday() in wds) and (
+                                    cur_d not in closed_d
+                                )
+                                if exp_d and cur_d not in pres_d:
+                                    fx_gap_dates.append(cur_d)
+                                cur_d += timedelta(days=1)
+                        else:
+                            mins = _TIMEFRAME_MINUTES.get(fx_ds.timeframe)
+                            if mins is not None:
+                                prev_u_g: datetime | None = None
+                                for b_row in fx_bars:
+                                    cur_u_g = self._parse_iso_utc(b_row.bar_timestamp)
+                                    if cur_u_g is None:
+                                        continue
+                                    if prev_u_g is not None:
+                                        p_loc = prev_u_g.astimezone(fx_tz).date()
+                                        c_loc = cur_u_g.astimezone(fx_tz).date()
+                                        if p_loc == c_loc:
+                                            if (cur_u_g - prev_u_g).total_seconds() > (mins * 60):
+                                                fx_gap_before.add(cur_u_g)
+                                        elif c_loc > p_loc:
+                                            cur_d = p_loc + timedelta(days=1)
+                                            while cur_d < c_loc:
+                                                exp_d = (
+                                                    cur_d in open_d or cur_d.weekday() in wds
+                                                ) and (cur_d not in closed_d)
+                                                if exp_d:
+                                                    fx_gap_dates.append(cur_d)
+                                                cur_d += timedelta(days=1)
+                                    prev_u_g = cur_u_g
             fx_map: dict[datetime, float] = {}
             prev_fx_ts: datetime | None = None
             prev_fx_close: float | None = None
@@ -2019,7 +2131,13 @@ class IndependentValidationService:
                 if prev_fx_ts is not None and prev_fx_close is not None:
                     if ts_u <= prev_fx_ts:
                         return False, "FX dataset contains non-ascending/duplicate timestamps."
-                    fx_map[ts_u] = (close_f - prev_fx_close) / prev_fx_close
+                    spans_gap = ts_u in fx_gap_before
+                    if not spans_gap and fx_tz is not None and fx_gap_dates:
+                        p_d = prev_fx_ts.astimezone(fx_tz).date()
+                        c_d = ts_u.astimezone(fx_tz).date()
+                        spans_gap = any(p_d < md < c_d for md in fx_gap_dates)
+                    if not spans_gap:
+                        fx_map[ts_u] = (close_f - prev_fx_close) / prev_fx_close
                 prev_fx_ts = ts_u
                 prev_fx_close = close_f
             fx_bars_by_ccy[src_ccy] = fx_map
@@ -2241,6 +2359,46 @@ class IndependentValidationService:
                     f"Portfolio volatility mismatch "
                     f"(prod={prod_p_vol}, ref={p_vol_ref * 100.0:.4f}, tol={vol_tol_pct:.4f}).",
                 )
+        elif prod_p_vol is not None:
+            return (
+                False,
+                "Portfolio annualized_volatility_pct must be Unavailable when cov is unannualized.",
+            )
+
+        # Verify in-sample & OOS total return, drawdown, and unannualized/annualized window metrics
+        oos_mat = np.asarray(
+            [[sleeve_maps[j][ts] for j in range(n_sleeves)] for ts in common_ts[split_idx:]],
+            dtype=np.float64,
+        )
+        for win_mat, win_metrics_raw, win_label in (
+            (est_mat, pr_run.in_sample_metrics_json or {}, "in_sample"),
+            (
+                oos_mat,
+                (pr_run.oos_metrics_json or {}).get("optimized_portfolio") or {},
+                "out_of_sample",
+            ),
+        ):
+            if not isinstance(win_metrics_raw, dict):
+                return False, f"Portfolio {win_label} metrics missing."
+            p_rets_w = win_mat @ w_vec
+            eq_curve_w = np.cumprod(1.0 + p_rets_w)
+            ref_ret_w = (float(eq_curve_w[-1]) - 1.0) * 100.0
+            full_eq_w = np.concatenate([[1.0], eq_curve_w])
+            peaks_w = np.maximum.accumulate(full_eq_w)
+            ref_mdd_w = float(np.max((peaks_w - full_eq_w) / peaks_w)) * 100.0
+            prod_ret_w = self._parse_strict_finite(win_metrics_raw.get("total_return_pct"))
+            prod_mdd_w = self._parse_strict_finite(win_metrics_raw.get("max_drawdown_pct"))
+            if (
+                prod_ret_w is None
+                or abs(prod_ret_w - ref_ret_w) > 0.02
+                or prod_mdd_w is None
+                or abs(prod_mdd_w - ref_mdd_w) > 0.02
+            ):
+                return (
+                    False,
+                    f"Portfolio {win_label} return/drawdown mismatch "
+                    f"(ret={prod_ret_w}/{ref_ret_w:.4f}, dd={prod_mdd_w}/{ref_mdd_w:.4f}).",
+                )
 
         if p_vol_ref > 1e-12:
             rc_abs_ref = w_vec * ((cov_ref @ w_vec) / p_vol_ref)
@@ -2261,7 +2419,10 @@ class IndependentValidationService:
                 rc_den_cov = float(np.sum(rc_abs_cov))
                 if rc_den_cov > 1e-12:
                     rc_pct_cov = (rc_abs_cov / rc_den_cov) * 100.0
-                    rc_cov_atol = _PORTFOLIO_RC_PCT_ATOL + (1e-6 / max(p_vol_cov**2, 1e-8))
+                    rc_cov_atol = min(
+                        1.0,
+                        _PORTFOLIO_RC_PCT_ATOL + (1e-6 / max(p_vol_cov**2, 1e-8)),
+                    )
                     if not bool(
                         np.allclose(
                             rc_vec,
@@ -2274,6 +2435,37 @@ class IndependentValidationService:
                             False,
                             "Portfolio risk contributions mismatch persisted covariance.",
                         )
+
+        # Verify optimization_method mathematical optimality / consistency on cov_ref
+        opt_m = str(pr_run.optimization_method).strip().upper()
+        if opt_m == "EQUAL_WEIGHT":
+            if min_w <= (1.0 / n_sleeves) + 1e-6 and (1.0 / n_sleeves) <= max_w + 1e-6:
+                if not bool(np.allclose(w_vec, np.full(n_sleeves, 1.0 / n_sleeves), atol=0.002)):
+                    return False, "EQUAL_WEIGHT weights deviate from 1/N."
+        elif opt_m == "RISK_PARITY":
+            interior_rc = [
+                float(rc_vec[i])
+                for i in range(n_sleeves)
+                if (min_w + 0.005) < float(w_vec[i]) < (max_w - 0.005)
+            ]
+            if len(interior_rc) >= 2 and (max(interior_rc) - min(interior_rc)) > 1.0:
+                return False, "RISK_PARITY interior sleeve risk contributions are not balanced."
+        elif opt_m == "MIN_VARIANCE":
+            cur_var = float(w_vec @ cov_ref @ w_vec)
+            # Check feasible pairwise gradient descent condition
+            grad_v = 2.0 * (cov_ref @ w_vec)
+            for i in range(n_sleeves):
+                for j in range(n_sleeves):
+                    if i != j and w_vec[i] > min_w + 0.01 and w_vec[j] < max_w - 0.01:
+                        step = min(0.01, float(w_vec[i] - min_w), float(max_w - w_vec[j]))
+                        cand = w_vec.copy()
+                        cand[i] -= step
+                        cand[j] += step
+                        if (
+                            float(cand @ cov_ref @ cand) + 1e-6 < cur_var
+                            and (grad_v[i] - grad_v[j]) > 1e-3
+                        ):
+                            return False, "MIN_VARIANCE weights fail feasible variance optimality."
 
         return (
             True,

@@ -88,13 +88,18 @@ def main(argv: list[str] | None = None) -> int:
                         "  EXECUTE format('ALTER ROLE %I WITH LOGIN PASSWORD %L "
                         "  NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION "
                         "  NOBYPASSRLS', r, p); "
-                        "END IF; END $$;"
+                        "END IF; "
+                        "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quant_app_role') "
+                        "   AND r <> 'quant_app_role' THEN "
+                        "  EXECUTE format('GRANT quant_app_role TO %I', r); "
+                        "END IF; "
+                        "END $$;"
                     )
                 )
             finally:
                 conn.execute(text("SELECT set_config('alogotrade.prov_pwd', '', false)"))
                 conn.execute(text("SELECT set_config('alogotrade.prov_role', '', false)"))
-            conn.execute(text("SELECT grant_quant_runtime_privileges(:r)"), {"r": app_user})
+            conn.execute(text("SELECT public.grant_quant_runtime_privileges(:r)"), {"r": app_user})
         print(f"PASS: Least-privilege PostgreSQL runtime role '{app_user}' provisioned.")
         return 0
     finally:

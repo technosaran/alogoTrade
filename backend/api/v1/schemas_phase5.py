@@ -165,12 +165,14 @@ class OptimizationRunResponse(BaseModel):
 class MonteCarloRequest(BaseModel):
     name: str = Field(default="Monte Carlo Robustness", min_length=1, max_length=128)
     backtest_run_id: uuid.UUID | None = None
-    trade_pnls: list[StrictDecimal] | None = None
-    bar_returns: list[StrictDecimal] | None = None
+    trade_pnls: list[StrictDecimal] | None = Field(default=None, max_length=20000)
+    bar_returns: list[StrictDecimal] | None = Field(default=None, max_length=50000)
     initial_capital: StrictDecimal | None = None
     simulations: int = Field(default=500, ge=50, le=10000)
-    random_seed: int = 42
-    ruin_drawdown_threshold_pct: StrictDecimal = Decimal("40")
+    random_seed: int = Field(default=42, ge=0)
+    ruin_drawdown_threshold_pct: StrictDecimal = Field(
+        default=Decimal("40"), gt=Decimal("0"), lt=Decimal("100")
+    )
     resample_mode: Literal["TRADES", "RETURNS", "BOTH"] = "BOTH"
     block_size: int = Field(default=1, ge=1, le=60)
     idempotency_key: str | None = Field(default=None, max_length=128)
@@ -179,12 +181,14 @@ class MonteCarloRequest(BaseModel):
 class BootstrapRequest(BaseModel):
     name: str = Field(default="Bootstrap Confidence Intervals", min_length=1, max_length=128)
     backtest_run_id: uuid.UUID | None = None
-    trade_pnls: list[StrictDecimal] | None = None
-    bar_returns: list[StrictDecimal] | None = None
+    trade_pnls: list[StrictDecimal] | None = Field(default=None, max_length=20000)
+    bar_returns: list[StrictDecimal] | None = Field(default=None, max_length=50000)
     resamples: int = Field(default=1000, ge=100, le=10000)
-    confidence_level: StrictDecimal = Decimal("0.95")
+    confidence_level: StrictDecimal = Field(
+        default=Decimal("0.95"), gt=Decimal("0.50"), lt=Decimal("1.00")
+    )
     block_size: int = Field(default=1, ge=1, le=60)
-    random_seed: int = 42
+    random_seed: int = Field(default=42, ge=0)
 
 
 class SensitivityRequest(BaseModel):
@@ -210,8 +214,8 @@ class OverfittingDiagnosticsRequest(BaseModel):
     num_trials_tested: int = Field(default=1, ge=1, le=10000)
     in_sample_return_pct: StrictDecimal | None = None
     out_of_sample_return_pct: StrictDecimal | None = None
-    trial_return_matrix: list[list[StrictDecimal]] | None = None
-    cscv_partitions: int | None = Field(default=None, ge=4, le=16)
+    trial_return_matrix: list[list[StrictDecimal]] | None = Field(default=None, max_length=200)
+    cscv_partitions: int | None = Field(default=None, ge=4, le=12)
 
 
 class RobustnessResponse(BaseModel):

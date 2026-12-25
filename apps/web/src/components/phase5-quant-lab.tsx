@@ -60,6 +60,20 @@ const JOB_STATUS_LABELS: Record<string, string> = {
   CANCELLED: "Cancelled",
 };
 
+function parseIntStrict(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return fallback;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function parseFiniteNumStrict(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
 function formatJobStatus(status: string): string {
   return JOB_STATUS_LABELS[status] ?? status;
 }
@@ -101,7 +115,10 @@ export function Phase5QuantLab({
   const [wfPurgeBars, setWfPurgeBars] = React.useState("2");
   const [wfEmbargoBars, setWfEmbargoBars] = React.useState("1");
   const [wfWarmupBars, setWfWarmupBars] = React.useState("5");
-  const [wfResult, setWfResult] = React.useState<WalkForwardRunResult | null>(null);
+  const [wfResultState, setWfResultState] = React.useState<{
+    scope: string;
+    data: WalkForwardRunResult;
+  } | null>(null);
 
   // Optimization state
   const [optMethod, setOptMethod] = React.useState<"GRID" | "RANDOM">("GRID");
@@ -111,25 +128,55 @@ export function Phase5QuantLab({
   const [optAxisStep, setOptAxisStep] = React.useState("2");
   const [optMaxTrials, setOptMaxTrials] = React.useState("25");
   const [optSeed, setOptSeed] = React.useState("42");
-  const [optResult, setOptResult] = React.useState<OptimizationRunResult | null>(null);
+  const [optResultState, setOptResultState] = React.useState<{
+    scope: string;
+    data: OptimizationRunResult;
+  } | null>(null);
 
   // Robustness state
   const [mcSimulations, setMcSimulations] = React.useState("500");
   const [mcSeed, setMcSeed] = React.useState("42");
-  const [mcResult, setMcResult] = React.useState<RobustnessResultPayload | null>(null);
-  const [bootResult, setBootResult] = React.useState<RobustnessResultPayload | null>(null);
+  const [mcResultState, setMcResultState] = React.useState<{
+    scope: string;
+    data: RobustnessResultPayload;
+  } | null>(null);
+  const [bootResultState, setBootResultState] = React.useState<{
+    scope: string;
+    data: RobustnessResultPayload;
+  } | null>(null);
   const [sensParam, setSensParam] = React.useState("");
   const [sensValues, setSensValues] = React.useState("2,3,4,5,6");
-  const [sensResult, setSensResult] = React.useState<RobustnessResultPayload | null>(null);
-  const [overfitResult, setOverfitResult] = React.useState<RobustnessResultPayload | null>(null);
+  const [sensResultState, setSensResultState] = React.useState<{
+    scope: string;
+    data: RobustnessResultPayload;
+  } | null>(null);
+  const [overfitResultState, setOverfitResultState] = React.useState<{
+    scope: string;
+    data: RobustnessResultPayload;
+  } | null>(null);
 
   // Portfolio & Execution & Multi-Criteria state
   const [portMethod, setPortMethod] = React.useState<
     "EQUAL_WEIGHT" | "INVERSE_VOLATILITY" | "MIN_VARIANCE" | "RISK_PARITY" | "MAX_SHARPE"
   >("RISK_PARITY");
   const [portResult, setPortResult] = React.useState<PortfolioAnalysisResult | null>(null);
-  const [execResult, setExecResult] = React.useState<ResearchExperimentItem | null>(null);
+  const [execResultState, setExecResultState] = React.useState<{
+    scope: string;
+    data: ResearchExperimentItem;
+  } | null>(null);
   const [multiCompResult, setMultiCompResult] = React.useState<MultiComparisonResult | null>(null);
+
+  const datasetScopeKey = `${selectedDatasetId}::${selectedStrategyId}`;
+  const runScopeKey = selectedRun?.id ?? "";
+  const overfitScopeKey = `${runScopeKey}::${datasetScopeKey}`;
+
+  const wfResult = wfResultState?.scope === datasetScopeKey ? wfResultState.data : null;
+  const optResult = optResultState?.scope === datasetScopeKey ? optResultState.data : null;
+  const sensResult = sensResultState?.scope === datasetScopeKey ? sensResultState.data : null;
+  const execResult = execResultState?.scope === datasetScopeKey ? execResultState.data : null;
+  const mcResult = mcResultState?.scope === runScopeKey ? mcResultState.data : null;
+  const bootResult = bootResultState?.scope === runScopeKey ? bootResultState.data : null;
+  const overfitResult = overfitResultState?.scope === overfitScopeKey ? overfitResultState.data : null;
 
   const activeStrategy = strategies.find((s) => s.strategy_id === selectedStrategyId) ?? null;
   const defaultNumericParam =
@@ -180,19 +227,19 @@ export function Phase5QuantLab({
       dataset_id: selectedDatasetId,
       strategy_id: selectedStrategyId,
       window_mode: wfMode,
-      train_bars: Number.parseInt(wfTrainBars, 10) || 30,
-      val_bars: Number.parseInt(wfValBars, 10) || 15,
-      test_bars: Number.parseInt(wfTestBars, 10) || 15,
-      step_bars: Number.parseInt(wfStepBars, 10) || 15,
-      purge_bars: Number.parseInt(wfPurgeBars, 10) || 0,
-      embargo_bars: Number.parseInt(wfEmbargoBars, 10) || 0,
-      warmup_bars: Number.parseInt(wfWarmupBars, 10) || 0,
+      train_bars: parseIntStrict(wfTrainBars, 30),
+      val_bars: parseIntStrict(wfValBars, 15),
+      test_bars: parseIntStrict(wfTestBars, 15),
+      step_bars: parseIntStrict(wfStepBars, 15),
+      purge_bars: parseIntStrict(wfPurgeBars, 0),
+      embargo_bars: parseIntStrict(wfEmbargoBars, 0),
+      warmup_bars: parseIntStrict(wfWarmupBars, 0),
       base_params: parsedParams(),
       gap_policy: gapPolicy,
       execution_mode: executionMode,
     });
     if (res.ok && res.payload?.data) {
-      setWfResult(res.payload.data);
+      setWfResultState({ scope: datasetScopeKey, data: res.payload.data });
       const st = res.payload.data.experiment.status;
       setLabMessage(
         st === "PENDING" || st === "RUNNING"
@@ -211,6 +258,19 @@ export function Phase5QuantLab({
       setLabError("Select a historical dataset and strategy first.");
       return;
     }
+    const minVal = parseFiniteNumStrict(optAxisMin);
+    const maxVal = parseFiniteNumStrict(optAxisMax);
+    const stepVal = parseFiniteNumStrict(optAxisStep);
+    const seedVal = parseIntStrict(optSeed, 42);
+    const maxTrialsVal = parseIntStrict(optMaxTrials, 25);
+    if (minVal === null || maxVal === null || stepVal === null || stepVal <= 0) {
+      setLabError("Optimization axis min, max, and step must be valid finite numbers (step > 0).");
+      return;
+    }
+    if (seedVal < 0) {
+      setLabError("Random seed must be non-negative (>= 0).");
+      return;
+    }
     setBusy(true);
     setLabError(null);
     setLabMessage(null);
@@ -221,20 +281,20 @@ export function Phase5QuantLab({
       axes: [
         {
           name: effectiveOptAxis,
-          min_value: Number(optAxisMin),
-          max_value: Number(optAxisMax),
-          step: Number(optAxisStep),
+          min_value: minVal,
+          max_value: maxVal,
+          step: stepVal,
         },
       ],
       fixed_params: parsedParams(),
       search_method: optMethod,
-      max_trials: Number.parseInt(optMaxTrials, 10) || 25,
-      random_seed: Number.parseInt(optSeed, 10) || 42,
+      max_trials: maxTrialsVal,
+      random_seed: seedVal,
       gap_policy: gapPolicy,
       execution_mode: executionMode,
     });
     if (res.ok && res.payload?.data) {
-      setOptResult(res.payload.data);
+      setOptResultState({ scope: datasetScopeKey, data: res.payload.data });
       const st = res.payload.data.experiment.status;
       setLabMessage(
         st === "PENDING" || st === "RUNNING"
@@ -253,17 +313,23 @@ export function Phase5QuantLab({
       setLabError("Select a backtest run in Section 5 first.");
       return;
     }
+    const simsVal = parseIntStrict(mcSimulations, 500);
+    const seedVal = parseIntStrict(mcSeed, 42);
+    if (seedVal < 0) {
+      setLabError("Monte Carlo random seed must be non-negative (>= 0).");
+      return;
+    }
     setBusy(true);
     setLabError(null);
     const res = await runMonteCarloAnalysis({
       name: `MC-${selectedRun.strategy_id}`,
       backtest_run_id: selectedRun.id,
-      simulations: Number.parseInt(mcSimulations, 10) || 500,
-      random_seed: Number.parseInt(mcSeed, 10) || 42,
+      simulations: simsVal,
+      random_seed: seedVal,
       resample_mode: "BOTH",
     });
     if (res.ok && res.payload?.data) {
-      setMcResult(res.payload.data);
+      setMcResultState({ scope: runScopeKey, data: res.payload.data });
       setLabMessage("Monte Carlo resampling finished.");
       await refreshExperiments();
     } else {
@@ -277,6 +343,11 @@ export function Phase5QuantLab({
       setLabError("Select a backtest run in Section 5 first.");
       return;
     }
+    const seedVal = parseIntStrict(mcSeed, 42);
+    if (seedVal < 0) {
+      setLabError("Bootstrap random seed must be non-negative (>= 0).");
+      return;
+    }
     setBusy(true);
     setLabError(null);
     const res = await runBootstrapAnalysis({
@@ -284,10 +355,10 @@ export function Phase5QuantLab({
       backtest_run_id: selectedRun.id,
       resamples: 1000,
       confidence_level: "0.95",
-      random_seed: Number.parseInt(mcSeed, 10) || 42,
+      random_seed: seedVal,
     });
     if (res.ok && res.payload?.data) {
-      setBootResult(res.payload.data);
+      setBootResultState({ scope: runScopeKey, data: res.payload.data });
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Bootstrap failed.");
@@ -317,7 +388,7 @@ export function Phase5QuantLab({
       gap_policy: gapPolicy,
     });
     if (res.ok && res.payload?.data) {
-      setSensResult(res.payload.data);
+      setSensResultState({ scope: datasetScopeKey, data: res.payload.data });
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Sensitivity analysis failed.");
@@ -340,7 +411,7 @@ export function Phase5QuantLab({
       num_trials_tested: optResult?.trials.length ?? 1,
     });
     if (res.ok && res.payload?.data) {
-      setOverfitResult(res.payload.data);
+      setOverfitResultState({ scope: overfitScopeKey, data: res.payload.data });
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Overfitting analysis failed.");
@@ -385,7 +456,7 @@ export function Phase5QuantLab({
       gap_policy: gapPolicy,
     });
     if (res.ok && res.payload?.data) {
-      setExecResult(res.payload.data);
+      setExecResultState({ scope: datasetScopeKey, data: res.payload.data });
       await refreshExperiments();
     } else {
       setLabError(res.payload?.error?.message ?? res.networkError ?? "Execution sensitivity failed.");

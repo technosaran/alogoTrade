@@ -23,8 +23,8 @@ from backend.monitoring.audit import AuditService
 from backend.research.context_loader import (
     OBJECTIVE_METRICS,
     ResearchConcurrencyGuard,
+    candidate_rank_key,
     canonical_params_hash,
-    extract_objective_score,
     load_simulation_context,
     serialize_json_value,
     serialize_metrics,
@@ -190,6 +190,8 @@ class WalkForwardService:
             raise DomainValidationError("execution_mode must be 'SYNC' or 'ASYNC'.")
         if warmup_bars < 0:
             raise DomainValidationError("warmup_bars must be non-negative.")
+        if random_seed is not None and random_seed < 0:
+            raise DomainValidationError("random_seed must be non-negative (>= 0).")
         clean_obj = selection_objective.strip().upper()
         if clean_obj not in OBJECTIVE_METRICS:
             raise DomainValidationError(f"Unsupported selection_objective '{selection_objective}'.")
@@ -368,8 +370,8 @@ class WalkForwardService:
             cancelled = False
             windows_persisted = 0
 
-            with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
-                try:
+            try:
+                with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
                     started = transition_pending_to_running(
                         factory=factory,
                         fallback_session=session,
@@ -388,8 +390,9 @@ class WalkForwardService:
                             break
 
                         best_cand = candidates[0]
-                        best_val_score: Decimal | None = None
-                        best_train_score: Decimal | None = None
+                        best_rank_key: (
+                            tuple[int, Decimal, int, Decimal, Decimal, Decimal] | None
+                        ) = None
                         best_train_metrics: dict[str, object] = {}
                         best_val_metrics: dict[str, object] = {}
 
@@ -440,41 +443,16 @@ class WalkForwardService:
                                 dataset_status=ctx.dataset_status,
                                 eval_start_bar_index=sl.val_start - val_ctx_start,
                             )
-                            val_score = extract_objective_score(val_sim.metrics, clean_obj)
-                            train_score = extract_objective_score(train_sim.metrics, clean_obj)
-                            eff_val = (
-                                val_score
-                                if val_score is not None
-                                else extract_objective_score(val_sim.metrics, "NET_RETURN_PCT")
+                            cand_rank = candidate_rank_key(
+                                val_sim.metrics, train_sim.metrics, clean_obj
                             )
-                            eff_train = (
-                                train_score
-                                if train_score is not None
-                                else extract_objective_score(train_sim.metrics, "NET_RETURN_PCT")
-                            )
-                            better = False
-                            if best_val_score is None and eff_val is not None:
-                                better = True
-                            elif (
-                                eff_val is not None
-                                and best_val_score is not None
-                                and (
-                                    eff_val > best_val_score
-                                    or (
-                                        eff_val == best_val_score
-                                        and eff_train is not None
-                                        and (
-                                            best_train_score is None or eff_train > best_train_score
-                                        )
-                                    )
-                                )
+                            if (
+                                best_rank_key is None
+                                or cand_rank > best_rank_key
+                                or not best_val_metrics
                             ):
-                                better = True
-
-                            if better or not best_val_metrics:
                                 best_cand = cand
-                                best_val_score = eff_val
-                                best_train_score = eff_train
+                                best_rank_key = cand_rank
                                 best_train_metrics = serialize_metrics(train_sim.metrics)
                                 best_val_metrics = serialize_metrics(val_sim.metrics)
 
@@ -657,12 +635,13 @@ class WalkForwardService:
                     )
                     positive_oos_windows = sum(1 for r in oos_returns if r > ZERO)
                     unique_param_sets = len(set(chosen_hashes))
+                    denom_windows = len(chosen_hashes)
                     param_stability_ratio = (
                         round_money(
-                            Decimal("1") - (Decimal(unique_param_sets - 1) / Decimal(len(slices)))
+                            Decimal("1") - (Decimal(unique_param_sets - 1) / Decimal(denom_windows))
                         )
-                        if len(slices) > 1
-                        else Decimal("1.00")
+                        if denom_windows > 1
+                        else (Decimal("1.00") if denom_windows == 1 else ZERO)
                     )
 
                     with open_job_session(factory, session) as fin_sess:
@@ -716,17 +695,17 @@ class WalkForwardService:
                                 },
                                 occurred_at=datetime.now(UTC),
                             )
-                except BaseException as exc:
-                    mark_experiment_failed(
-                        factory=factory,
-                        fallback_session=session,
-                        experiment_id=exp_id,
-                        error=exc,
-                        request_id=request_id,
-                        audit_service=self._audit,
-                    )
-                    if clean_exec_mode == "SYNC":
-                        raise
+            except BaseException as exc:
+                mark_experiment_failed(
+                    factory=factory,
+                    fallback_session=session,
+                    experiment_id=exp_id,
+                    error=exc,
+                    request_id=request_id,
+                    audit_service=self._audit,
+                )
+                if clean_exec_mode == "SYNC":
+                    raise
 
         if clean_exec_mode == "ASYNC":
             if factory is None:

@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from backend.backtesting.engine import BacktestingEngine, BacktestRiskConfig, CorporateActionSpec
 from backend.backtesting.metrics import compute_periods_per_year
 from backend.core.config import Settings, get_settings
-from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
+from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, format_decimal, round_money
 from backend.monitoring.audit import AuditService
 from backend.research.context_loader import (
@@ -60,7 +60,11 @@ def _compute_path_drawdowns_and_ruin(
     initial_col = np.full((paths.shape[0], 1), initial_capital, dtype=float)
     full_paths = np.concatenate([initial_col, paths], axis=1)
     running_peaks = np.maximum.accumulate(full_paths, axis=1)
-    drawdowns = np.where(running_peaks > 0.0, (running_peaks - full_paths) / running_peaks, 1.0)
+    drawdowns = np.where(
+        running_peaks > 0.0,
+        np.clip((running_peaks - full_paths) / running_peaks, 0.0, 1.0),
+        1.0,
+    )
     max_dd_pct = np.max(drawdowns, axis=1) * 100.0
     terminal_ret_pct = ((full_paths[:, -1] - initial_capital) / initial_capital) * 100.0
     ruined = np.any(full_paths <= ruin_equity_floor, axis=1)
@@ -223,6 +227,16 @@ def _compute_deflated_sharpe_ratio(
         "observed_sharpe_non_annualized": format_decimal(round_money(Decimal(str(sr_non_ann)))),
         "observed_sharpe_annualized": format_decimal(round_money(Decimal(str(sr_ann)))),
         "expected_max_null_sharpe": format_decimal(round_money(Decimal(str(expected_max_sr)))),
+        "expected_max_null_sharpe_non_annualized": format_decimal(
+            round_money(Decimal(str(expected_max_sr)))
+        ),
+        "expected_max_null_sharpe_annualized": format_decimal(
+            round_money(Decimal(str(expected_max_sr * math.sqrt(periods_per_year))))
+        ),
+        "dsr_unit_note": (
+            "z_dsr compares non-annualized observed Sharpe against non-annualized expected max "
+            "null Sharpe; annualized equivalents are provided separately for clarity."
+        ),
         "sample_skewness": format_decimal(round_money(Decimal(str(skew)))),
         "sample_kurtosis": format_decimal(round_money(Decimal(str(kurt)))),
         "periods_per_year": periods_per_year,
@@ -306,8 +320,10 @@ def _compute_cscv_pbo(
         }
 
     if num_partitions is not None:
-        if num_partitions < 4 or num_partitions % 2 != 0:
-            raise DomainValidationError("cscv_partitions must be an even integer >= 4.")
+        if num_partitions < 4 or num_partitions > 12 or num_partitions % 2 != 0:
+            raise DomainValidationError(
+                "cscv_partitions must be an even integer in [4, 12] to bound combinatorics."
+            )
         if n_obs // num_partitions < 4:
             return {
                 "status": "Unavailable",
@@ -553,6 +569,8 @@ class RobustnessAnalysisService:
             raise DomainValidationError("block_size must be in [1, 60].")
         if ruin_drawdown_threshold_pct <= ZERO or ruin_drawdown_threshold_pct >= Decimal("100"):
             raise DomainValidationError("ruin_drawdown_threshold_pct must be in (0, 100).")
+        if random_seed < 0:
+            raise DomainValidationError("random_seed must be non-negative (>= 0).")
         clean_mode = resample_mode.strip().upper()
         if clean_mode not in {"TRADES", "RETURNS", "BOTH"}:
             raise DomainValidationError("resample_mode must be 'TRADES', 'RETURNS', or 'BOTH'.")
@@ -564,11 +582,20 @@ class RobustnessAnalysisService:
                 )
             ).scalar_one_or_none()
             if existing is not None:
+                if existing.experiment_type != "ROBUSTNESS":
+                    raise ConflictError(
+                        f"idempotency_key '{idempotency_key}' belongs to a "
+                        f"'{existing.experiment_type}' experiment, not 'ROBUSTNESS'."
+                    )
                 res = session.execute(
                     select(RobustnessResultModel).where(
                         RobustnessResultModel.experiment_id == existing.id
                     )
-                ).scalar_one()
+                ).scalar_one_or_none()
+                if res is None:
+                    raise ConflictError(
+                        f"idempotency_key '{idempotency_key}' points to incomplete robustness run."
+                    )
                 return existing, res
 
         loaded_run: BacktestRunModel | None = None
@@ -595,6 +622,48 @@ class RobustnessAnalysisService:
         rng = np.random.default_rng(random_seed)
         warnings: list[str] = []
 
+        with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
+            return self._execute_monte_carlo_locked(
+                session,
+                name=name,
+                loaded_run=loaded_run,
+                pnls=pnls,
+                rets=rets,
+                cap_dec=cap_dec,
+                cap_f=cap_f,
+                ruin_floor=ruin_floor,
+                simulations=simulations,
+                random_seed=random_seed,
+                ruin_drawdown_threshold_pct=ruin_drawdown_threshold_pct,
+                clean_mode=clean_mode,
+                block_size=block_size,
+                rng=rng,
+                warnings=warnings,
+                idempotency_key=idempotency_key,
+                request_id=request_id,
+            )
+
+    def _execute_monte_carlo_locked(
+        self,
+        session: Session,
+        *,
+        name: str,
+        loaded_run: BacktestRunModel | None,
+        pnls: list[float],
+        rets: list[float],
+        cap_dec: Decimal,
+        cap_f: float,
+        ruin_floor: float,
+        simulations: int,
+        random_seed: int,
+        ruin_drawdown_threshold_pct: Decimal,
+        clean_mode: str,
+        block_size: int,
+        rng: np.random.Generator,
+        warnings: list[str],
+        idempotency_key: str | None,
+        request_id: str,
+    ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
         trade_res: dict[str, object]
         if clean_mode in {"TRADES", "BOTH"}:
             if len(pnls) < MIN_MONTE_CARLO_TRADES:
@@ -812,6 +881,8 @@ class RobustnessAnalysisService:
         request_id: str = "bootstrap",
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
         """Compute percentile bootstrap confidence intervals with dependence diagnostics."""
+        if random_seed < 0:
+            raise DomainValidationError("random_seed must be non-negative (>= 0).")
         if resamples < 100 or resamples > 10_000:
             raise DomainValidationError("resamples must be in [100, 10000].")
         if block_size < 1 or block_size > 60:
@@ -942,7 +1013,7 @@ class RobustnessAnalysisService:
                 ),
             }
             if np.all(valid_mask):
-                periods_per_year = 252.0
+                periods_per_year: float | None = 252.0
                 rf_annual = 0.0
                 if loaded_run is not None:
                     rf_annual = float(loaded_run.risk_free_rate)
@@ -950,31 +1021,39 @@ class RobustnessAnalysisService:
                         loaded_run.timeframe,
                         session_minutes_per_day=loaded_run.session_minutes_per_day,
                     )
-                    if ppy_pair is not None:
-                        periods_per_year = float(ppy_pair[0])
-                rf_period = ((1.0 + rf_annual) ** (1.0 / periods_per_year)) - 1.0
-                ann_sharpes = ((means_r - rf_period) / stds_r) * math.sqrt(periods_per_year)
-                pt_std = float(np.std(arr_r, ddof=1))
-                if pt_std > 1e-12:
-                    pt_sr = ((float(np.mean(arr_r)) - rf_period) / pt_std) * math.sqrt(
-                        periods_per_year
-                    )
+                    periods_per_year = float(ppy_pair[0]) if ppy_pair is not None else None
+                if periods_per_year is None:
                     intervals["annualized_sharpe"] = {
-                        "status": "COMPUTED",
-                        "sample_size": len(rets),
-                        "point_estimate": format_decimal(round_money(Decimal(str(pt_sr)))),
-                        "ci_low": format_decimal(
-                            round_money(Decimal(str(float(np.percentile(ann_sharpes, lo_q)))))
-                        ),
-                        "ci_high": format_decimal(
-                            round_money(Decimal(str(float(np.percentile(ann_sharpes, hi_q)))))
+                        "status": "Unavailable",
+                        "reason": (
+                            f"Annualization frequency unverified for timeframe "
+                            f"'{loaded_run.timeframe if loaded_run else ''}'."
                         ),
                     }
                 else:
-                    intervals["annualized_sharpe"] = {
-                        "status": "Unavailable",
-                        "reason": "Near-zero sample variance in original return series.",
-                    }
+                    rf_period = ((1.0 + rf_annual) ** (1.0 / periods_per_year)) - 1.0
+                    ann_sharpes = ((means_r - rf_period) / stds_r) * math.sqrt(periods_per_year)
+                    pt_std = float(np.std(arr_r, ddof=1))
+                    if pt_std > 1e-12:
+                        pt_sr = ((float(np.mean(arr_r)) - rf_period) / pt_std) * math.sqrt(
+                            periods_per_year
+                        )
+                        intervals["annualized_sharpe"] = {
+                            "status": "COMPUTED",
+                            "sample_size": len(rets),
+                            "point_estimate": format_decimal(round_money(Decimal(str(pt_sr)))),
+                            "ci_low": format_decimal(
+                                round_money(Decimal(str(float(np.percentile(ann_sharpes, lo_q)))))
+                            ),
+                            "ci_high": format_decimal(
+                                round_money(Decimal(str(float(np.percentile(ann_sharpes, hi_q)))))
+                            ),
+                        }
+                    else:
+                        intervals["annualized_sharpe"] = {
+                            "status": "Unavailable",
+                            "reason": "Near-zero sample variance in original return series.",
+                        }
             else:
                 intervals["annualized_sharpe"] = {
                     "status": "Unavailable",
@@ -1013,7 +1092,11 @@ class RobustnessAnalysisService:
             name=name.strip(),
             status="COMPLETED",
             strategy_id=loaded_run.strategy_id if loaded_run else None,
+            strategy_version=loaded_run.strategy_version if loaded_run else None,
             dataset_id=loaded_run.dataset_id if loaded_run else None,
+            dataset_version=loaded_run.dataset_version if loaded_run else None,
+            dataset_checksum_sha256=loaded_run.dataset_checksum_sha256 if loaded_run else None,
+            timeframe=loaded_run.timeframe if loaded_run else None,
             random_seed=random_seed,
             config_json={"analysis_type": "BOOTSTRAP"},
             assumptions_json=assumptions,
@@ -1262,7 +1345,7 @@ class RobustnessAnalysisService:
         warnings: list[str] = []
 
         trials_sharpes: list[float] = []
-        periods_per_year = 252.0
+        periods_per_year: float | None = 252.0
         annualization_basis = "daily_equivalent_default"
         pbo_matrix: np.ndarray | None = None
         pbo_skip_reason: str | None = None
@@ -1271,6 +1354,8 @@ class RobustnessAnalysisService:
                 raise DomainValidationError(
                     "trial_return_matrix must contain at least 2 trial rows."
                 )
+            if len(trial_return_matrix) > 200:
+                raise DomainValidationError("trial_return_matrix exceeds maximum 200 trials limit.")
             row_lens = {len(row) for row in trial_return_matrix}
             if len(row_lens) != 1:
                 raise DomainValidationError(
@@ -1280,6 +1365,10 @@ class RobustnessAnalysisService:
                 [[float(v) for v in row] for row in trial_return_matrix],
                 dtype=float,
             )
+            if int(pbo_matrix.size) > 25_000:
+                raise DomainValidationError(
+                    f"trial_return_matrix size ({int(pbo_matrix.size)}) exceeds 25000 cap."
+                )
             effective_trials = max(effective_trials, int(pbo_matrix.shape[0]))
         if source_experiment_id is not None:
             src_exp = session.get(ResearchExperimentModel, source_experiment_id)
@@ -1408,11 +1497,26 @@ class RobustnessAnalysisService:
                             pbo_skip_reason = f"CSCV IS trial matrix unavailable: {exc}"
 
         loaded_run: BacktestRunModel | None = None
+        src_strategy_ver: str | None = None
+        src_dataset_ver: int | None = None
+        src_dataset_checksum: str | None = None
+        src_timeframe: str | None = None
+        if source_experiment_id is not None:
+            src_exp_meta = session.get(ResearchExperimentModel, source_experiment_id)
+            if src_exp_meta is not None:
+                src_strategy_ver = src_exp_meta.strategy_version
+                src_dataset_ver = src_exp_meta.dataset_version
+                src_dataset_checksum = src_exp_meta.dataset_checksum_sha256
+                src_timeframe = src_exp_meta.timeframe
         if backtest_run_id is not None:
             loaded_run, _, bar_rets = self._load_backtest_series(session, backtest_run_id)
             returns_arr = np.asarray(bar_rets, dtype=float)
             src_strategy = src_strategy or loaded_run.strategy_id
+            src_strategy_ver = src_strategy_ver or loaded_run.strategy_version
             src_dataset = src_dataset or loaded_run.dataset_id
+            src_dataset_ver = src_dataset_ver or loaded_run.dataset_version
+            src_dataset_checksum = src_dataset_checksum or loaded_run.dataset_checksum_sha256
+            src_timeframe = src_timeframe or loaded_run.timeframe
             ppy_pair = compute_periods_per_year(
                 loaded_run.timeframe,
                 session_minutes_per_day=loaded_run.session_minutes_per_day,
@@ -1422,6 +1526,9 @@ class RobustnessAnalysisService:
                 annualization_basis = (
                     f"run_{loaded_run.timeframe}_session_{loaded_run.session_minutes_per_day}m"
                 )
+            else:
+                periods_per_year = None
+                annualization_basis = "UNAVAILABLE"
 
         decay_pct: str = "Unavailable"
         overfitting_risk_flag = False
@@ -1442,12 +1549,23 @@ class RobustnessAnalysisService:
                     f"further out-of-sample ({format_decimal(round_money(oos_ret))}%)."
                 )
 
-        dsr_report = _compute_deflated_sharpe_ratio(
-            returns_arr,
-            num_trials=effective_trials,
-            periods_per_year=periods_per_year,
-            trial_sharpe_ratios_ann=trials_sharpes or None,
-        )
+        if periods_per_year is None:
+            dsr_report: dict[str, object] = {
+                "status": "Unavailable",
+                "reason": (
+                    f"Annualization frequency unverified for timeframe '{src_timeframe or ''}'."
+                ),
+                "deflated_sharpe_ratio": "Unavailable",
+                "observed_sharpe_annualized": "Unavailable",
+                "expected_max_null_sharpe": "Unavailable",
+            }
+        else:
+            dsr_report = _compute_deflated_sharpe_ratio(
+                returns_arr,
+                num_trials=effective_trials,
+                periods_per_year=periods_per_year,
+                trial_sharpe_ratios_ann=trials_sharpes or None,
+            )
         if dsr_report.get("status") == "Unavailable":
             warnings.append(str(dsr_report.get("reason", "DSR unavailable.")))
 
@@ -1537,7 +1655,11 @@ class RobustnessAnalysisService:
             name=name.strip(),
             status="COMPLETED",
             strategy_id=src_strategy,
+            strategy_version=src_strategy_ver,
             dataset_id=src_dataset,
+            dataset_version=src_dataset_ver,
+            dataset_checksum_sha256=src_dataset_checksum,
+            timeframe=src_timeframe,
             config_json={
                 "analysis_type": "OVERFITTING",
                 "source_experiment_id": str(source_experiment_id) if source_experiment_id else None,

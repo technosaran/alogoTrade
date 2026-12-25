@@ -43,13 +43,13 @@ This runbook documents the verified, zero-cost, local-first operating procedures
    docker exec pqts-postgres psql -U quant_user -d quant_trading -tAc "SHOW TIMEZONE;"
    # Must return: UTC
    ```
-3. Verify DB connectivity and apply all Alembic migrations (`0001` through `0015_phase55_4_1_meta_guard`):
+3. Verify DB connectivity and apply all Alembic migrations (`0001` through `0016_phase55_5_complete_audit`):
    ```powershell
    .\.venv\Scripts\python.exe scripts\check_db.py
    .\.venv\Scripts\python.exe -m alembic upgrade head
    .\.venv\Scripts\python.exe -m alembic current
    ```
-4. **Hardened Least-Privilege Runtime Role (`NOSUPERUSER`, non-table-owner):** `infrastructure/database/init.sql` pre-creates `quant_app_role`, and Alembic migration `0015` installs `grant_quant_runtime_privileges(target_role)` so a non-owner runtime role cannot `ALTER TABLE ... DISABLE TRIGGER`, `DROP TRIGGER`, `TRUNCATE`, or `UPDATE`/`DELETE` append-only audit/ledger tables. Provision and verify the runtime role directly:
+4. **Hardened Least-Privilege Runtime Role (`NOSUPERUSER`, non-table-owner):** `infrastructure/database/init.sql` pre-creates `quant_app_role` and revokes `TEMP` on the database from `PUBLIC`; Alembic migration `0016` installs `governance_internal.tx_audit_marks` (`SECURITY DEFINER SET search_path = pg_catalog` audit-mark verification removing GUC spoofing risks), locks down `SET search_path = pg_catalog` on all ledger/audit/governance PL/pgSQL functions, enforces `validation_runs` `PENDING` initialization and snapshot status transitions, and updates `public.grant_quant_runtime_privileges(target_role)` so a non-owner runtime role cannot `ALTER TABLE ... DISABLE TRIGGER`, `DROP TRIGGER`, `CREATE TEMP TABLE`, `TRUNCATE`, or `UPDATE`/`DELETE` append-only audit/ledger tables. Provision and verify the runtime role directly:
    ```powershell
    $env:APP_DB_PASSWORD = "<strong_min_12char_app_password>"
    .\.venv\Scripts\python.exe scripts\provision_app_role.py --app-user quant_app

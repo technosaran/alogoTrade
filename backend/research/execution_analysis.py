@@ -118,32 +118,42 @@ class ExecutionAnalysisService:
 
         scenarios: list[dict[str, object]] = []
         gross_baseline_ret: Decimal | None = None
+        baseline_by_delay: dict[int, Decimal | None] = {}
 
         with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
-            # Compute explicit zero-friction reference to isolate total cost drag cleanly
+            # Compute explicit zero-friction reference per execution_delay_bars so friction cost
+            # drag never silently conflates signal-timing delay return shifts with cost drag.
             zero_cost_fee = _scale_fee_schedule(ctx.fee_schedule, ZERO)
-            baseline_sim = self._engine.simulate_in_memory(
-                spec=ctx.spec,
-                timeframe=ctx.dataset.timeframe,
-                bars=ctx.bars,
-                fee_schedule=zero_cost_fee,
-                session_minutes=ctx.session_minutes,
-                strategy_id=strategy_id,
-                strategy_params=strat.params,
-                initial_capital=initial_capital,
-                slippage_bps=ZERO,
-                volume_impact_bps=ZERO,
-                spread_bps=ZERO,
-                execution_delay_bars=0,
-                max_participation_rate=max_participation_rate,
-                risk_config=risk_config,
-                gap_policy=ctx.gap_policy,
-                corporate_actions=ctx.corporate_actions,
-                dataset_checksum_sha256=ctx.dataset.checksum_sha256,
-                dataset_status=ctx.dataset.status,
-            )
-            if baseline_sim.metrics.get("total_return_pct") is not None:
-                gross_baseline_ret = Decimal(str(baseline_sim.metrics["total_return_pct"]))
+            for delay_bars in sorted(set(execution_delay_bars_grid)):
+                b_sim = self._engine.simulate_in_memory(
+                    spec=ctx.spec,
+                    timeframe=ctx.dataset.timeframe,
+                    bars=ctx.bars,
+                    fee_schedule=zero_cost_fee,
+                    session_minutes=ctx.session_minutes,
+                    strategy_id=strategy_id,
+                    strategy_params=strat.params,
+                    initial_capital=initial_capital,
+                    slippage_bps=ZERO,
+                    volume_impact_bps=ZERO,
+                    spread_bps=ZERO,
+                    execution_delay_bars=delay_bars,
+                    max_participation_rate=max_participation_rate,
+                    risk_config=risk_config,
+                    gap_policy=ctx.gap_policy,
+                    corporate_actions=ctx.corporate_actions,
+                    dataset_checksum_sha256=ctx.dataset.checksum_sha256,
+                    dataset_status=ctx.dataset.status,
+                )
+                b_ret_raw = b_sim.metrics.get("total_return_pct")
+                baseline_by_delay[delay_bars] = (
+                    Decimal(str(b_ret_raw)) if b_ret_raw is not None else None
+                )
+            if 0 in baseline_by_delay:
+                gross_baseline_ret = baseline_by_delay[0]
+            else:
+                first_delay = min(baseline_by_delay)
+                gross_baseline_ret = baseline_by_delay[first_delay]
 
             combos = itertools.product(
                 slippage_bps_grid,
@@ -175,10 +185,18 @@ class ExecutionAnalysisService:
                     dataset_status=ctx.dataset.status,
                 )
                 net_ret_raw = sim.metrics.get("total_return_pct")
+                delay_ref_ret = baseline_by_delay.get(delay_bars)
                 cost_drag = (
-                    round_money(gross_baseline_ret - Decimal(str(net_ret_raw)))
-                    if gross_baseline_ret is not None and net_ret_raw is not None
+                    round_money(delay_ref_ret - Decimal(str(net_ret_raw)))
+                    if delay_ref_ret is not None and net_ret_raw is not None
                     else None
+                )
+                delay_impact = (
+                    round_money(gross_baseline_ret - delay_ref_ret)
+                    if gross_baseline_ret is not None
+                    and delay_ref_ret is not None
+                    and delay_bars != 0
+                    else ZERO
                 )
                 scenarios.append(
                     {
@@ -201,6 +219,7 @@ class ExecutionAnalysisService:
                             "estimated_return_drag_pct": format_decimal(cost_drag)
                             if cost_drag is not None
                             else "Unavailable",
+                            "execution_delay_return_shift_pct": format_decimal(delay_impact),
                         },
                         "simulated_performance": {
                             "final_equity": format_decimal(sim.final_equity),
@@ -261,7 +280,9 @@ class ExecutionAnalysisService:
             summary_json=summary,
             warnings_json=[
                 "Execution cost sensitivity figures are simulated estimates under simplified "
-                "bar-level slippage, spread, and volume-participation models."
+                "bar-level slippage, spread, and volume-participation models.",
+                "OHLCV bar-level simulation does not capture Level-2 queue priority, sub-bar "
+                "market microstructure, or real broker fill latency.",
             ],
             progress_completed=len(scenarios),
             progress_total=len(scenarios),

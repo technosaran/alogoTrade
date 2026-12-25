@@ -167,6 +167,8 @@ class PaperTradingEngine:
         self,
         session: Session,
         paper_sess: PaperTradingSessionModel,
+        *,
+        allow_paused: bool = False,
     ) -> None:
         if paper_sess.strategy_version_id is None:
             return
@@ -183,12 +185,14 @@ class PaperTradingEngine:
                 PaperDeploymentSnapshotModel.paper_session_id == paper_sess.id
             )
         ).scalar_one_or_none()
+        allowed_promo = ("PAPER_ACTIVE", "PAPER_PAUSED") if allow_paused else ("PAPER_ACTIVE",)
+        allowed_snap = ("ACTIVE", "PAUSED") if allow_paused else ("ACTIVE",)
         if (
             promo is None
             or snap is None
-            or promo.current_state != "PAPER_ACTIVE"
+            or promo.current_state not in allowed_promo
             or promo.approval_decision != "APPROVED"
-            or snap.deployment_status != "ACTIVE"
+            or snap.deployment_status not in allowed_snap
         ):
             raise ConflictError(
                 "Governed paper session requires ACTIVE deployment snapshot and "
@@ -461,9 +465,15 @@ class PaperTradingEngine:
         *,
         reason: str = "Paused by operator",
         request_id: str = "system",
+        allow_governed_caller: bool = False,
     ) -> PaperTradingSessionModel:
         """Pause an active RUNNING paper trading session (halting execution)."""
         paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.strategy_version_id is not None and not allow_governed_caller:
+            raise ConflictError(
+                "Governed paper sessions must be paused via the "
+                "governance deployment lifecycle API."
+            )
         if paper_sess.status == PaperSessionStatus.PAUSED.value:
             return paper_sess
         if paper_sess.status != PaperSessionStatus.RUNNING.value:
@@ -504,11 +514,19 @@ class PaperTradingEngine:
         *,
         reason: str = "Resumed by operator",
         request_id: str = "system",
+        allow_governed_caller: bool = False,
     ) -> PaperTradingSessionModel:
         """Resume a PAUSED paper trading session."""
         self._assert_paper_runtime_safe()
         self._assert_active_risk_policy_clear(session)
         paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.strategy_version_id is not None:
+            if not allow_governed_caller:
+                raise ConflictError(
+                    "Governed paper sessions must be resumed via the "
+                    "governance deployment lifecycle API."
+                )
+            self._assert_governed_snapshot_integrity(session, paper_sess, allow_paused=True)
         if paper_sess.status == PaperSessionStatus.RUNNING.value:
             return paper_sess
         if paper_sess.status != PaperSessionStatus.PAUSED.value:
@@ -549,9 +567,14 @@ class PaperTradingEngine:
         cancel_open_orders: bool = False,
         reason: str = "Stopped by operator",
         request_id: str = "system",
+        allow_governed_caller: bool = False,
     ) -> PaperTradingSessionModel:
         """Stop a paper trading session cleanly and optionally cancel resting orders."""
         paper_sess = self._lock_session(session, paper_session_id)
+        if paper_sess.strategy_version_id is not None and not allow_governed_caller:
+            raise ConflictError(
+                "Governed paper sessions must be stopped via governance revoke/archive/revise."
+            )
         if paper_sess.status == PaperSessionStatus.STOPPED.value:
             return paper_sess
 

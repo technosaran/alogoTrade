@@ -94,12 +94,31 @@ def _json_dict(value: Mapping[str, object]) -> dict[str, object]:
     return dict(normalized) if isinstance(normalized, dict) else {}
 
 
-def _ensure_utc(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
+def _committed_paper_capital(
+    session: Session,
+    account_id: uuid.UUID,
+    *,
+    exclude_snapshot_id: uuid.UUID | None = None,
+) -> Decimal:
+    """Sum capital already committed by live READY/ACTIVE/PAUSED snapshots on an account."""
+    rows = list(
+        session.execute(
+            select(PaperDeploymentSnapshotModel).where(
+                PaperDeploymentSnapshotModel.account_id == account_id,
+                PaperDeploymentSnapshotModel.deployment_status.in_(
+                    ("APPROVED_READY", "ACTIVE", "PAUSED")
+                ),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    total = ZERO
+    for row in rows:
+        if exclude_snapshot_id is not None and row.id == exclude_snapshot_id:
+            continue
+        total += round_money(row.starting_paper_capital)
+    return round_money(total)
 
 
 class PromotionGovernanceService:
@@ -892,6 +911,7 @@ class PromotionGovernanceService:
                         cancel_open_orders=True,
                         reason=f"Approval revoked: {clean_reason}",
                         request_id=request_id,
+                        allow_governed_caller=True,
                     )
             if snap.deployment_status != "ARCHIVED":
                 snap.deployment_status = "ARCHIVED"
@@ -974,6 +994,21 @@ class PromotionGovernanceService:
         )
 
         if idempotency_key:
+            existing_promo_idem = session.execute(
+                select(StrategyPromotionModel).where(
+                    StrategyPromotionModel.idempotency_key == idempotency_key
+                )
+            ).scalar_one_or_none()
+            if existing_promo_idem is not None:
+                if (
+                    existing_promo_idem.id != promotion_id
+                    or existing_promo_idem.approval_decision != clean_decision
+                ):
+                    raise ConflictError(
+                        "idempotency_key replay with mismatched promotion or decision rejected."
+                    )
+                return existing_promo_idem, None
+
             existing_snap = session.execute(
                 select(PaperDeploymentSnapshotModel).where(
                     PaperDeploymentSnapshotModel.idempotency_key == idempotency_key
@@ -1019,6 +1054,8 @@ class PromotionGovernanceService:
             promo.approval_decision = "REJECTED"
             promo.approval_notes = approval_notes.strip() or None
             promo.rejection_reason = reason_txt[:500]
+            if idempotency_key:
+                promo.idempotency_key = idempotency_key
             self._record_transition(
                 session,
                 promo=promo,
@@ -1076,11 +1113,20 @@ class PromotionGovernanceService:
             .order_by(ValidationRunModel.validation_timestamp.desc())
             .limit(1)
         ).scalar_one_or_none()
-        max_val_hours = int(
-            str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+        max_val_hours = min(
+            max(
+                1,
+                int(
+                    str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+                ),
+            ),
+            720,
         )
         req_portfolio = bool(
             (promo.eligibility_policy_json or {}).get("require_portfolio_research", False)
+        )
+        req_cal_policy = bool(
+            (promo.eligibility_policy_json or {}).get("require_verified_calendar", True)
         )
         val_failures = verify_persisted_validation_evidence(
             latest_val,
@@ -1110,10 +1156,15 @@ class PromotionGovernanceService:
             raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
         if account.environment != ExecutionEnvironment.PAPER.value:
             raise DomainValidationError("Promotions may only deploy to PAPER portfolio accounts.")
-        if starting_paper_capital > account.cash_balance:
+        committed_capital = _committed_paper_capital(session, account.id)
+        available_for_deployment = round_money(
+            account.cash_balance - account.reserved_cash - committed_capital
+        )
+        if starting_paper_capital > available_for_deployment:
             raise DomainValidationError(
-                f"starting_paper_capital ({starting_paper_capital}) exceeds PAPER account "
-                f"cash balance ({account.cash_balance})."
+                f"starting_paper_capital ({starting_paper_capital}) exceeds unallocated PAPER "
+                f"account cash ({available_for_deployment}; balance={account.cash_balance}, "
+                f"reserved={account.reserved_cash}, committed={committed_capital})."
             )
 
         universe = list(sv.instrument_universe_json or [])
@@ -1135,20 +1186,20 @@ class PromotionGovernanceService:
         policy = self._risk_policies.get_active_policy(session)
         if getattr(policy, "kill_switch_enabled", False):
             raise ConflictError("Approval blocked: emergency risk policy kill switch is enabled.")
-        if policy.enforce_market_hours:
+        if policy.enforce_market_hours or req_cal_policy:
             cal_row_check = session.get(TradingCalendarModel, instrument.calendar_code)
             if cal_row_check is None:
                 raise ConflictError(
-                    f"Cannot approve for paper trading while enforce_market_hours=true: "
-                    f"calendar '{instrument.calendar_code}' is missing."
+                    f"Cannot approve for paper trading while market-hours/calendar verification "
+                    f"is required: calendar '{instrument.calendar_code}' is missing."
                 )
             cal_ok, cal_msg = self._calendars.check_verified_evidence(
                 session, cal_row_check, as_of_utc=now_utc
             )
             if not cal_ok:
                 raise ConflictError(
-                    "Cannot approve for paper trading while enforce_market_hours=true "
-                    f"and calendar check fails: {cal_msg}"
+                    "Cannot approve for paper trading while market-hours/calendar verification "
+                    f"fails: {cal_msg}"
                 )
 
         # Check duplicate active deployment before creating snapshot
@@ -1397,11 +1448,20 @@ class PromotionGovernanceService:
             .order_by(ValidationRunModel.validation_timestamp.desc())
             .limit(1)
         ).scalar_one_or_none()
-        act_max_age = int(
-            str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+        act_max_age = min(
+            max(
+                1,
+                int(
+                    str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+                ),
+            ),
+            720,
         )
         act_req_portfolio = bool(
             (promo.eligibility_policy_json or {}).get("require_portfolio_research", False)
+        )
+        act_req_cal = bool(
+            (promo.eligibility_policy_json or {}).get("require_verified_calendar", True)
         )
         act_val_failures = verify_persisted_validation_evidence(
             act_val,
@@ -1418,7 +1478,7 @@ class PromotionGovernanceService:
                 + "; ".join(act_val_failures)
             )
         policy = self._risk_policies.get_active_policy(session)
-        if policy.enforce_market_hours:
+        if policy.enforce_market_hours or act_req_cal:
             cal_row_act = session.get(TradingCalendarModel, snap.calendar_code)
             if cal_row_act is None:
                 raise ConflictError(
@@ -1430,6 +1490,21 @@ class PromotionGovernanceService:
             if not cal_ok:
                 raise ConflictError(
                     f"Deployment activation blocked by calendar trust policy: {cal_msg}"
+                )
+
+        # Verify account unallocated balance is sufficient at activation too
+        act_account = session.get(PortfolioAccountModel, snap.account_id)
+        if act_account is not None:
+            other_committed = _committed_paper_capital(
+                session, act_account.id, exclude_snapshot_id=snap.id
+            )
+            avail_act = round_money(
+                act_account.cash_balance - act_account.reserved_cash - other_committed
+            )
+            if snap.starting_paper_capital > avail_act:
+                raise ConflictError(
+                    f"Activation blocked: starting_paper_capital ({snap.starting_paper_capital}) "
+                    f"exceeds available cash ({avail_act})."
                 )
 
         # Verify account balance is sufficient / non-negative and prevent duplicate active sessions
@@ -1529,7 +1604,11 @@ class PromotionGovernanceService:
 
         if snap.paper_session_id is not None:
             self._paper_engine.pause_session(
-                session, snap.paper_session_id, reason=reason, request_id=request_id
+                session,
+                snap.paper_session_id,
+                reason=reason,
+                request_id=request_id,
+                allow_governed_caller=True,
             )
         snap.deployment_status = "PAUSED"
         snap.updated_at = datetime.now(UTC)
@@ -1602,11 +1681,20 @@ class PromotionGovernanceService:
             .order_by(ValidationRunModel.validation_timestamp.desc())
             .limit(1)
         ).scalar_one_or_none()
-        res_max_age = int(
-            str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+        res_max_age = min(
+            max(
+                1,
+                int(
+                    str((promo.eligibility_policy_json or {}).get("max_validation_age_hours", 168))
+                ),
+            ),
+            720,
         )
         res_req_port = bool(
             (promo.eligibility_policy_json or {}).get("require_portfolio_research", False)
+        )
+        res_req_cal = bool(
+            (promo.eligibility_policy_json or {}).get("require_verified_calendar", True)
         )
         res_failures = verify_persisted_validation_evidence(
             res_val,
@@ -1621,7 +1709,7 @@ class PromotionGovernanceService:
             raise ConflictError(
                 "Deployment resume blocked by invalid/stale validation: " + "; ".join(res_failures)
             )
-        if res_policy.enforce_market_hours:
+        if res_policy.enforce_market_hours or res_req_cal:
             cal_row_res = session.get(TradingCalendarModel, snap.calendar_code)
             if cal_row_res is None:
                 raise ConflictError(f"Resume blocked: calendar '{snap.calendar_code}' missing.")
@@ -1633,7 +1721,11 @@ class PromotionGovernanceService:
 
         if snap.paper_session_id is not None:
             self._paper_engine.resume_session(
-                session, snap.paper_session_id, reason=reason, request_id=request_id
+                session,
+                snap.paper_session_id,
+                reason=reason,
+                request_id=request_id,
+                allow_governed_caller=True,
             )
         snap.deployment_status = "ACTIVE"
         snap.updated_at = datetime.now(UTC)
@@ -1696,7 +1788,11 @@ class PromotionGovernanceService:
                 ps = session.get(PaperTradingSessionModel, snap.paper_session_id)
                 if ps is not None and ps.status != PaperSessionStatus.STOPPED.value:
                     self._paper_engine.stop_session(
-                        session, ps.id, reason=reason, request_id=request_id
+                        session,
+                        ps.id,
+                        reason=reason,
+                        request_id=request_id,
+                        allow_governed_caller=True,
                     )
             snap.deployment_status = "ARCHIVED"
             snap.updated_at = now_utc
@@ -1944,6 +2040,20 @@ class PromotionGovernanceService:
         if starting_paper_capital <= ZERO:
             raise DomainValidationError("starting_paper_capital must be positive.")
 
+        rev_account = session.get(PortfolioAccountModel, old_snap.account_id)
+        if rev_account is not None:
+            other_committed = _committed_paper_capital(
+                session, rev_account.id, exclude_snapshot_id=old_snap.id
+            )
+            avail_rev = round_money(
+                rev_account.cash_balance - rev_account.reserved_cash - other_committed
+            )
+            if starting_paper_capital > avail_rev:
+                raise DomainValidationError(
+                    f"starting_paper_capital ({starting_paper_capital}) exceeds unallocated PAPER "
+                    f"account cash ({avail_rev})."
+                )
+
         now_utc = datetime.now(UTC)
         if old_snap.paper_session_id is not None:
             ps = session.get(PaperTradingSessionModel, old_snap.paper_session_id)
@@ -1953,6 +2063,7 @@ class PromotionGovernanceService:
                     ps.id,
                     reason=f"Superseded by snapshot revision: {reason}",
                     request_id=request_id,
+                    allow_governed_caller=True,
                 )
         old_snap.deployment_status = "ARCHIVED"
         old_snap.updated_at = now_utc

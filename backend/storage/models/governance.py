@@ -451,6 +451,11 @@ _IMMUTABLE_SV_COLUMNS: tuple[str, ...] = (
     "risk_constraints_rule",
     "risk_config_json",
     "backtest_run_id",
+    "walk_forward_experiment_id",
+    "monte_carlo_experiment_id",
+    "bootstrap_experiment_id",
+    "overfitting_experiment_id",
+    "sensitivity_experiment_id",
     "dataset_id",
     "dataset_version",
     "dataset_checksum_sha256",
@@ -763,6 +768,13 @@ event.listen(
         "OR OLD.created_at IS NOT NEW.created_at "
         "OR (OLD.paper_session_id IS NOT NULL "
         "AND NEW.paper_session_id IS NOT OLD.paper_session_id) "
+        "OR (NEW.deployment_status IS NOT OLD.deployment_status AND NOT ("
+        "(OLD.deployment_status = 'APPROVED_READY' "
+        "AND NEW.deployment_status IN ('ACTIVE', 'ARCHIVED')) "
+        "OR (OLD.deployment_status = 'ACTIVE' "
+        "AND NEW.deployment_status IN ('PAUSED', 'ARCHIVED')) "
+        "OR (OLD.deployment_status = 'PAUSED' "
+        "AND NEW.deployment_status IN ('ACTIVE', 'ARCHIVED')))) "
         "BEGIN SELECT RAISE(ABORT, 'paper_deployment_snapshots configuration is immutable'); END;"
     ).execute_if(dialect="sqlite"),
 )

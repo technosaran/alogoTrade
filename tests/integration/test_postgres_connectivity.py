@@ -1953,7 +1953,7 @@ def _verify_least_privilege_runtime_role_postgres(
         finally:
             adm.execute(text("SELECT set_config('alogotrade.lp_pwd', '', false)"))
             adm.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
-        adm.execute(text("SELECT grant_quant_runtime_privileges(:r)"), {"r": lp_role})
+        adm.execute(text("SELECT public.grant_quant_runtime_privileges(:r)"), {"r": lp_role})
 
     from pydantic import SecretStr as _LpSecret
 
@@ -2027,15 +2027,67 @@ def _verify_least_privilege_runtime_role_postgres(
                 "CREATE OR REPLACE FUNCTION guard_strategy_promotion_state_transition() "
                 "RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql",
                 "SELECT grant_quant_runtime_privileges(current_user)",
+                "SELECT public.grant_quant_runtime_privileges(current_user)",
                 "UPDATE strategy_versions SET parameters_json = '{}'::jsonb",
                 "DELETE FROM promotion_audit_events",
                 "DELETE FROM strategy_promotions",
                 "TRUNCATE TABLE audit_events CASCADE",
+                "CREATE TEMP TABLE validation_runs (id uuid)",
+                "SELECT count(*) FROM governance_internal.tx_audit_marks",
+                "INSERT INTO governance_internal.tx_audit_marks (actor) VALUES ('forged')",
+                "UPDATE paper_deployment_snapshots SET deployment_status = 'ACTIVE' "
+                "WHERE deployment_status = 'ARCHIVED'",
             ):
                 with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                     lp_conn.execute(text(privileged_sql))
                     lp_conn.commit()
                 lp_conn.rollback()
+
+            # Direct INSERT of PASSED into validation_runs must fail BEFORE INSERT guard
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                lp_conn.execute(
+                    text(
+                        "INSERT INTO validation_runs ("
+                        "id, strategy_version_id, strategy_id, version_number, "
+                        "config_hash_sha256, backtest_run_id, dataset_id, "
+                        "dataset_checksum_sha256, quant_engine_version, "
+                        "reference_validation_version, test_suite_id, "
+                        "tolerance_profile_json, validation_status, failed_check_count, "
+                        "total_check_count, results_summary_json, validated_by, "
+                        "validation_timestamp, created_at"
+                        ") SELECT "
+                        ":vid, id, strategy_id, version_number, config_hash_sha256, "
+                        "backtest_run_id, dataset_id, dataset_checksum_sha256, "
+                        "'p2', 'v2', 'suite', '{}'::jsonb, 'PASSED', 0, 1, "
+                        "'{}'::jsonb, 'attacker', now(), now() "
+                        "FROM strategy_versions LIMIT 1"
+                    ),
+                    {"vid": str(uuid.uuid4())},
+                )
+                lp_conn.commit()
+            lp_conn.rollback()
+
+            # GUC spoofing attack: setting alogotrade.tx_pae_events manually must NOT authorize
+            # promotion transition without real SECURITY DEFINER governance_internal marks.
+            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                lp_conn.execute(
+                    text("SELECT set_config('alogotrade.tx_pae_events', :payload, true)"),
+                    {
+                        "payload": (
+                            f'[{{"promotion_id":"{p_lp.id}","from_state":"PAPER_REJECTED",'
+                            f'"to_state":"PAPER_ARCHIVED","action":"ARCHIVED"}}]'
+                        )
+                    },
+                )
+                lp_conn.execute(
+                    text(
+                        "UPDATE strategy_promotions SET current_state = 'PAPER_ARCHIVED' "
+                        "WHERE id = :pid"
+                    ),
+                    {"pid": str(p_lp.id)},
+                )
+                lp_conn.commit()
+            lp_conn.rollback()
     finally:
         lp_mgr.dispose()
         with (
@@ -2057,6 +2109,8 @@ def _verify_least_privilege_runtime_role_postgres(
                         "    'REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM %I', "
                         "    r); "
                         "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA public FROM %I', r); "
+                        "  EXECUTE format("
+                        "    'REVOKE ALL PRIVILEGES ON SCHEMA governance_internal FROM %I', r); "
                         "  EXECUTE format('DROP ROLE %I', r); "
                         "END IF; END $$;"
                     )

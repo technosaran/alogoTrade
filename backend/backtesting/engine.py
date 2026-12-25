@@ -646,6 +646,16 @@ class BacktestingEngine:
             )
 
         ca_list = list(corporate_actions)
+        seen_ca_keys: set[tuple[date, str]] = set()
+        for ca in ca_list:
+            ca.validate()
+            ca_key = (ca.ex_date, ca.action_type)
+            if ca_key in seen_ca_keys:
+                raise DomainValidationError(
+                    f"Duplicate corporate_action '{ca.action_type}' on ex_date "
+                    f"{ca.ex_date.isoformat()} rejected to prevent double adjustment."
+                )
+            seen_ca_keys.add(ca_key)
         effective_risk = risk_config or BacktestRiskConfig()
         effective_daily_loss = effective_risk.validate(initial_capital)
         clean_gap_policy = gap_policy.strip().upper()
@@ -707,16 +717,57 @@ class BacktestingEngine:
 
             if local_day not in applied_ca_dates and local_day in ca_by_date:
                 applied_ca_dates.add(local_day)
-                for ca in ca_by_date[local_day]:
+                day_actions = sorted(
+                    ca_by_date[local_day],
+                    key=lambda item: 0 if item.action_type == "SPLIT" else 1,
+                )
+                for ca in day_actions:
                     if ca.action_type == "SPLIT":
                         splits_applied_count += 1
                         if position_qty > ZERO:
-                            position_qty = round_money(position_qty * ca.ratio)
-                            avg_entry_price = round_money(open_cost_basis / position_qty)
+                            raw_scaled = position_qty * ca.ratio
+                            scaled_lots = quantize_to_step(
+                                raw_scaled, spec.lot_size, rounding=ROUND_DOWN
+                            )
+                            frac_rem = raw_scaled - scaled_lots
+                            if frac_rem > ZERO:
+                                cash_in_lieu = round_money(frac_rem * bar.open)
+                                cash_balance = round_money(cash_balance + cash_in_lieu)
+                                if raw_scaled > ZERO:
+                                    keep_frac = scaled_lots / raw_scaled
+                                    basis_frac = round_money(open_cost_basis * keep_frac)
+                                    fee_frac = round_money(accum_entry_fees * keep_frac)
+                                    slip_frac = round_money(accum_entry_slip * keep_frac)
+                                    frac_basis = round_money(open_cost_basis - basis_frac)
+                                    frac_net_pnl = round_money(cash_in_lieu - frac_basis)
+                                    realized_gross_pnl = round_money(
+                                        realized_gross_pnl + frac_net_pnl
+                                    )
+                                    realized_net_pnl = round_money(realized_net_pnl + frac_net_pnl)
+                                    daily_pnl_map[local_day] = round_money(
+                                        daily_pnl_map[local_day] + frac_net_pnl
+                                    )
+                                    open_cost_basis = basis_frac
+                                    accum_entry_fees = fee_frac
+                                    accum_entry_slip = slip_frac
+                            position_qty = scaled_lots
+                            if position_qty > ZERO:
+                                avg_entry_price = round_money(open_cost_basis / position_qty)
+                            else:
+                                avg_entry_price = ZERO
+                                open_cost_basis = ZERO
+                                accum_entry_fees = ZERO
+                                accum_entry_slip = ZERO
                         if pending_order is not None:
-                            pending_order.quantity = round_money(pending_order.quantity * ca.ratio)
-                            pending_order.filled_quantity = round_money(
-                                pending_order.filled_quantity * ca.ratio
+                            pending_order.quantity = quantize_to_step(
+                                pending_order.quantity * ca.ratio,
+                                spec.lot_size,
+                                rounding=ROUND_DOWN,
+                            )
+                            pending_order.filled_quantity = quantize_to_step(
+                                pending_order.filled_quantity * ca.ratio,
+                                spec.lot_size,
+                                rounding=ROUND_DOWN,
                             )
                             if pending_order.limit_price is not None:
                                 pending_order.limit_price = round_money(
@@ -726,6 +777,22 @@ class BacktestingEngine:
                                 pending_order.stop_price = round_money(
                                     pending_order.stop_price / ca.ratio
                                 )
+                            if (
+                                pending_order.quantity <= ZERO
+                                or pending_order.filled_quantity >= pending_order.quantity
+                            ):
+                                order_records.append(
+                                    pending_order.next_event(
+                                        run_id=run_id,
+                                        execution_bar_index=idx,
+                                        execution_timestamp=bar.timestamp,
+                                        event_fill_quantity=ZERO,
+                                        fill_price=None,
+                                        status="CANCELLED",
+                                        reason="Pending order cancelled after split lot rounding.",
+                                    )
+                                )
+                                pending_order = None
                     elif ca.action_type == "DIVIDEND" and position_qty > ZERO:
                         cash_div = round_money(position_qty * ca.ratio)
                         cash_balance = round_money(cash_balance + cash_div)
@@ -1023,6 +1090,19 @@ class BacktestingEngine:
                         )
                     )
                     pending_order = None
+                elif signal.action == "BUY" and pending_order.side == OrderSide.SELL:
+                    order_records.append(
+                        pending_order.next_event(
+                            run_id=run_id,
+                            execution_bar_index=idx,
+                            execution_timestamp=bar.timestamp,
+                            event_fill_quantity=ZERO,
+                            fill_price=None,
+                            status="CANCELLED",
+                            reason="Cancelled pending SELL due to opposing BUY entry signal.",
+                        )
+                    )
+                    pending_order = None
 
             if signal.action == "BUY":
                 if dd_pct >= round_money(effective_risk.max_drawdown_pct * Decimal("100")):
@@ -1240,6 +1320,13 @@ class BacktestingEngine:
                 "exposure_pct_of_equity": format_decimal(exposure_of_eq),
             }
 
+        computed_extra_notes = list(extra_notes)
+        if splits_applied_count > 0:
+            computed_extra_notes.append(
+                "Corporate actions (splits) applied to unadjusted bars: strategy indicators may "
+                "experience step discontinuities across ex-dates unless pre-adjusted data is used."
+            )
+
         metrics_dict = compute_backtest_metrics(
             initial_capital=initial_capital,
             timeframe=timeframe,
@@ -1261,7 +1348,7 @@ class BacktestingEngine:
             dividends_received=dividends_received,
             splits_applied_count=splits_applied_count,
             total_traded_notional=total_traded_notional,
-            extra_notes=extra_notes,
+            extra_notes=computed_extra_notes,
         )
 
         fee_snapshot: dict[str, object] = {
@@ -1427,6 +1514,7 @@ class BacktestingEngine:
         ref_price: Decimal
         fill_price: Decimal
 
+        stop_triggered_flag = pending.stop_triggered
         if order_type == OrderType.MARKET:
             # Next-bar market execution uses bar.open (never bar.close or favorable extreme).
             ref_price = bar.open
@@ -1498,12 +1586,14 @@ class BacktestingEngine:
                         return {
                             "filled": False,
                             "status": "AMBIGUOUS_PATH",
-                            "stop_triggered": pending.stop_triggered,
+                            "stop_triggered": triggered_at_open,
                             "reason": "Ambiguous OHLC path for BUY STOP_LIMIT; held unfilled.",
                         }
+                    stop_triggered_flag = True
                     ref_price = limit_px
                     fill_price = limit_px
                 else:
+                    stop_triggered_flag = True
                     ref_price = trigger_px
                     fill_price = min(limit_px, _slipped(ref_price))
             else:
@@ -1529,12 +1619,14 @@ class BacktestingEngine:
                         return {
                             "filled": False,
                             "status": "AMBIGUOUS_PATH",
-                            "stop_triggered": pending.stop_triggered,
+                            "stop_triggered": triggered_at_open,
                             "reason": "Ambiguous OHLC path for SELL STOP_LIMIT; held unfilled.",
                         }
+                    stop_triggered_flag = True
                     ref_price = limit_px
                     fill_price = limit_px
                 else:
+                    stop_triggered_flag = True
                     ref_price = trigger_px
                     fill_price = max(limit_px, _slipped(ref_price))
         else:
@@ -1563,6 +1655,7 @@ class BacktestingEngine:
                 return {
                     "filled": False,
                     "status": "REJECTED_FUNDS",
+                    "stop_triggered": stop_triggered_flag,
                     "reason": "Insufficient cash at execution bar open after gap/fees.",
                 }
         else:
@@ -1578,6 +1671,7 @@ class BacktestingEngine:
         return {
             "filled": True,
             "status": "FILLED",
+            "stop_triggered": stop_triggered_flag,
             "fill_qty": exec_qty,
             "fill_price": fill_price,
             "ref_price": ref_price,

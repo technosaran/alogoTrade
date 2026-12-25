@@ -2,10 +2,11 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_FLOOR, Decimal
 import math
 import uuid
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy import optimize
@@ -16,8 +17,9 @@ from backend.backtesting.engine import BacktestingEngine
 from backend.backtesting.metrics import compute_periods_per_year
 from backend.core.config import Settings, get_settings
 from backend.core.domain import AssetClass
-from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
+from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, format_decimal, round_money
+from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.datasets import HistoricalDatasetService
 from backend.monitoring.audit import AuditService
 from backend.research.context_loader import (
@@ -251,6 +253,27 @@ def _load_and_apply_fx_conversions(
                     f"FX dataset '{fx_ds.id}' contains fewer than 2 chronological bars."
                 )
 
+            gap_before_ts_set: set[datetime] = set()
+            gap_missing_dates: list[date] = []
+            if fx_ds.missing_bars_count > 0:
+                fx_cal = MarketCalendarService().get_calendar(session, fx_inst.calendar_code)
+                fx_tz = ZoneInfo(fx_cal.timezone)
+                fx_gaps = ds_svc._detect_missing_gaps(
+                    session=session,
+                    cal=fx_cal,
+                    timeframe=fx_ds.timeframe,
+                    bars=fx_bars,
+                )
+                for fg in fx_gaps:
+                    if fg.get("type") == "intraday_gap" and "before" in fg:
+                        gap_before_ts_set.add(
+                            datetime.fromisoformat(str(fg["before"])).astimezone(UTC)
+                        )
+                    elif fg.get("type") == "missing_session" and "date" in fg:
+                        gap_missing_dates.append(date.fromisoformat(str(fg["date"])))
+            else:
+                fx_tz = None
+
             fx_ret_map: dict[datetime, float] = {}
             prev_ts: datetime | None = None
             prev_close: float | None = None
@@ -268,12 +291,18 @@ def _load_and_apply_fx_conversions(
                         raise DomainValidationError(
                             f"FX dataset '{fx_ds.id}' has non-ascending/duplicate timestamps."
                         )
-                    fx_ret = (cur_close - prev_close) / prev_close
-                    if not math.isfinite(fx_ret):
-                        raise DomainValidationError(
-                            f"FX dataset '{fx_ds.id}' produced non-finite FX return."
-                        )
-                    fx_ret_map[ts_utc] = fx_ret
+                    spans_gap = ts_utc in gap_before_ts_set
+                    if not spans_gap and fx_tz is not None and gap_missing_dates:
+                        prev_d = prev_ts.astimezone(fx_tz).date()
+                        cur_d = ts_utc.astimezone(fx_tz).date()
+                        spans_gap = any(prev_d < md < cur_d for md in gap_missing_dates)
+                    if not spans_gap:
+                        fx_ret = (cur_close - prev_close) / prev_close
+                        if not math.isfinite(fx_ret):
+                            raise DomainValidationError(
+                                f"FX dataset '{fx_ds.id}' produced non-finite FX return."
+                            )
+                        fx_ret_map[ts_utc] = fx_ret
                 prev_ts = ts_utc
                 prev_close = cur_close
 
@@ -586,11 +615,20 @@ class PortfolioResearchService:
                 )
             ).scalar_one_or_none()
             if existing is not None:
+                if existing.experiment_type != "PORTFOLIO_RESEARCH":
+                    raise ConflictError(
+                        f"idempotency_key '{idempotency_key}' belongs to a "
+                        f"'{existing.experiment_type}' experiment, not 'PORTFOLIO_RESEARCH'."
+                    )
                 pr = session.execute(
                     select(PortfolioResearchRunModel).where(
                         PortfolioResearchRunModel.experiment_id == existing.id
                     )
-                ).scalar_one()
+                ).scalar_one_or_none()
+                if pr is None:
+                    raise ConflictError(
+                        f"idempotency_key '{idempotency_key}' points to incomplete portfolio run."
+                    )
                 return existing, pr
 
         sleeves_meta: list[_SleeveMetadata] = []
@@ -599,37 +637,39 @@ class PortfolioResearchService:
         if backtest_run_ids:
             if len(backtest_run_ids) < 2 or len(backtest_run_ids) > 10:
                 raise DomainValidationError("Provide between 2 and 10 backtest_run_ids.")
-            for idx, run_id in enumerate(backtest_run_ids):
-                run = session.get(BacktestRunModel, run_id)
-                if run is None:
-                    raise ResourceNotFoundError(f"Backtest run '{run_id}' not found.")
-                inst = session.get(InstrumentModel, run.instrument_id)
-                if inst is None:
-                    raise ResourceNotFoundError(
-                        f"Instrument '{run.instrument_id}' for backtest run '{run.id}' not found."
+            with ResearchConcurrencyGuard(self._settings.MAX_CONCURRENT_RESEARCH_JOBS):
+                for idx, run_id in enumerate(backtest_run_ids):
+                    run = session.get(BacktestRunModel, run_id)
+                    if run is None:
+                        raise ResourceNotFoundError(f"Backtest run '{run_id}' not found.")
+                    inst = session.get(InstrumentModel, run.instrument_id)
+                    if inst is None:
+                        raise ResourceNotFoundError(
+                            f"Instrument '{run.instrument_id}' for backtest "
+                            f"run '{run.id}' not found."
+                        )
+                    label = f"{run.strategy_id}#{idx + 1}({str(run.id)[:8]})"
+                    eq_rows = list(
+                        session.execute(
+                            select(BacktestEquityPointModel)
+                            .where(BacktestEquityPointModel.backtest_run_id == run.id)
+                            .order_by(BacktestEquityPointModel.bar_index.asc())
+                        )
+                        .scalars()
+                        .all()
                     )
-                label = f"{run.strategy_id}#{idx + 1}({str(run.id)[:8]})"
-                eq_rows = list(
-                    session.execute(
-                        select(BacktestEquityPointModel)
-                        .where(BacktestEquityPointModel.backtest_run_id == run.id)
-                        .order_by(BacktestEquityPointModel.bar_index.asc())
+                    ret_map = _extract_validated_return_series(label, eq_rows)
+                    sleeves_meta.append(
+                        _SleeveMetadata(
+                            label=label,
+                            timeframe=run.timeframe.strip(),
+                            currency=inst.currency.strip().upper(),
+                            calendar_code=inst.calendar_code.strip().upper(),
+                            timezone=inst.timezone.strip(),
+                            session_minutes_per_day=run.session_minutes_per_day,
+                            returns_by_timestamp=ret_map,
+                        )
                     )
-                    .scalars()
-                    .all()
-                )
-                ret_map = _extract_validated_return_series(label, eq_rows)
-                sleeves_meta.append(
-                    _SleeveMetadata(
-                        label=label,
-                        timeframe=run.timeframe.strip(),
-                        currency=inst.currency.strip().upper(),
-                        calendar_code=inst.calendar_code.strip().upper(),
-                        timezone=inst.timezone.strip(),
-                        session_minutes_per_day=run.session_minutes_per_day,
-                        returns_by_timestamp=ret_map,
-                    )
-                )
         else:
             if len(sleeves) < 2 or len(sleeves) > 10:
                 raise DomainValidationError("Provide between 2 and 10 portfolio sleeves.")
@@ -722,11 +762,11 @@ class PortfolioResearchService:
         n_assets = len(labels)
         min_w_f = float(min_weight)
         max_w_f = float(max_weight)
-        if min_w_f * n_assets > 1.0 + 1e-9:
+        if min_weight * Decimal(n_assets) > Decimal("1"):
             raise DomainValidationError(
                 f"Infeasible constraints: min_weight ({min_weight}) * {n_assets} sleeves > 1.0."
             )
-        if max_w_f * n_assets < 1.0 - 1e-9:
+        if max_weight * Decimal(n_assets) < Decimal("1"):
             raise DomainValidationError(
                 f"Infeasible constraints: max_weight ({max_weight}) * {n_assets} sleeves < 1.0."
             )
