@@ -2109,14 +2109,13 @@ def _verify_least_privilege_runtime_role_postgres(
                 lp_conn.execute(
                     text(
                         "INSERT INTO audit_events ("
-                        "id, request_id, event_type, entity_type, entity_id, actor, "
+                        "request_id, event_type, entity_type, entity_id, actor, "
                         "payload, occurred_at"
-                        ") VALUES (:aid, 'req-forge', 'PROMOTION_HUMAN_APPROVED', "
+                        ") VALUES ('req-forge', 'PROMOTION_HUMAN_APPROVED', "
                         "'strategy_promotion', :pid, 'pg-pm', "
                         "CAST(:pl AS jsonb), NOW())"
                     ),
                     {
-                        "aid": str(uuid.uuid4()),
                         "pid": str(p_lp.id),
                         "pl": (
                             f'{{"promotion_id":"{p_lp.id}",'
