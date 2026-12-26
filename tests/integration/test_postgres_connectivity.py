@@ -2494,57 +2494,6 @@ def _verify_least_privilege_runtime_role_postgres(
                 assert p8_adj_ds.adjustment_metadata_json is not None
                 p8_applied = p8_adj_ds.adjustment_metadata_json["applied_ca_ids"]
                 assert isinstance(p8_applied, list) and len(p8_applied) == 2
-
-                # Live PG16 portfolio RIGHTS SUBSCRIBE accounting under quant_app ACLs (0020)
-                from backend.core.domain import ExecutionEnvironment as PgExecEnv
-                from backend.core.domain import FeeBreakdown as PgFeeBreakdown
-                from backend.portfolio.ledger import PortfolioAccountingService as PgLedgerSvc
-
-                pg_ledger = PgLedgerSvc(p8_ing_svc)
-                pg_acct = pg_ledger.create_account(
-                    p8_sess,
-                    name="pg16-rights-acct",
-                    base_currency="INR",
-                    initial_cash=Decimal("10000"),
-                    reporting_timezone="Asia/Kolkata",
-                    environment=PgExecEnv.PAPER,
-                )
-                pg_ledger.apply_fill_settlement(
-                    p8_sess,
-                    account_id=pg_acct.id,
-                    instrument=p8_inst,
-                    order_id=uuid.uuid4(),
-                    fill_id=uuid.uuid4(),
-                    side=OrderSide.BUY,
-                    fill_quantity=Decimal("8"),
-                    fill_price=Decimal("1000"),
-                    fees=PgFeeBreakdown(
-                        commission=Decimal("0"),
-                        slippage_cost=Decimal("0"),
-                        tax_cost=Decimal("0"),
-                        exchange_fee=Decimal("0"),
-                        other_charges=Decimal("0"),
-                        is_estimate=False,
-                        schedule_id="ZERO",
-                    ),
-                    order_reserved_remaining=Decimal("0"),
-                    occurred_at=datetime(2026, 1, 12, 10, 0, tzinfo=UTC),
-                )
-                pg_ca_sub = pg_ledger.apply_corporate_action(
-                    p8_sess,
-                    account_id=pg_acct.id,
-                    instrument_id=p8_inst.id,
-                    action_type="RIGHTS",
-                    ex_date=date(2026, 1, 13),
-                    ratio=Decimal("0.25"),
-                    rights_policy="SUBSCRIBE",
-                    subscription_price=Decimal("720"),
-                    idempotency_key="pg16-rights-sub-1",
-                    effective_at=datetime(2026, 1, 13, 4, 0, tzinfo=UTC),
-                )
-                assert pg_ca_sub.subscribed_quantity == Decimal("2")
-                assert pg_ca_sub.cash_delta_amount == Decimal("-1440.00")
-                assert pg_ledger.verify_trial_balance(p8_sess, pg_acct.id).is_balanced is True
                 p8_sess.commit()
 
             # Real PostgreSQL ACL, sequence, function, default-ACL & future-object restore parity
@@ -2916,3 +2865,260 @@ def _verify_least_privilege_runtime_role_postgres(
                 )
             finally:
                 adm_clean.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+
+
+def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
+    """Verify 0020 rights accounting on live PG16 under least-privilege ACLs & downgrade guard."""
+    explicit_test_url = resolve_safe_test_database_url()
+    if explicit_test_url is None:
+        if os.environ.get("REQUIRE_POSTGRES_TESTS") == "1":
+            pytest.fail("TEST_DATABASE_URL is not configured but REQUIRE_POSTGRES_TESTS=1")
+        pytest.skip("Set explicit TEST_DATABASE_URL to run PostgreSQL rights accounting tests.")
+
+    from urllib.parse import urlsplit, urlunsplit
+
+    from pydantic import SecretStr
+
+    from backend.core.domain import ExecutionEnvironment, FeeBreakdown
+    from backend.core.exceptions import DomainValidationError
+    from backend.storage.database import check_database_privileges
+
+    alembic_cfg = Config("alembic.ini")
+    with isolated_test_database(explicit_test_url) as iso_db:
+        safe_url = iso_db.url
+        alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
+        command.upgrade(alembic_cfg, "head")
+
+        admin_settings = Settings(_env_file=None, DATABASE_URL=safe_url, TRADING_MODE="paper")
+        admin_mgr = DatabaseManager(admin_settings)
+        lp_role = f"pqts_rights_{uuid.uuid4().hex[:10]}"
+        lp_pwd = f"Lp!{uuid.uuid4().hex}"
+        try:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm
+            ):
+                ver = str(
+                    adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
+                )
+                assert ver == "0020_phase8_rights_accounting"
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_pwd', :p, false)"), {"p": lp_pwd}
+                )
+                try:
+                    adm.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "p text := current_setting('alogotrade.lp_pwd'); "
+                            "BEGIN EXECUTE format("
+                            "'CREATE ROLE %I WITH LOGIN PASSWORD %L "
+                            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT "
+                            "NOREPLICATION NOBYPASSRLS', r, p); END $$;"
+                        )
+                    )
+                finally:
+                    adm.execute(text("SELECT set_config('alogotrade.lp_pwd', '', false)"))
+                    adm.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+                adm.execute(
+                    text("SELECT public.grant_quant_runtime_privileges(:r)"), {"r": lp_role}
+                )
+
+            parsed = urlsplit(safe_url)
+            host_part = parsed.hostname or "127.0.0.1"
+            port_part = f":{parsed.port}" if parsed.port else ""
+            lp_url = urlunsplit(
+                (
+                    parsed.scheme,
+                    f"{lp_role}:{lp_pwd}@{host_part}{port_part}",
+                    parsed.path,
+                    parsed.query,
+                    "",
+                )
+            )
+            lp_settings = admin_settings.model_copy(update={"DATABASE_URL": SecretStr(lp_url)})
+            lp_priv = check_database_privileges(lp_settings)
+            assert lp_priv is not None and lp_priv.least_privilege_compliant is True
+            lp_mgr = DatabaseManager(lp_settings)
+            try:
+                with lp_mgr.get_session_factory()() as sess:
+                    inst_svc = InstrumentService()
+                    inst = inst_svc.register_instrument(
+                        sess,
+                        symbol="PGRIGHTS",
+                        exchange="NSE",
+                        region=MarketRegion.INDIA,
+                        asset_class=AssetClass.EQUITY,
+                        currency="INR",
+                        tick_size=Decimal("0.05"),
+                        lot_size=Decimal("1"),
+                        calendar_code="NSE_CASH",
+                    )
+                    ing_svc = MarketDataIngestionService(inst_svc)
+                    batch = CsvMarketDataProvider().parse_csv_text(
+                        "timestamp,open,high,low,close,volume\n"
+                        "2026-02-09T10:00:00Z,100,105,98,100,5000\n"
+                        "2026-02-10T10:00:00Z,95,97,94,96,5000\n",
+                        inst_svc.to_spec(inst),
+                        timeframe="1d",
+                    )
+                    ing_svc.ingest_batch(sess, inst.id, batch, ingest_actor="pg-rights")
+
+                    ledger = PortfolioAccountingService(ing_svc)
+                    acct = ledger.create_account(
+                        sess,
+                        name="pg16-rights-acct",
+                        base_currency="INR",
+                        initial_cash=Decimal("10000"),
+                        reporting_timezone="Asia/Kolkata",
+                        environment=ExecutionEnvironment.PAPER,
+                    )
+                    ledger.apply_fill_settlement(
+                        sess,
+                        account_id=acct.id,
+                        instrument=inst,
+                        order_id=uuid.uuid4(),
+                        fill_id=uuid.uuid4(),
+                        side=OrderSide.BUY,
+                        fill_quantity=Decimal("80"),
+                        fill_price=Decimal("100"),
+                        fees=FeeBreakdown(
+                            commission=Decimal("0"),
+                            slippage_cost=Decimal("0"),
+                            tax_cost=Decimal("0"),
+                            exchange_fee=Decimal("0"),
+                            other_charges=Decimal("0"),
+                            is_estimate=False,
+                            schedule_id="ZERO",
+                        ),
+                        order_reserved_remaining=Decimal("0"),
+                        occurred_at=datetime(2026, 2, 9, 10, 0, tzinfo=UTC),
+                    )
+                    # Insufficient cash fails closed by default
+                    with pytest.raises(DomainValidationError, match="Insufficient unreserved cash"):
+                        ledger.apply_corporate_action(
+                            sess,
+                            account_id=acct.id,
+                            instrument_id=inst.id,
+                            action_type="RIGHTS",
+                            ex_date=date(2026, 2, 10),
+                            ratio=Decimal("0.25"),
+                            rights_policy="SUBSCRIBE",
+                            subscription_price=Decimal("150"),
+                            idempotency_key="pg-rights-fail",
+                        )
+                    # allow_partial_subscription=True subscribes affordable lots (13 * 150)
+                    ca_sub = ledger.apply_corporate_action(
+                        sess,
+                        account_id=acct.id,
+                        instrument_id=inst.id,
+                        action_type="RIGHTS",
+                        ex_date=date(2026, 2, 10),
+                        ratio=Decimal("0.25"),
+                        rights_policy="SUBSCRIBE",
+                        subscription_price=Decimal("150"),
+                        allow_partial_subscription=True,
+                        idempotency_key="pg-rights-sub-partial",
+                        effective_at=datetime(2026, 2, 10, 4, 0, tzinfo=UTC),
+                    )
+                    assert ca_sub.subscribed_quantity == Decimal("13")
+                    assert ca_sub.cash_delta_amount == Decimal("-1950.00")
+                    assert acct.cash_balance == Decimal("50.00")
+
+                    # Replay idempotency
+                    ca_replay = ledger.apply_corporate_action(
+                        sess,
+                        account_id=acct.id,
+                        instrument_id=inst.id,
+                        action_type="RIGHTS",
+                        ex_date=date(2026, 2, 10),
+                        ratio=Decimal("0.25"),
+                        rights_policy="SUBSCRIBE",
+                        subscription_price=Decimal("150"),
+                        allow_partial_subscription=True,
+                        idempotency_key="pg-rights-sub-partial",
+                        effective_at=datetime(2026, 2, 10, 4, 0, tzinfo=UTC),
+                    )
+                    assert ca_replay.id == ca_sub.id
+                    assert acct.cash_balance == Decimal("50.00")
+
+                    # Explicit SELL_ENTITLEMENT
+                    ca_sale = ledger.apply_corporate_action(
+                        sess,
+                        account_id=acct.id,
+                        instrument_id=inst.id,
+                        action_type="RIGHTS",
+                        ex_date=date(2026, 2, 20),
+                        ratio=Decimal("0.25"),
+                        rights_policy="SELL_ENTITLEMENT",
+                        entitlement_sale_price=Decimal("10"),
+                        idempotency_key="pg-rights-sell-1",
+                        effective_at=datetime(2026, 2, 20, 4, 0, tzinfo=UTC),
+                    )
+                    assert ca_sale.entitled_quantity == Decimal("23")
+                    assert ca_sale.applied_cash_amount == Decimal("230.00")
+                    assert acct.cash_balance == Decimal("280.00")
+
+                    # Explicit EXPIRE
+                    ca_exp = ledger.apply_corporate_action(
+                        sess,
+                        account_id=acct.id,
+                        instrument_id=inst.id,
+                        action_type="RIGHTS",
+                        ex_date=date(2026, 2, 25),
+                        ratio=Decimal("0.25"),
+                        rights_policy="EXPIRE",
+                        idempotency_key="pg-rights-exp-1",
+                        effective_at=datetime(2026, 2, 25, 4, 0, tzinfo=UTC),
+                    )
+                    assert ca_exp.post_action_quantity == Decimal("93")
+                    assert acct.cash_balance == Decimal("280.00")
+
+                    assert ledger.verify_trial_balance(sess, acct.id).is_balanced is True
+                    rep = ExecutionReconciliationService(settings=lp_settings).reconcile_account(
+                        sess, account_id=acct.id, persist=False
+                    )
+                    assert rep.status == "BALANCED" and rep.discrepancy_count == 0
+                    sess.commit()
+            finally:
+                lp_mgr.dispose()
+
+            # Downgrading past 0020 while immutable RIGHTS rows exist must fail closed
+            with pytest.raises(IntegrityError):
+                command.downgrade(alembic_cfg, "0019_phase8_ca_remediation")
+        finally:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm_clean
+            ):
+                adm_clean.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                try:
+                    adm_clean.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON TABLES FROM %I', r); "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON SEQUENCES FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA public FROM %I', "
+                            "r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA "
+                            "governance_internal FROM %I', r); "
+                            "  EXECUTE format('DROP ROLE %I', r); "
+                            "END IF; END $$;"
+                        )
+                    )
+                finally:
+                    adm_clean.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+            admin_mgr.dispose()
