@@ -1,6 +1,6 @@
 """Phase 8 portfolio rights-issue entitlement accounting fields and constraints.
 
-Revision ID: 0020_phase8_portfolio_rights_accounting
+Revision ID: 0020_phase8_rights_accounting
 Revises: 0019_phase8_ca_remediation
 Create Date: 2026-12-26 16:00:00+00:00
 """
@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "0020_phase8_portfolio_rights_accounting"
+revision: str = "0020_phase8_rights_accounting"
 down_revision: str | Sequence[str] | None = "0019_phase8_ca_remediation"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

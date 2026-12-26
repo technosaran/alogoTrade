@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, InternalError, ProgrammingError
@@ -53,14 +54,17 @@ def test_alembic_offline_sql_generation() -> None:
         "postgresql+psycopg://quant_user:placeholder@127.0.0.1:5432/quant_trading",
     )
     command.heads(alembic_cfg)
+    scripts = ScriptDirectory.from_config(alembic_cfg)
+    oversized = [rev.revision for rev in scripts.walk_revisions() if len(rev.revision) > 32]
+    assert not oversized, f"Alembic revision IDs exceed varchar(32): {oversized}"
     command.upgrade(
         alembic_cfg,
-        "0019_phase8_ca_remediation:0020_phase8_portfolio_rights_accounting",
+        "0019_phase8_ca_remediation:0020_phase8_rights_accounting",
         sql=True,
     )
     command.downgrade(
         alembic_cfg,
-        "0020_phase8_portfolio_rights_accounting:0019_phase8_ca_remediation",
+        "0020_phase8_rights_accounting:0019_phase8_ca_remediation",
         sql=True,
     )
     command.upgrade(
