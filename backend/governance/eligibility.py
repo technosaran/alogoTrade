@@ -410,6 +410,10 @@ class ResearchEligibilityEvaluator:
             adj_available = bool(adj_meta.get("adjustment_available", True))
             is_pit_safe = bool(adj_meta.get("is_point_in_time_safe", True))
             ca_cutoff_mode = str(adj_meta.get("ca_cutoff_mode", "POINT_IN_TIME"))
+            ca_accounting_model = str(adj_meta.get("ca_accounting_model", ""))
+            has_intra_retro = bool(
+                adj_meta.get("has_intra_window_retrospective_adjustments", False)
+            )
             el_pol = str(adj_meta.get("eligibility_policy", "VERIFIED_ONLY"))
             applied_ca_ids = adj_meta.get("applied_ca_ids", [])
             applied_cnt = len(applied_ca_ids) if isinstance(applied_ca_ids, list) else 0
@@ -419,11 +423,20 @@ class ResearchEligibilityEvaluator:
                     "Adjusted dataset/backtest had unavailable corporate-action factors "
                     "(missing prior close, subscription price, rights ratio, or invalid dividend)."
                 )
-            elif not is_pit_safe or ca_cutoff_mode == "CURRENT_RETROSPECTIVE":
+            elif (
+                not is_pit_safe
+                or ca_cutoff_mode == "CURRENT_RETROSPECTIVE"
+                or (
+                    ca_accounting_model in {"STATIC_END_SNAPSHOT", "RETROSPECTIVE_SERIES"}
+                    and has_intra_retro
+                )
+            ):
                 ca_status = "BLOCKED"
                 ca_reason = (
-                    "Adjusted dataset/backtest used retrospective/post-cutoff corporate actions "
-                    f"(cutoff_mode={ca_cutoff_mode}, is_point_in_time_safe={is_pit_safe}); "
+                    "Adjusted dataset/backtest used retrospective/post-cutoff or static "
+                    "intra-window corporate actions "
+                    f"(accounting={ca_accounting_model or 'LEGACY'}, "
+                    f"cutoff_mode={ca_cutoff_mode}, is_point_in_time_safe={is_pit_safe}); "
                     "potential look-ahead bias blocks promotion eligibility."
                 )
             elif not is_verified_adj or el_pol == "INCLUDE_UNVERIFIED":

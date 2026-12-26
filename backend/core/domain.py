@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from backend.core.money import ZERO, assert_same_currency
 
@@ -157,6 +157,20 @@ class MarketBar:
     low: Decimal
     close: Decimal
     volume: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class PointInTimeCaEvent:
+    """Causal corporate-action event for per-bar raw execution and as-of indicator accounting."""
+
+    action_id: str
+    ex_date: date
+    action_type: Literal["SPLIT", "BONUS", "RIGHTS", "DIVIDEND"]
+    price_factor: Decimal
+    share_multiplier: Decimal
+    cash_per_share: Decimal
+    verification_status: str
+    methodology: str
 
 
 @dataclass(frozen=True, slots=True)

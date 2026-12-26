@@ -708,6 +708,7 @@ class PortfolioResearchService:
                         slippage_bps=sl.slippage_bps,
                         gap_policy=ctx.gap_policy,
                         corporate_actions=ctx.corporate_actions,
+                        point_in_time_ca_events=ctx.point_in_time_ca_events,
                         dataset_checksum_sha256=ctx.dataset_checksum_sha256,
                         dataset_status=ctx.dataset_status,
                     )

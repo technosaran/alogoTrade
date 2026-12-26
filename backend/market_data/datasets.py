@@ -7,15 +7,16 @@ from decimal import Decimal
 import hashlib
 import io
 import json
+from typing import Literal, cast
 import uuid
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend.core.domain import MarketBar
+from backend.core.domain import MarketBar, PointInTimeCaEvent
 from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
-from backend.core.money import ZERO, MonetaryError, format_decimal, to_decimal
+from backend.core.money import ZERO, MonetaryError, format_decimal, round_money, to_decimal
 from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.corporate_actions import (
     AdjustedSeriesResult,
@@ -593,8 +594,13 @@ class HistoricalDatasetService:
         *,
         raw_dataset: HistoricalDatasetModel,
         adj_result: AdjustedSeriesResult,
+        ca_accounting_model: str = "STATIC_END_SNAPSHOT",
     ) -> dict[str, object]:
         """Serialize complete corporate-action adjustment provenance for datasets and research."""
+        first_bar_date = adj_result.bars[0].local_date if adj_result.bars else None
+        has_intra_window_retro = first_bar_date is not None and any(
+            a.ex_date > first_bar_date for a in adj_result.applied_actions
+        )
         return {
             "raw_dataset_id": str(raw_dataset.id),
             "raw_dataset_version": raw_dataset.version,
@@ -602,10 +608,12 @@ class HistoricalDatasetService:
             "eligibility_policy": adj_result.eligibility_policy,
             "include_dividends": adj_result.include_dividends,
             "methodology_version": adj_result.methodology_version,
+            "ca_accounting_model": ca_accounting_model,
             "ca_cutoff_mode": adj_result.cutoff_mode,
             "ca_cutoff_date": (
                 adj_result.ca_cutoff_date.isoformat() if adj_result.ca_cutoff_date else None
             ),
+            "has_intra_window_retrospective_adjustments": has_intra_window_retro,
             "is_point_in_time_safe": adj_result.is_point_in_time_safe,
             "is_verified_adjustment": adj_result.is_verified_adjustment,
             "adjustment_available": adj_result.adjustment_available,
@@ -856,6 +864,77 @@ class HistoricalDatasetService:
         )
         return dataset, instrument, bars
 
+    @staticmethod
+    def _build_pit_ca_events(adj_result: AdjustedSeriesResult) -> tuple[PointInTimeCaEvent, ...]:
+        """Convert validated applied CA records into causal per-bar accounting events."""
+        events: list[PointInTimeCaEvent] = []
+        for a in adj_result.applied_actions:
+            if a.action_type in {"SPLIT", "BONUS"}:
+                share_mult = Decimal(str(a.calculation_details["ratio"]))
+                cash_per_share = ZERO
+            elif a.action_type == "DIVIDEND":
+                share_mult = Decimal("1")
+                cash_per_share = Decimal(str(a.calculation_details["cash_dividend_D"]))
+            elif a.action_type == "RIGHTS":
+                share_mult = Decimal("1")
+                prev_p = Decimal(str(a.calculation_details["previous_close_P"]))
+                terp = Decimal(str(a.calculation_details["terp"]))
+                cash_per_share = max(ZERO, round_money(prev_p - terp))
+            else:
+                continue
+            events.append(
+                PointInTimeCaEvent(
+                    action_id=str(a.id),
+                    ex_date=a.ex_date,
+                    action_type=cast(
+                        Literal["SPLIT", "BONUS", "RIGHTS", "DIVIDEND"], a.action_type
+                    ),
+                    price_factor=a.single_event_factor,
+                    share_multiplier=share_mult,
+                    cash_per_share=cash_per_share,
+                    verification_status=a.verification_status,
+                    methodology=a.methodology,
+                )
+            )
+        return tuple(events)
+
+    def load_simulation_market_bars(
+        self,
+        session: Session,
+        dataset_id: uuid.UUID,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
+    ) -> tuple[
+        HistoricalDatasetModel,
+        InstrumentModel,
+        list[MarketBar],
+        dict[str, object] | None,
+        tuple[PointInTimeCaEvent, ...],
+    ]:
+        """Load simulation bars enforcing per-bar point-in-time raw execution + CA events."""
+        return self._load_market_bars_internal(
+            session,
+            dataset_id,
+            start=start,
+            end=end,
+            limit=limit,
+            adjustment_mode=adjustment_mode,
+            ca_eligibility_policy=ca_eligibility_policy,
+            include_unverified_ca=include_unverified_ca,
+            include_dividend_adjustments=include_dividend_adjustments,
+            ca_cutoff_mode=ca_cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
+            for_simulation=True,
+        )
+
     def load_market_bars_with_ca_provenance(
         self,
         session: Session,
@@ -877,6 +956,45 @@ class HistoricalDatasetService:
         dict[str, object] | None,
     ]:
         """Load bars chronologically while enforcing CA policy and returning provenance."""
+        dataset, instrument, bars, provenance, _ = self._load_market_bars_internal(
+            session,
+            dataset_id,
+            start=start,
+            end=end,
+            limit=limit,
+            adjustment_mode=adjustment_mode,
+            ca_eligibility_policy=ca_eligibility_policy,
+            include_unverified_ca=include_unverified_ca,
+            include_dividend_adjustments=include_dividend_adjustments,
+            ca_cutoff_mode=ca_cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
+            for_simulation=False,
+        )
+        return dataset, instrument, bars, provenance
+
+    def _load_market_bars_internal(
+        self,
+        session: Session,
+        dataset_id: uuid.UUID,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
+        for_simulation: bool = False,
+    ) -> tuple[
+        HistoricalDatasetModel,
+        InstrumentModel,
+        list[MarketBar],
+        dict[str, object] | None,
+        tuple[PointInTimeCaEvent, ...],
+    ]:
+        """Shared bar loader distinguishing per-bar simulation accounting from static series."""
         clean_mode = adjustment_mode.strip().upper()
         if clean_mode not in VALID_DATASET_ADJUSTMENT_MODES:
             raise DomainValidationError(
@@ -957,6 +1075,17 @@ class HistoricalDatasetService:
                 raise DomainValidationError(
                     f"Adjusted market bars unavailable for dataset '{dataset.id}': {reasons}"
                 )
+            if for_simulation and clean_cutoff_mode == "POINT_IN_TIME":
+                provenance = self._build_adjustment_provenance(
+                    raw_dataset=dataset,
+                    adj_result=adj_result,
+                    ca_accounting_model="RAW_EXECUTION_PER_BAR_AS_OF_CA_ACCOUNTING",
+                )
+                provenance["adjustment_mode"] = clean_mode
+                provenance["is_point_in_time_safe"] = True
+                pit_events = self._build_pit_ca_events(adj_result)
+                return dataset, instrument, bars, provenance, pit_events
+
             adjusted_bars = [
                 MarketBar(
                     instrument=spec.instrument_id,
@@ -972,9 +1101,16 @@ class HistoricalDatasetService:
             provenance = self._build_adjustment_provenance(
                 raw_dataset=dataset,
                 adj_result=adj_result,
+                ca_accounting_model=(
+                    "RETROSPECTIVE_SERIES"
+                    if clean_cutoff_mode == "CURRENT_RETROSPECTIVE"
+                    else "STATIC_END_SNAPSHOT"
+                ),
             )
             provenance["adjustment_mode"] = clean_mode
-            return dataset, instrument, adjusted_bars, provenance
+            if clean_cutoff_mode == "CURRENT_RETROSPECTIVE":
+                provenance["is_point_in_time_safe"] = False
+            return dataset, instrument, adjusted_bars, provenance, ()
 
         if dataset.is_adjusted and dataset.adjustment_metadata_json is not None:
             meta = dict(dataset.adjustment_metadata_json)
@@ -993,8 +1129,12 @@ class HistoricalDatasetService:
                         "actions (not point-in-time safe); derive a POINT_IN_TIME dataset or load "
                         "the raw dataset with adjustment_mode='CA_ADJUSTED'."
                     )
+                tz = ZoneInfo(spec.timezone)
+                first_bar_date: date | None = (
+                    bars[0].timestamp.astimezone(tz).date() if bars else None
+                )
                 slice_cutoff: date | None = ca_cutoff_date or (
-                    bars[-1].timestamp.astimezone(ZoneInfo(spec.timezone)).date() if bars else None
+                    bars[-1].timestamp.astimezone(tz).date() if bars else None
                 )
                 raw_applied = meta.get("applied_actions")
                 if slice_cutoff is not None and isinstance(raw_applied, list):
@@ -1008,6 +1148,30 @@ class HistoricalDatasetService:
                                     f"cutoff {slice_cutoff.isoformat()}; load raw parent dataset "
                                     "with adjustment_mode='CA_ADJUSTED' instead."
                                 )
-            return dataset, instrument, bars, meta
+                            if (
+                                for_simulation
+                                and first_bar_date is not None
+                                and item_ex > first_bar_date
+                            ):
+                                raise DomainValidationError(
+                                    f"Pre-derived static adjusted dataset '{dataset.id}' applies "
+                                    f"corporate action on {item_ex.isoformat()} retrospectively to "
+                                    f"earlier bars inside simulation window "
+                                    f"[{first_bar_date.isoformat()}..{slice_cutoff.isoformat()}], "
+                                    "causing intra-period look-ahead. Run simulation on the raw "
+                                    "parent dataset with adjustment_mode='CA_ADJUSTED' for "
+                                    "per-bar point-in-time accounting."
+                                )
+                if for_simulation and meta.get("has_intra_window_retrospective_adjustments"):
+                    raise DomainValidationError(
+                        f"Pre-derived static adjusted dataset '{dataset.id}' contains "
+                        "intra-window retrospective price scaling; run simulation on raw parent "
+                        "dataset with adjustment_mode='CA_ADJUSTED'."
+                    )
+            elif for_simulation:
+                meta["is_point_in_time_safe"] = False
+                meta["ca_cutoff_mode"] = "CURRENT_RETROSPECTIVE"
+                meta["ca_accounting_model"] = "RETROSPECTIVE_SERIES"
+            return dataset, instrument, bars, meta, ()
 
-        return dataset, instrument, bars, None
+        return dataset, instrument, bars, None, ()

@@ -146,6 +146,7 @@ class ExecutionAnalysisService:
                     risk_config=risk_config,
                     gap_policy=ctx.gap_policy,
                     corporate_actions=ctx.corporate_actions,
+                    point_in_time_ca_events=ctx.point_in_time_ca_events,
                     dataset_checksum_sha256=ctx.dataset.checksum_sha256,
                     dataset_status=ctx.dataset.status,
                 )
@@ -185,6 +186,7 @@ class ExecutionAnalysisService:
                     risk_config=risk_config,
                     gap_policy=ctx.gap_policy,
                     corporate_actions=ctx.corporate_actions,
+                    point_in_time_ca_events=ctx.point_in_time_ca_events,
                     dataset_checksum_sha256=ctx.dataset.checksum_sha256,
                     dataset_status=ctx.dataset.status,
                 )

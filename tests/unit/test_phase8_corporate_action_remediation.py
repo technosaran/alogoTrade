@@ -33,7 +33,10 @@ from backend.research.walk_forward import WalkForwardService
 from backend.storage.base import Base
 import backend.storage.models  # noqa: F401
 from backend.storage.models.market_data import InstrumentCorporateActionModel, OhlcvBarModel
-from backend.storage.models.research import HistoricalDatasetBarModel
+from backend.storage.models.research import (
+    BacktestEquityPointModel,
+    HistoricalDatasetBarModel,
+)
 
 
 def _make_session() -> tuple[Session, sessionmaker[Session]]:
@@ -578,19 +581,22 @@ def test_research_backtesting_and_governance_ca_provenance_integration() -> None
         assert isinstance(mc_ca_prov, dict)
         assert mc_ca_prov["applied_ca_ids"] == [str(manual_split.id)]
 
-        # 5. Governance never marks exploratory unverified dataset as PASS
-        bt_exp_ds = bt_engine.run_backtest(
-            session,
-            dataset_id=exp_derived.id,
-            strategy_id="sma_crossover",
-            strategy_params={"fast_period": 5, "slow_period": 15},
-            initial_capital=Decimal("100000"),
-            ca_eligibility_policy="INCLUDE_UNVERIFIED",
-        )
+        # 5. Pre-derived static adjusted dataset fails closed for intra-period simulation,
+        # while per-bar CA_ADJUSTED backtest preserves governance REVIEW_REQUIRED for unverified CAs
+        with pytest.raises(DomainValidationError, match="intra-period look-ahead"):
+            bt_engine.run_backtest(
+                session,
+                dataset_id=exp_derived.id,
+                strategy_id="sma_crossover",
+                strategy_params={"fast_period": 5, "slow_period": 15},
+                initial_capital=Decimal("100000"),
+                ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            )
+
         session.commit()
         strat_ver, _ = PromotionGovernanceService(settings=settings).create_strategy_version(
             session,
-            backtest_run_id=bt_exp_ds.id,
+            backtest_run_id=bt_adj.id,
             created_by="rev-1",
             provided_token="rev-secret-1",
             version_tag="1.0.1-ca-exp",
@@ -598,8 +604,8 @@ def test_research_backtesting_and_governance_ca_provenance_integration() -> None
         eval_res = ResearchEligibilityEvaluator().evaluate(
             session,
             version=strat_ver,
-            backtest=bt_exp_ds,
-            dataset=exp_derived,
+            backtest=bt_adj,
+            dataset=raw_ds,
             calendar=MarketCalendarService().get_calendar(session, "NSE_CASH"),
             policy=EligibilityPolicyConfig(require_valid_dataset=True),
         )
@@ -612,6 +618,41 @@ def test_research_backtesting_and_governance_ca_provenance_integration() -> None
         )
         assert ca_check["status"] == "REVIEW_REQUIRED"
         assert "exploratory/unverified" in str(ca_check["summary"])
+
+        # Forced retrospective backtest on static pre-derived dataset is BLOCKED by governance
+        bt_retro_ds = bt_engine.run_backtest(
+            session,
+            dataset_id=exp_derived.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 5, "slow_period": 15},
+            initial_capital=Decimal("100000"),
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            ca_cutoff_mode="CURRENT_RETROSPECTIVE",
+        )
+        session.commit()
+        strat_retro_ver, _ = PromotionGovernanceService(settings=settings).create_strategy_version(
+            session,
+            backtest_run_id=bt_retro_ds.id,
+            created_by="rev-1",
+            provided_token="rev-secret-1",
+            version_tag="1.0.2-ca-retro",
+        )
+        eval_retro = ResearchEligibilityEvaluator().evaluate(
+            session,
+            version=strat_retro_ver,
+            backtest=bt_retro_ds,
+            dataset=exp_derived,
+            calendar=MarketCalendarService().get_calendar(session, "NSE_CASH"),
+            policy=EligibilityPolicyConfig(require_valid_dataset=True),
+        )
+        retro_checks = eval_retro["checks"]
+        assert isinstance(retro_checks, list)
+        retro_ca = next(
+            c
+            for c in retro_checks
+            if isinstance(c, dict) and c.get("code") == "corporate_action_handling"
+        )
+        assert retro_ca["status"] == "BLOCKED"
 
         # Verify raw DB bars remain completely unmodified
         persisted_raw_bars = list(
@@ -915,5 +956,195 @@ def test_intraday_1m_prior_close_exceeding_20_bars_on_ex_date() -> None:
         )
         assert derived.adjustment_metadata_json is not None
         assert derived.adjustment_metadata_json["adjustment_available"] is True
+    finally:
+        session.close()
+
+
+def test_backtest_intra_period_split_and_dividend_no_march_lookahead() -> None:
+    """Prove intra-period split/dividend cannot alter earlier March signals, fills, or equity."""
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "PITBTCO")
+        ds_svc = HistoricalDatasetService(inst_svc)
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+
+        # Construct 60 NSE trading days starting 2026-02-02:
+        # Bars 0..37 include an early BUY/SELL cycle followed by a rally & hold across
+        # bar 38 (2:1 SPLIT where raw close halves 220 -> 110) and bar 42 (DIVIDEND).
+        csv_lines = ["timestamp,open,high,low,close,volume"]
+        cur = date(2026, 2, 2)
+        closes: list[Decimal] = []
+        pattern = (
+            [200, 198, 196, 194, 192]
+            + [202, 206, 210, 214, 218, 222, 224, 226]
+            + [205, 195, 185, 178, 175, 174, 173, 172]
+            + [185, 192, 200, 208, 212, 214, 216, 218, 219, 220]
+            + [220] * 7
+        )
+        assert len(pattern) == 38
+        # Bars 38..59: 2:1 split at bar 38 (close = 110, then dividend = 5 at bar 42 -> 105)
+        after_pattern = [110, 110, 111, 112] + [105] * 18
+        for p_int in pattern + after_pattern:
+            closes.append(Decimal(str(p_int)))
+
+        idx_written = 0
+        while idx_written < len(closes):
+            if cur.weekday() < 5:
+                c = closes[idx_written]
+                csv_lines.append(
+                    f"{cur.isoformat()},{c},{c + Decimal('2')},{c - Decimal('2')},{c},10000"
+                )
+                idx_written += 1
+            cur += timedelta(days=1)
+        csv_text = "\n".join(csv_lines) + "\n"
+
+        MarketDataIngestionService(inst_svc).ingest_batch(
+            session,
+            inst_id,
+            CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d"),
+        )
+        raw_ds = ds_svc.import_csv_dataset(
+            session, instrument_id=inst_id, timeframe="1d", csv_text=csv_text
+        ).dataset
+        _, _, raw_bars = ds_svc.load_market_bars(session, raw_ds.id)
+        ist = ZoneInfo("Asia/Kolkata")
+        split_ex_date = raw_bars[38].timestamp.astimezone(ist).date()
+        div_ex_date = raw_bars[42].timestamp.astimezone(ist).date()
+
+        engine = BacktestingEngine(
+            settings=Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False),
+            dataset_service=ds_svc,
+        )
+        # Baseline run BEFORE recording bar 38 SPLIT and bar 42 DIVIDEND
+        bt_before = engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+            initial_capital=Decimal("100000"),
+            slippage_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.0"),
+        )
+
+        # Now record intra-period bar 38 2:1 SPLIT and bar 42 cash DIVIDEND=5
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="SPLIT",
+            ex_date=split_ex_date,
+            ratio=Decimal("2"),
+            verification_status="UNVERIFIED_MANUAL",
+        )
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="DIVIDEND",
+            ex_date=div_ex_date,
+            cash_amount=Decimal("5"),
+            verification_status="UNVERIFIED_MANUAL",
+        )
+        session.flush()
+
+        bt_pit = engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+            initial_capital=Decimal("100000"),
+            slippage_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.0"),
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            include_dividend_adjustments=True,
+        )
+
+        assert bt_pit.assumptions["ca_accounting_model"] == (
+            "RAW_EXECUTION_PER_BAR_AS_OF_CA_ACCOUNTING"
+        )
+
+        # 1. Every bar STRICTLY BEFORE split_ex_date (indices 0..37) MUST be bit-for-bit identical:
+        eq_before = list(
+            session.execute(
+                select(BacktestEquityPointModel)
+                .where(
+                    BacktestEquityPointModel.backtest_run_id == bt_before.id,
+                    BacktestEquityPointModel.bar_index < 38,
+                )
+                .order_by(BacktestEquityPointModel.bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+        eq_pit_pre = list(
+            session.execute(
+                select(BacktestEquityPointModel)
+                .where(
+                    BacktestEquityPointModel.backtest_run_id == bt_pit.id,
+                    BacktestEquityPointModel.bar_index < 38,
+                )
+                .order_by(BacktestEquityPointModel.bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+        assert len(eq_before) == 38 and len(eq_pit_pre) == 38
+        for eb, ep in zip(eq_before, eq_pit_pre, strict=True):
+            assert ep.position_quantity == eb.position_quantity
+            assert ep.cash_balance == eb.cash_balance
+            assert ep.equity == eb.equity
+
+        pre_trades_before = [
+            t for t in engine.list_trades(session, bt_before.id) if t.exit_bar_index < 38
+        ]
+        pre_trades_pit = [
+            t for t in engine.list_trades(session, bt_pit.id) if t.exit_bar_index < 38
+        ]
+        assert len(pre_trades_before) >= 1
+        assert [
+            (
+                t.entry_bar_index,
+                t.exit_bar_index,
+                t.quantity,
+                t.entry_price,
+                t.exit_price,
+                t.net_pnl,
+            )
+            for t in pre_trades_pit
+        ] == [
+            (
+                t.entry_bar_index,
+                t.exit_bar_index,
+                t.quantity,
+                t.entry_price,
+                t.exit_price,
+                t.net_pnl,
+            )
+            for t in pre_trades_before
+        ]
+
+        # 2. On bar 38 (split ex_date), open position scales 2x on raw unadjusted bars cleanly,
+        # preserving equity across the split and crediting dividend on bar 42
+        eq_pit_post = list(
+            session.execute(
+                select(BacktestEquityPointModel)
+                .where(
+                    BacktestEquityPointModel.backtest_run_id == bt_pit.id,
+                    BacktestEquityPointModel.bar_index.in_([37, 38, 42]),
+                )
+                .order_by(BacktestEquityPointModel.bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+        pt37, pt38, pt42 = eq_pit_post
+        assert pt37.position_quantity > Decimal("0")
+        assert pt38.position_quantity == pt37.position_quantity * Decimal("2")
+        assert pt38.equity == pt37.equity  # 2x shares * 110 == 1x shares * 220 + same cash
+        assert int(str(bt_pit.metrics["splits_applied_count"])) == 1
+        assert Decimal(
+            str(bt_pit.metrics["dividends_received"])
+        ) == pt42.position_quantity * Decimal("5")
+        assert Decimal(str(bt_pit.metrics["dividends_received"])) > Decimal("0")
     finally:
         session.close()

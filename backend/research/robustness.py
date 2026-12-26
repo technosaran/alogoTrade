@@ -1662,6 +1662,7 @@ class RobustnessAnalysisService:
                         risk_config=risk_config,
                         gap_policy=ctx.gap_policy,
                         corporate_actions=ctx.corporate_actions,
+                        point_in_time_ca_events=ctx.point_in_time_ca_events,
                         dataset_checksum_sha256=ctx.dataset.checksum_sha256,
                         dataset_status=ctx.dataset.status,
                     )
@@ -2220,6 +2221,22 @@ class RobustnessAnalysisService:
                                         str(raw_rc.get("max_drawdown_pct", "0.95"))
                                     ),
                                 )
+                            opt_ca_prov = assump.get("ca_adjustment_provenance")
+                            opt_adj_mode = (
+                                str(opt_ca_prov.get("adjustment_mode", "DATASET_DEFAULT"))
+                                if isinstance(opt_ca_prov, dict)
+                                else "DATASET_DEFAULT"
+                            )
+                            opt_ca_pol = (
+                                str(opt_ca_prov.get("eligibility_policy", "VERIFIED_ONLY"))
+                                if isinstance(opt_ca_prov, dict)
+                                else "VERIFIED_ONLY"
+                            )
+                            opt_inc_div = (
+                                bool(opt_ca_prov.get("include_dividends", False))
+                                if isinstance(opt_ca_prov, dict)
+                                else False
+                            )
                             sim_ctx = load_simulation_context(
                                 session,
                                 dataset_id=src_exp.dataset_id,
@@ -2229,6 +2246,9 @@ class RobustnessAnalysisService:
                                 fee_schedule_code=str(assump.get("fee_schedule_id"))
                                 if assump.get("fee_schedule_id")
                                 else None,
+                                adjustment_mode=opt_adj_mode,
+                                ca_eligibility_policy=opt_ca_pol,
+                                include_dividend_adjustments=opt_inc_div,
                             )
                             # Evaluate train & val separately across purge_bars (matches optimizer)
                             wu_b = int(str(cfg.get("warmup_bars", 0)))
@@ -2263,6 +2283,7 @@ class RobustnessAnalysisService:
                                         risk_config=opt_rc,
                                         gap_policy=sim_ctx.gap_policy,
                                         corporate_actions=sim_ctx.corporate_actions,
+                                        point_in_time_ca_events=sim_ctx.point_in_time_ca_events,
                                         eval_start_bar_index=0,
                                     )
                                     sim_val = self._engine.simulate_in_memory(
@@ -2282,6 +2303,7 @@ class RobustnessAnalysisService:
                                         risk_config=opt_rc,
                                         gap_policy=sim_ctx.gap_policy,
                                         corporate_actions=sim_ctx.corporate_actions,
+                                        point_in_time_ca_events=sim_ctx.point_in_time_ca_events,
                                         eval_start_bar_index=val_start_idx - val_ctx_start,
                                     )
                                     t_rets: list[float] = []

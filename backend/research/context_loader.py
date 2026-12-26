@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session
 
 from backend.backtesting.engine import CorporateActionSpec
-from backend.core.domain import FeeSchedule, InstrumentSpec, MarketBar
+from backend.core.domain import FeeSchedule, InstrumentSpec, MarketBar, PointInTimeCaEvent
 from backend.core.exceptions import ConflictError, DomainValidationError
 from backend.core.money import ZERO, format_decimal, round_money
 from backend.execution.fees import FeeScheduleService
@@ -87,6 +87,7 @@ class ResolvedSimulationContext:
     corporate_actions: list[CorporateActionSpec]
     gap_policy: str
     ca_adjustment_provenance: dict[str, object] | None = None
+    point_in_time_ca_events: tuple[PointInTimeCaEvent, ...] = ()
 
 
 def extract_ca_provenance_for_research(
@@ -175,7 +176,7 @@ def load_simulation_context(
     fees = FeeScheduleService()
     calendars = MarketCalendarService()
 
-    dataset, instrument, bars, ca_provenance = datasets.load_market_bars_with_ca_provenance(
+    dataset, instrument, bars, ca_provenance, pit_events = datasets.load_simulation_market_bars(
         session,
         dataset_id,
         start=start_timestamp,
@@ -247,6 +248,7 @@ def load_simulation_context(
         corporate_actions=ca_list,
         gap_policy=clean_gap_policy,
         ca_adjustment_provenance=ca_provenance,
+        point_in_time_ca_events=pit_events,
     )
 
 

@@ -23,6 +23,7 @@ from backend.core.domain import (
     MarketBar,
     OrderSide,
     OrderType,
+    PointInTimeCaEvent,
 )
 from backend.core.exceptions import (
     DomainValidationError,
@@ -144,7 +145,7 @@ class _CausalBarPrefixView(Sequence[MarketBar]):
 
     __slots__ = ("_bars", "_length")
 
-    def __init__(self, bars: tuple[MarketBar, ...], length: int) -> None:
+    def __init__(self, bars: Sequence[MarketBar], length: int) -> None:
         self._bars = bars
         self._length = length
 
@@ -160,7 +161,7 @@ class _CausalBarPrefixView(Sequence[MarketBar]):
     def __getitem__(self, index: int | slice) -> MarketBar | tuple[MarketBar, ...]:
         if isinstance(index, slice):
             start, stop, step = index.indices(self._length)
-            return self._bars[start:stop:step]
+            return tuple(self._bars[i] for i in range(start, stop, step))
         norm = index + self._length if index < 0 else index
         if norm < 0 or norm >= self._length:
             raise IndexError("Causal bar prefix index out of range.")
@@ -353,8 +354,8 @@ class BacktestingEngine:
         effective_risk = risk_config or BacktestRiskConfig()
         effective_risk.validate(initial_capital)
 
-        dataset, instrument, bars, ca_provenance = (
-            self._datasets.load_market_bars_with_ca_provenance(
+        dataset, instrument, bars, ca_provenance, pit_ca_events = (
+            self._datasets.load_simulation_market_bars(
                 session,
                 dataset_id,
                 start=start_timestamp,
@@ -503,6 +504,7 @@ class BacktestingEngine:
             gap_policy=clean_gap_policy,
             risk_free_rate=risk_free_rate,
             corporate_actions=ca_list,
+            point_in_time_ca_events=pit_ca_events,
             exec_bars=exec_bars,
             exec_timeframe=exec_timeframe,
             execution_dataset_id=execution_dataset_id,
@@ -637,6 +639,7 @@ class BacktestingEngine:
         gap_policy: str = "REJECT_INCOMPLETE",
         risk_free_rate: Decimal = ZERO,
         corporate_actions: Sequence[CorporateActionSpec] = (),
+        point_in_time_ca_events: Sequence[PointInTimeCaEvent] = (),
         exec_bars: Sequence[MarketBar] = (),
         exec_timeframe: str | None = None,
         execution_dataset_id: uuid.UUID | None = None,
@@ -664,6 +667,11 @@ class BacktestingEngine:
             )
 
         ca_list = list(corporate_actions)
+        pit_list = list(point_in_time_ca_events)
+        if ca_list and pit_list:
+            raise DomainValidationError(
+                "Cannot mix manual corporate_actions with dynamic DB point_in_time_ca_events."
+            )
         seen_ca_keys: set[tuple[date, str]] = set()
         for ca in ca_list:
             ca.validate()
@@ -696,15 +704,28 @@ class BacktestingEngine:
         splits_applied_count = 0
         total_traded_notional = ZERO
 
-        ca_by_date: dict[date, list[CorporateActionSpec]] = {}
+        ca_by_date: dict[date, list[tuple[str, Decimal, Decimal]]] = {}
+        _ca_sort_order = {"SPLIT": 0, "BONUS": 1, "RIGHTS": 2, "DIVIDEND": 3}
         for ca in ca_list:
-            ca_by_date.setdefault(ca.ex_date, []).append(ca)
+            ca_by_date.setdefault(ca.ex_date, []).append(
+                (
+                    ca.action_type,
+                    ca.ratio if ca.action_type == "SPLIT" else Decimal("1"),
+                    ca.ratio if ca.action_type == "DIVIDEND" else ZERO,
+                )
+            )
+        for ev in pit_list:
+            ca_by_date.setdefault(ev.ex_date, []).append(
+                (ev.action_type, ev.share_multiplier, ev.cash_per_share)
+            )
         applied_ca_dates: set[date] = set()
         sub_ptr = 0
 
         peak_equity = cash_balance
         tz = ZoneInfo(spec.timezone)
         daily_pnl_map: dict[date, Decimal] = {}
+        pit_prefix_bars: list[MarketBar] = []
+        last_active_pit_count = -1
 
         pending_order: _PendingBacktestOrder | None = None
         order_records: list[BacktestOrderModel] = []
@@ -737,13 +758,13 @@ class BacktestingEngine:
                 applied_ca_dates.add(local_day)
                 day_actions = sorted(
                     ca_by_date[local_day],
-                    key=lambda item: 0 if item.action_type == "SPLIT" else 1,
+                    key=lambda item: _ca_sort_order.get(item[0], 99),
                 )
-                for ca in day_actions:
-                    if ca.action_type == "SPLIT":
+                for ev_type, share_mult, cash_per_share in day_actions:
+                    if ev_type in {"SPLIT", "BONUS"} and share_mult != Decimal("1"):
                         splits_applied_count += 1
                         if position_qty > ZERO:
-                            raw_scaled = position_qty * ca.ratio
+                            raw_scaled = position_qty * share_mult
                             scaled_lots = quantize_to_step(
                                 raw_scaled, spec.lot_size, rounding=ROUND_DOWN
                             )
@@ -778,22 +799,22 @@ class BacktestingEngine:
                                 accum_entry_slip = ZERO
                         if pending_order is not None:
                             pending_order.quantity = quantize_to_step(
-                                pending_order.quantity * ca.ratio,
+                                pending_order.quantity * share_mult,
                                 spec.lot_size,
                                 rounding=ROUND_DOWN,
                             )
                             pending_order.filled_quantity = quantize_to_step(
-                                pending_order.filled_quantity * ca.ratio,
+                                pending_order.filled_quantity * share_mult,
                                 spec.lot_size,
                                 rounding=ROUND_DOWN,
                             )
                             if pending_order.limit_price is not None:
                                 pending_order.limit_price = round_money(
-                                    pending_order.limit_price / ca.ratio
+                                    pending_order.limit_price / share_mult
                                 )
                             if pending_order.stop_price is not None:
                                 pending_order.stop_price = round_money(
-                                    pending_order.stop_price / ca.ratio
+                                    pending_order.stop_price / share_mult
                                 )
                             if (
                                 pending_order.quantity <= ZERO
@@ -811,13 +832,13 @@ class BacktestingEngine:
                                     )
                                 )
                                 pending_order = None
-                    elif ca.action_type == "DIVIDEND" and position_qty > ZERO:
-                        cash_div = round_money(position_qty * ca.ratio)
-                        cash_balance = round_money(cash_balance + cash_div)
-                        dividends_received = round_money(dividends_received + cash_div)
-                        realized_gross_pnl = round_money(realized_gross_pnl + cash_div)
-                        realized_net_pnl = round_money(realized_net_pnl + cash_div)
-                        daily_pnl_map[local_day] = round_money(daily_pnl_map[local_day] + cash_div)
+                    elif cash_per_share > ZERO and position_qty > ZERO:
+                        cash_ca = round_money(position_qty * cash_per_share)
+                        cash_balance = round_money(cash_balance + cash_ca)
+                        dividends_received = round_money(dividends_received + cash_ca)
+                        realized_gross_pnl = round_money(realized_gross_pnl + cash_ca)
+                        realized_net_pnl = round_money(realized_net_pnl + cash_ca)
+                        daily_pnl_map[local_day] = round_money(daily_pnl_map[local_day] + cash_ca)
 
             # ------------------------------------------------------------------
             # STEP A: Execute pending orders eligible from prior bar (t - 1)
@@ -1080,10 +1101,48 @@ class BacktestingEngine:
             if idx >= len(bars) - 1:
                 continue
 
+            if pit_list:
+                active_pit = [ev for ev in pit_list if ev.ex_date <= local_day]
+                if len(active_pit) != last_active_pit_count:
+                    pit_prefix_bars = []
+                    for j in range(idx + 1):
+                        b_raw = bars_tuple[j]
+                        b_date = b_raw.timestamp.astimezone(tz).date()
+                        cum_factor = Decimal("1")
+                        for ev in active_pit:
+                            if b_date < ev.ex_date:
+                                cum_factor = cum_factor * ev.price_factor
+                        if cum_factor == Decimal("1"):
+                            pit_prefix_bars.append(b_raw)
+                        else:
+                            pit_prefix_bars.append(
+                                MarketBar(
+                                    instrument=b_raw.instrument,
+                                    timestamp=b_raw.timestamp,
+                                    open=(b_raw.open * cum_factor).quantize(Decimal("0.00000001")),
+                                    high=(b_raw.high * cum_factor).quantize(Decimal("0.00000001")),
+                                    low=(b_raw.low * cum_factor).quantize(Decimal("0.00000001")),
+                                    close=(b_raw.close * cum_factor).quantize(
+                                        Decimal("0.00000001")
+                                    ),
+                                    volume=(
+                                        (b_raw.volume / cum_factor).quantize(Decimal("0.00000001"))
+                                        if cum_factor > ZERO
+                                        else b_raw.volume
+                                    ),
+                                )
+                            )
+                    last_active_pit_count = len(active_pit)
+                else:
+                    pit_prefix_bars.append(bar)
+                prefix_view = _CausalBarPrefixView(pit_prefix_bars, len(pit_prefix_bars))
+            else:
+                prefix_view = _CausalBarPrefixView(bars_tuple, idx + 1)
+
             ctx = StrategyContext(
                 instrument=spec,
                 timeframe=timeframe,
-                bars_up_to_now=_CausalBarPrefixView(bars_tuple, idx + 1),
+                bars_up_to_now=prefix_view,
                 position_quantity=position_qty,
                 available_cash=cash_balance,
                 equity_value=equity,
@@ -1339,7 +1398,13 @@ class BacktestingEngine:
             }
 
         computed_extra_notes = list(extra_notes)
-        if splits_applied_count > 0:
+        if pit_list:
+            computed_extra_notes.append(
+                "Per-bar point-in-time corporate-action accounting active: fills, cash, and "
+                "holdings execute on raw market bars with ex-date position/cash adjustments, "
+                "while strategy indicators see strictly causal as-of bars (ex_date <= bar_date)."
+            )
+        elif splits_applied_count > 0:
             computed_extra_notes.append(
                 "Corporate actions (splits) applied to unadjusted bars: strategy indicators may "
                 "experience step discontinuities across ex-dates unless pre-adjusted data is used."
@@ -1420,12 +1485,22 @@ class BacktestingEngine:
             "subbar_primary_fallback_disabled": execution_dataset_id is not None,
             "missing_subbar_windows_skipped": missing_subbar_windows,
             "session_minutes_per_day": session_minutes,
-            "corporate_actions_count": len(ca_list),
+            "corporate_actions_count": len(ca_list) + len(pit_list),
+            "ca_accounting_model": (
+                "RAW_EXECUTION_PER_BAR_AS_OF_CA_ACCOUNTING"
+                if pit_list
+                else ("MANUAL_RAW_POSITION_CASH_ACCOUNTING" if ca_list else "DATASET_NATIVE")
+            ),
             "corporate_actions_provenance": (
-                "Manually supplied corporate-action overrides (explicit user/caller provenance; "
-                "unverified against external automated corporate-action feed)."
-                if ca_list
-                else "None supplied (relying on dataset is_adjusted provenance)."
+                "Canonical DB corporate actions applied point-in-time per bar "
+                "(raw execution + CA position/cash accounting + causal as-of indicator series)."
+                if pit_list
+                else (
+                    "Manually supplied corporate-action overrides (explicit user/caller "
+                    "provenance; unverified against external automated corporate-action feed)."
+                    if ca_list
+                    else "None supplied (relying on dataset is_adjusted provenance)."
+                )
             ),
             "fee_schedule_code": fee_schedule.schedule_id,
             "fees_are_estimate": fee_schedule.is_estimate,
