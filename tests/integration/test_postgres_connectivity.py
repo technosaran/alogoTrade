@@ -2980,7 +2980,31 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                         reporting_timezone="Asia/Kolkata",
                         environment=ExecutionEnvironment.PAPER,
                     )
+                    from sqlalchemy import func as sa_func
+                    from sqlalchemy import select as sa_select
+
                     from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+                    from backend.storage.models.portfolio import (
+                        JournalEntryModel,
+                        LedgerPostingModel,
+                    )
+
+                    def _counts() -> tuple[int, int]:
+                        je_n = int(
+                            sess.execute(
+                                sa_select(sa_func.count(JournalEntryModel.id)).where(
+                                    JournalEntryModel.account_id == acct.id
+                                )
+                            ).scalar_one()
+                        )
+                        lp_n = int(
+                            sess.execute(
+                                sa_select(sa_func.count(LedgerPostingModel.id)).where(
+                                    LedgerPostingModel.account_id == acct.id
+                                )
+                            ).scalar_one()
+                        )
+                        return je_n, lp_n
 
                     fill_time = datetime(2026, 2, 9, 10, 0, tzinfo=UTC)
                     ord_id = uuid.uuid4()
@@ -3051,7 +3075,9 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                         order_reserved_remaining=Decimal("0"),
                         occurred_at=fill_time,
                     )
-                    # Insufficient cash fails closed by default
+                    assert _counts() == (2, 4)
+
+                    # Insufficient cash fails closed without creating journal entries or postings
                     with pytest.raises(DomainValidationError, match="Insufficient unreserved cash"):
                         ledger.apply_corporate_action(
                             sess,
@@ -3064,6 +3090,8 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                             subscription_price=Decimal("150"),
                             idempotency_key="pg-rights-fail",
                         )
+                    assert _counts() == (2, 4)
+
                     # allow_partial_subscription=True subscribes affordable lots (13 * 150)
                     ca_sub = ledger.apply_corporate_action(
                         sess,
@@ -3081,8 +3109,9 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                     assert ca_sub.subscribed_quantity == Decimal("13")
                     assert ca_sub.cash_delta_amount == Decimal("-1950.00")
                     assert acct.cash_balance == Decimal("50.00")
+                    assert _counts() == (3, 6)
 
-                    # Replay idempotency
+                    # Replay idempotency must not duplicate journal entries or postings
                     ca_replay = ledger.apply_corporate_action(
                         sess,
                         account_id=acct.id,
@@ -3098,6 +3127,7 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                     )
                     assert ca_replay.id == ca_sub.id
                     assert acct.cash_balance == Decimal("50.00")
+                    assert _counts() == (3, 6)
 
                     # Explicit SELL_ENTITLEMENT
                     ca_sale = ledger.apply_corporate_action(
@@ -3115,6 +3145,7 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                     assert ca_sale.entitled_quantity == Decimal("23")
                     assert ca_sale.applied_cash_amount == Decimal("230.00")
                     assert acct.cash_balance == Decimal("280.00")
+                    assert _counts() == (4, 8)
 
                     # Explicit EXPIRE
                     ca_exp = ledger.apply_corporate_action(
@@ -3130,13 +3161,53 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                     )
                     assert ca_exp.post_action_quantity == Decimal("93")
                     assert acct.cash_balance == Decimal("280.00")
+                    assert _counts() == (4, 8)
 
-                    assert ledger.verify_trial_balance(sess, acct.id).is_balanced is True
+                    # Explicit IGNORE
+                    ca_ign = ledger.apply_corporate_action(
+                        sess,
+                        account_id=acct.id,
+                        instrument_id=inst.id,
+                        action_type="RIGHTS",
+                        ex_date=date(2026, 2, 27),
+                        ratio=Decimal("0.25"),
+                        rights_policy="IGNORE",
+                        idempotency_key="pg-rights-ign-1",
+                        effective_at=datetime(2026, 2, 27, 4, 0, tzinfo=UTC),
+                    )
+                    assert ca_ign.post_action_quantity == Decimal("93")
+                    assert ca_ign.applied_cash_amount == Decimal("0")
+                    assert acct.cash_balance == Decimal("280.00")
+                    assert _counts() == (4, 8)
+
+                    # Full sufficient-cash SUBSCRIBE (allow_partial_subscription=False: 4 * 50)
+                    ca_full = ledger.apply_corporate_action(
+                        sess,
+                        account_id=acct.id,
+                        instrument_id=inst.id,
+                        action_type="RIGHTS",
+                        ex_date=date(2026, 3, 2),
+                        ratio=Decimal("0.05"),
+                        rights_policy="SUBSCRIBE",
+                        subscription_price=Decimal("50"),
+                        allow_partial_subscription=False,
+                        idempotency_key="pg-rights-sub-full",
+                        effective_at=datetime(2026, 3, 2, 4, 0, tzinfo=UTC),
+                    )
+                    assert ca_full.entitled_quantity == Decimal("4")
+                    assert ca_full.subscribed_quantity == Decimal("4")
+                    assert ca_full.cash_delta_amount == Decimal("-200.00")
+                    assert acct.cash_balance == Decimal("80.00")
+                    assert _counts() == (5, 10)
+
+                    tb = ledger.verify_trial_balance(sess, acct.id)
+                    assert tb.is_balanced is True
                     rep = ExecutionReconciliationService(settings=lp_settings).reconcile_account(
                         sess, account_id=acct.id, persist=False
                     )
                     assert rep.discrepancy_count == 0, rep.discrepancies
                     assert rep.status == "BALANCED"
+                    assert rep.ledger_balance == rep.cash_balance == Decimal("80.00")
                     sess.commit()
             finally:
                 lp_mgr.dispose()
