@@ -2980,12 +2980,62 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                         reporting_timezone="Asia/Kolkata",
                         environment=ExecutionEnvironment.PAPER,
                     )
+                    from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+
+                    fill_time = datetime(2026, 2, 9, 10, 0, tzinfo=UTC)
+                    ord_id = uuid.uuid4()
+                    fill_id = uuid.uuid4()
+                    sess.add(
+                        OrderModel(
+                            id=ord_id,
+                            account_id=acct.id,
+                            instrument_id=inst.id,
+                            paper_session_id=None,
+                            idempotency_key=f"ord-{ord_id}",
+                            client_order_id=f"cli-{ord_id}",
+                            request_hash="a" * 64,
+                            environment="PAPER",
+                            strategy_id="pg_rights_test",
+                            side="BUY",
+                            order_type="MARKET",
+                            time_in_force="DAY",
+                            quantity=Decimal("80"),
+                            filled_quantity=Decimal("80"),
+                            status="FILLED",
+                            fee_schedule_code="ZERO_FEE",
+                            reserved_cash_amount=Decimal("0"),
+                            created_at=fill_time,
+                            updated_at=fill_time,
+                        )
+                    )
+                    sess.flush()
+                    sess.add(
+                        OrderFillModel(
+                            id=fill_id,
+                            order_id=ord_id,
+                            external_fill_id=f"ext-{fill_id}",
+                            fill_quantity=Decimal("80"),
+                            fill_price=Decimal("100"),
+                            reference_price=Decimal("100"),
+                            slippage_bps=Decimal("0"),
+                            slippage_cost=Decimal("0"),
+                            commission=Decimal("0"),
+                            tax_cost=Decimal("0"),
+                            exchange_fee=Decimal("0"),
+                            other_charges=Decimal("0"),
+                            fee_schedule_code="ZERO_FEE",
+                            fees_are_estimate=False,
+                            net_cash_delta=Decimal("-8000"),
+                            filled_at=fill_time,
+                        )
+                    )
+                    sess.flush()
                     ledger.apply_fill_settlement(
                         sess,
                         account_id=acct.id,
                         instrument=inst,
-                        order_id=uuid.uuid4(),
-                        fill_id=uuid.uuid4(),
+                        order_id=ord_id,
+                        fill_id=fill_id,
                         side=OrderSide.BUY,
                         fill_quantity=Decimal("80"),
                         fill_price=Decimal("100"),
@@ -2996,10 +3046,10 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                             exchange_fee=Decimal("0"),
                             other_charges=Decimal("0"),
                             is_estimate=False,
-                            schedule_id="ZERO",
+                            schedule_id="ZERO_FEE",
                         ),
                         order_reserved_remaining=Decimal("0"),
-                        occurred_at=datetime(2026, 2, 9, 10, 0, tzinfo=UTC),
+                        occurred_at=fill_time,
                     )
                     # Insufficient cash fails closed by default
                     with pytest.raises(DomainValidationError, match="Insufficient unreserved cash"):
@@ -3085,7 +3135,8 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                     rep = ExecutionReconciliationService(settings=lp_settings).reconcile_account(
                         sess, account_id=acct.id, persist=False
                     )
-                    assert rep.status == "BALANCED" and rep.discrepancy_count == 0
+                    assert rep.discrepancy_count == 0, rep.discrepancies
+                    assert rep.status == "BALANCED"
                     sess.commit()
             finally:
                 lp_mgr.dispose()
