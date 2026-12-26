@@ -293,6 +293,10 @@ class StrategyOptimizationService:
         corporate_actions: Sequence[CorporateActionSpec] = (),
         start_timestamp: datetime | None = None,
         end_timestamp: datetime | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
         execution_mode: str = "SYNC",
         session_factory: sessionmaker[Session] | None = None,
         idempotency_key: str | None = None,
@@ -323,6 +327,10 @@ class StrategyOptimizationService:
             gap_policy=gap_policy,
             fee_schedule_code=fee_schedule_code,
             corporate_actions=corporate_actions,
+            adjustment_mode=adjustment_mode,
+            ca_eligibility_policy=ca_eligibility_policy,
+            include_unverified_ca=include_unverified_ca,
+            include_dividend_adjustments=include_dividend_adjustments,
         )
         strategy_meta = StrategyRegistry.get_metadata(strategy_id)
         candidates, cartesian_total, pruned_count = generate_candidate_trials(
@@ -417,6 +425,7 @@ class StrategyOptimizationService:
                 "gap_policy": ctx.gap_policy,
                 "start_timestamp": ctx.bars[0].timestamp.isoformat() if ctx.bars else None,
                 "end_timestamp": ctx.bars[-1].timestamp.isoformat() if ctx.bars else None,
+                "ca_adjustment_provenance": ctx.ca_adjustment_provenance,
                 "risk_config": serialize_json_value(
                     {
                         "max_position_pct": risk_config.max_position_pct,

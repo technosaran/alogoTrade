@@ -71,7 +71,14 @@ export function MarketDataDashboard() {
   const [caExDate, setCaExDate] = React.useState<string>("2026-06-01");
   const [caRatio, setCaRatio] = React.useState<string>("2.0");
   const [caCash, setCaCash] = React.useState<string>("0");
+  const [caSubPrice, setCaSubPrice] = React.useState<string>("");
+  const [caRightsExisting, setCaRightsExisting] = React.useState<string>("");
+  const [caRightsNew, setCaRightsNew] = React.useState<string>("");
   const [caNote, setCaNote] = React.useState<string>("");
+  const [adjIncludeDividends, setAdjIncludeDividends] = React.useState<boolean>(false);
+  const [adjPolicy, setAdjPolicy] = React.useState<"VERIFIED_ONLY" | "INCLUDE_UNVERIFIED">(
+    "VERIFIED_ONLY",
+  );
 
   const applyResults = React.useCallback(
     (
@@ -192,9 +199,19 @@ export function MarketDataDashboard() {
     }
   }
 
-  async function handleLoadAdjusted(instrumentId: string) {
+  async function handleLoadAdjusted(
+    instrumentId: string,
+    overridePolicy?: "VERIFIED_ONLY" | "INCLUDE_UNVERIFIED",
+    overrideDiv?: boolean,
+  ) {
     setErrorMessage(null);
-    const res = await fetchAdjustedBars(instrumentId, timeframe);
+    const pol = overridePolicy ?? adjPolicy;
+    const incDiv = overrideDiv ?? adjIncludeDividends;
+    const res = await fetchAdjustedBars(instrumentId, timeframe, {
+      includeDividends: incDiv,
+      eligibilityPolicy: pol,
+      includeUnverified: pol === "INCLUDE_UNVERIFIED",
+    });
     if (res.ok && res.payload?.data) {
       setAdjustedSeries(res.payload.data);
     } else {
@@ -263,10 +280,22 @@ export function MarketDataDashboard() {
       ex_date: caExDate,
       ratio: caRatio,
       cash_amount: caCash,
+      ...(caActionType === "RIGHTS" && caSubPrice.trim()
+        ? { subscription_price: caSubPrice.trim() }
+        : {}),
+      ...(caActionType === "RIGHTS" && caRightsExisting.trim() && caRightsNew.trim()
+        ? {
+            rights_existing_shares: caRightsExisting.trim(),
+            rights_new_shares: caRightsNew.trim(),
+          }
+        : {}),
       note: caNote,
     });
     if (res.ok) {
       setCaNote("");
+      setCaSubPrice("");
+      setCaRightsExisting("");
+      setCaRightsNew("");
       setStatusMessage("Corporate action recorded as UNVERIFIED_MANUAL.");
       await loadAll();
     } else {
@@ -527,14 +556,167 @@ export function MarketDataDashboard() {
           {adjustedSeries && (
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">
-                  Raw vs Adjusted Series ({adjustedSeries.bars.length} bars)
-                </CardTitle>
-                <CardDescription>
-                  Immutable raw OHLCV compared alongside backward split/bonus adjustment factors.
-                </CardDescription>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-base">
+                      Raw vs Adjusted Series ({adjustedSeries.bars.length} bars)
+                    </CardTitle>
+                    <CardDescription>
+                      Methodology: {adjustedSeries.methodology_version} · Policy:{" "}
+                      {adjustedSeries.eligibility_policy}
+                    </CardDescription>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <Badge
+                      variant={
+                        adjustedSeries.is_verified_adjustment ? "success" : "warning"
+                      }
+                    >
+                      {adjustedSeries.is_verified_adjustment
+                        ? "VERIFIED ADJUSTMENT"
+                        : "EXPLORATORY / UNVERIFIED"}
+                    </Badge>
+                    <Badge
+                      variant={
+                        adjustedSeries.adjustment_available ? "secondary" : "destructive"
+                      }
+                    >
+                      {adjustedSeries.adjustment_available
+                        ? "ADJUSTMENT AVAILABLE"
+                        : "MISSING DATA / UNAVAILABLE"}
+                    </Badge>
+                    <select
+                      aria-label="Adjustment Eligibility Policy"
+                      className="rounded-md border border-border bg-background px-2 py-1"
+                      value={adjPolicy}
+                      onChange={(e) => {
+                        const next = e.target.value as
+                          | "VERIFIED_ONLY"
+                          | "INCLUDE_UNVERIFIED";
+                        setAdjPolicy(next);
+                        void handleLoadAdjusted(
+                          adjustedSeries.instrument_id,
+                          next,
+                          adjIncludeDividends,
+                        );
+                      }}
+                    >
+                      <option value="VERIFIED_ONLY">VERIFIED_ONLY (Default)</option>
+                      <option value="INCLUDE_UNVERIFIED">
+                        INCLUDE_UNVERIFIED (Exploratory)
+                      </option>
+                    </select>
+                    <label className="flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={adjIncludeDividends}
+                        onChange={(e) => {
+                          const nextDiv = e.target.checked;
+                          setAdjIncludeDividends(nextDiv);
+                          void handleLoadAdjusted(
+                            adjustedSeries.instrument_id,
+                            adjPolicy,
+                            nextDiv,
+                          );
+                        }}
+                      />
+                      Dividends
+                    </label>
+                  </div>
+                </div>
               </CardHeader>
-              <CardContent className="overflow-x-auto text-xs">
+              <CardContent className="space-y-4 overflow-x-auto text-xs">
+                {adjustedSeries.warnings.length > 0 && (
+                  <div className="space-y-1">
+                    {adjustedSeries.warnings.map((w, i) => (
+                      <div
+                        key={`adj-warn-${i}`}
+                        className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5"
+                      >
+                        {w}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {adjustedSeries.unavailable_actions.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="font-semibold">Unavailable Adjustments (Withheld)</p>
+                    {adjustedSeries.unavailable_actions.map((u) => (
+                      <div
+                        key={u.id}
+                        className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5"
+                      >
+                        <strong>
+                          {u.action_type} ({u.ex_date}) · {u.reason_code}:
+                        </strong>{" "}
+                        {u.summary}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="rounded border border-border/60 p-2.5">
+                    <p className="mb-1.5 font-semibold">
+                      Applied Actions ({adjustedSeries.applied_actions.length})
+                    </p>
+                    {adjustedSeries.applied_actions.length === 0 ? (
+                      <p className="text-muted-foreground">No adjustments applied.</p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {adjustedSeries.applied_actions.map((a) => (
+                          <li key={a.id} className="rounded border border-border/40 p-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium">
+                                {a.ex_date} · {a.action_type} ({a.methodology}) · factor=
+                                {a.single_event_factor}
+                              </span>
+                              <Badge variant={a.is_verified ? "success" : "warning"}>
+                                {a.verification_status}
+                              </Badge>
+                            </div>
+                            {a.methodology === "RIGHTS_TERP" && (
+                              <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+                                TERP={String(a.calculation_details.terp ?? "—")} (P=
+                                {String(a.calculation_details.previous_close_P ?? "—")}, N=
+                                {String(a.calculation_details.existing_shares_N ?? "—")}, R=
+                                {String(a.calculation_details.new_shares_R ?? "—")}, S=
+                                {String(a.calculation_details.subscription_price_S ?? "—")})
+                              </p>
+                            )}
+                            {a.methodology === "PROPORTIONAL_DIVIDEND" && (
+                              <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+                                P={String(a.calculation_details.previous_close_P ?? "—")}, D=
+                                {String(a.calculation_details.cash_dividend_D ?? "—")}
+                              </p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  <div className="rounded border border-border/60 p-2.5">
+                    <p className="mb-1.5 font-semibold">
+                      Excluded Actions ({adjustedSeries.excluded_actions.length})
+                    </p>
+                    {adjustedSeries.excluded_actions.length === 0 ? (
+                      <p className="text-muted-foreground">No excluded actions.</p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {adjustedSeries.excluded_actions.map((ex) => (
+                          <li key={ex.id} className="rounded border border-border/40 p-1.5">
+                            <span className="font-medium">
+                              {ex.ex_date} · {ex.action_type} ({ex.verification_status})
+                            </span>
+                            <p className="text-muted-foreground">{ex.reason}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+
                 <table className="w-full text-left">
                   <thead>
                     <tr className="border-b border-border text-muted-foreground">
@@ -846,6 +1028,31 @@ export function MarketDataDashboard() {
                   value={caNote}
                   onChange={(e) => setCaNote(e.target.value)}
                 />
+                {caActionType === "RIGHTS" && (
+                  <>
+                    <input
+                      aria-label="Rights Subscription Price"
+                      className="rounded-md border border-border bg-background px-2 py-1.5"
+                      placeholder="Subscription Price S"
+                      value={caSubPrice}
+                      onChange={(e) => setCaSubPrice(e.target.value)}
+                    />
+                    <input
+                      aria-label="Rights Existing Shares N"
+                      className="rounded-md border border-border bg-background px-2 py-1.5"
+                      placeholder="Existing Shares N"
+                      value={caRightsExisting}
+                      onChange={(e) => setCaRightsExisting(e.target.value)}
+                    />
+                    <input
+                      aria-label="Rights New Shares R"
+                      className="rounded-md border border-border bg-background px-2 py-1.5"
+                      placeholder="New Rights Shares R"
+                      value={caRightsNew}
+                      onChange={(e) => setCaRightsNew(e.target.value)}
+                    />
+                  </>
+                )}
                 <div className="flex gap-2 sm:col-span-5">
                   <Button type="submit" size="sm" disabled={!selectedInstrumentId}>
                     Record Corporate Action

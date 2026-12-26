@@ -310,6 +310,10 @@ class BacktestingEngine:
         corporate_actions: Sequence[CorporateActionSpec] = (),
         start_timestamp: datetime | None = None,
         end_timestamp: datetime | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
         reproduced_from_run_id: uuid.UUID | None = None,
         request_id: str = "system",
     ) -> BacktestRunModel:
@@ -347,11 +351,17 @@ class BacktestingEngine:
         effective_risk = risk_config or BacktestRiskConfig()
         effective_risk.validate(initial_capital)
 
-        dataset, instrument, bars = self._datasets.load_market_bars(
-            session,
-            dataset_id,
-            start=start_timestamp,
-            end=end_timestamp,
+        dataset, instrument, bars, ca_provenance = (
+            self._datasets.load_market_bars_with_ca_provenance(
+                session,
+                dataset_id,
+                start=start_timestamp,
+                end=end_timestamp,
+                adjustment_mode=adjustment_mode,
+                ca_eligibility_policy=ca_eligibility_policy,
+                include_unverified_ca=include_unverified_ca,
+                include_dividend_adjustments=include_dividend_adjustments,
+            )
         )
 
         # Reject corrupted/invalid-timestamp/partial datasets unconditionally.
@@ -386,7 +396,7 @@ class BacktestingEngine:
             raise DomainValidationError(
                 "At least 2 chronological market bars are required to simulate next-bar execution."
             )
-        if ca_list and dataset.is_adjusted:
+        if ca_list and (dataset.is_adjusted or ca_provenance is not None):
             raise DomainValidationError(
                 "Cannot apply corporate_actions to a dataset with is_adjusted=True."
             )
@@ -497,6 +507,10 @@ class BacktestingEngine:
             extra_notes=extra_notes,
         )
 
+        run_assumptions = dict(sim.assumptions)
+        if ca_provenance is not None:
+            run_assumptions["ca_adjustment_provenance"] = ca_provenance
+
         now_utc = datetime.now(UTC)
         run_model = BacktestRunModel(
             id=sim.run_id,
@@ -520,7 +534,7 @@ class BacktestingEngine:
             session_minutes_per_day=session_minutes,
             corporate_actions=[ca.to_json_dict() for ca in ca_list] if ca_list else None,
             risk_config=sim.risk_config_snapshot,
-            assumptions=sim.assumptions,
+            assumptions=run_assumptions,
             metrics=sim.metrics,
             gap_policy=clean_gap_policy,
             execution_model=EXECUTION_MODEL_VERSION,

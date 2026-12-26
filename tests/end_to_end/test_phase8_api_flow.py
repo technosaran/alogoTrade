@@ -151,10 +151,23 @@ def test_phase8_market_data_api_end_to_end(tmp_path: Path) -> None:
         assert ca_resp.status_code == 201
         assert ca_resp.json()["data"]["verification_status"] == "UNVERIFIED_MANUAL"
 
-        adj_resp = client.get(
+        # Default VERIFIED_ONLY fails closed on manual actions
+        adj_strict = client.get(
             f"/api/v1/market-data/adjusted-bars?instrument_id={inst_id}&timeframe=1d"
         )
+        assert adj_strict.status_code == 200
+        assert adj_strict.json()["data"]["eligibility_policy"] == "VERIFIED_ONLY"
+        assert len(adj_strict.json()["data"]["applied_actions"]) == 0
+        assert len(adj_strict.json()["data"]["excluded_actions"]) == 1
+        assert Decimal(adj_strict.json()["data"]["bars"][0]["adjusted_close"]) == Decimal("1800")
+
+        # Explicit exploratory opt-in applies manual split with provenance
+        adj_resp = client.get(
+            f"/api/v1/market-data/adjusted-bars?instrument_id={inst_id}&timeframe=1d"
+            "&eligibility_policy=INCLUDE_UNVERIFIED&include_unverified=true"
+        )
         assert adj_resp.status_code == 200
+        assert adj_resp.json()["data"]["is_verified_adjustment"] is False
         bars_adj = adj_resp.json()["data"]["bars"]
         assert Decimal(bars_adj[0]["raw_close"]) == Decimal("1800")
         assert Decimal(bars_adj[0]["adjusted_close"]) == Decimal("900")
@@ -180,5 +193,66 @@ def test_phase8_market_data_api_end_to_end(tmp_path: Path) -> None:
         assert lc_resp.status_code == 200
         assert lc_resp.json()["data"]["lifecycle_status"] == "SUSPENDED"
         assert lc_resp.json()["data"]["is_active"] is False
+
+        # 8. Rights TERP via API + research dataset adjustment derivation + adjusted indicators
+        rights_resp = client.post(
+            "/api/v1/market-data/corporate-actions",
+            json={
+                "instrument_id": inst_id,
+                "action_type": "RIGHTS",
+                "ex_date": "2026-01-13",
+                "subscription_price": "800",
+                "rights_existing_shares": "4",
+                "rights_new_shares": "1",
+                "note": "1-for-4 rights @ 800",
+            },
+        )
+        assert rights_resp.status_code == 201
+        rights_data = rights_resp.json()["data"]
+        assert Decimal(rights_data["subscription_price"]) == Decimal("800")
+
+        ds_resp = client.post(
+            "/api/v1/research/datasets/import",
+            json={
+                "instrument_id": inst_id,
+                "timeframe": "1d",
+                "csv_text": (
+                    "timestamp,open,high,low,close,volume\n"
+                    "2026-01-08,1800,1810,1790,1800,1000\n"
+                    "2026-01-09,1805,1820,1795,1800,1100\n"
+                    "2026-01-12,900,910,890,900,1500\n"
+                    "2026-01-13,880,890,870,880,1400\n"
+                    "2026-01-14,885,895,875,890,1300\n"
+                ),
+                "source": "local_csv",
+            },
+        )
+        assert ds_resp.status_code == 201
+        raw_ds_id = ds_resp.json()["data"]["dataset"]["id"]
+
+        adj_ds_resp = client.post(
+            f"/api/v1/research/datasets/{raw_ds_id}/adjust",
+            json={
+                "eligibility_policy": "INCLUDE_UNVERIFIED",
+                "include_unverified": True,
+                "include_dividend_adjustments": True,
+            },
+        )
+        assert adj_ds_resp.status_code == 201
+        adj_ds = adj_ds_resp.json()["data"]["dataset"]
+        assert adj_ds["is_adjusted"] is True
+        assert adj_ds["parent_dataset_id"] == raw_ds_id
+        assert adj_ds["adjustment_metadata_json"]["is_verified_adjustment"] is False
+        assert len(adj_ds["adjustment_metadata_json"]["applied_ca_ids"]) == 2
+
+        ind_resp = client.get(
+            f"/api/v1/research/indicators?dataset_id={raw_ds_id}&indicators=sma&sma_period=2"
+            "&adjustment_mode=CA_ADJUSTED&eligibility_policy=INCLUDE_UNVERIFIED"
+            "&include_unverified_ca=true"
+        )
+        assert ind_resp.status_code == 200
+        ind_prov = ind_resp.json()["data"]["adjustment_provenance"]
+        assert ind_prov["is_verified_adjustment"] is False
+        assert len(ind_prov["applied_ca_ids"]) == 2
 
     _run_with_client(tmp_path, _verify)

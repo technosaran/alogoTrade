@@ -37,6 +37,7 @@ class IndicatorCalculationResult:
     timestamps: tuple[datetime, ...]
     closes: tuple[Decimal, ...]
     series: dict[str, tuple[Decimal | None, ...]]
+    adjustment_provenance: dict[str, object] | None = None
 
 
 class ResearchIndicatorService:
@@ -64,6 +65,10 @@ class ResearchIndicatorService:
         volume_ma_period: int = 20,
         start: datetime | None = None,
         end: datetime | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
     ) -> IndicatorCalculationResult:
         """Compute requested indicators strictly from dataset OHLCV history."""
         if not indicators:
@@ -75,8 +80,15 @@ class ResearchIndicatorService:
                 f"Unsupported indicator(s) {unknown}; valid: {sorted(SUPPORTED_INDICATORS)}."
             )
 
-        dataset, _inst, bars = self._datasets.load_market_bars(
-            session, dataset_id, start=start, end=end
+        dataset, _inst, bars, ca_prov = self._datasets.load_market_bars_with_ca_provenance(
+            session,
+            dataset_id,
+            start=start,
+            end=end,
+            adjustment_mode=adjustment_mode,
+            ca_eligibility_policy=ca_eligibility_policy,
+            include_unverified_ca=include_unverified_ca,
+            include_dividend_adjustments=include_dividend_adjustments,
         )
         series = self.compute_indicator_map(
             bars,
@@ -100,6 +112,7 @@ class ResearchIndicatorService:
             timestamps=tuple(b.timestamp for b in bars),
             closes=tuple(b.close for b in bars),
             series=series,
+            adjustment_provenance=ca_prov,
         )
 
     @staticmethod

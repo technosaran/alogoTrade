@@ -258,6 +258,7 @@ class ExecutionAnalysisService:
                 "actual_historical_broker_costs": (
                     "Unavailable (offline research simulation; no real broker executions)"
                 ),
+                "ca_adjustment_provenance": ctx.ca_adjustment_provenance,
             },
             "zero_friction_reference_return_pct": format_decimal(gross_baseline_ret)
             if gross_baseline_ret is not None

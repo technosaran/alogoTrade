@@ -294,6 +294,7 @@ class StrategyEvaluationService:
             "auto_deployment_permitted": False,
             "live_trading_enabled": False,
             "exposure_policy": "1x long-only, cash-settled; no leverage or short selling",
+            "ca_adjustment_provenance": ctx.ca_adjustment_provenance,
             "reproducibility_inputs": serialize_json_value(repro_seed_input),
         }
 

@@ -7,9 +7,11 @@ import io
 import json
 import re
 from urllib.parse import urlparse
+import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from backend.core.domain import MarketCalendarOverride, TradingCalendarSpec
@@ -402,50 +404,80 @@ class MarketCalendarService:
     def seed_defaults(self, session: Session) -> None:
         """Idempotently seed default exchange calendars without altering attested/verified rows."""
         now_utc = datetime.now(UTC)
+        dialect_name = session.get_bind().dialect.name
+        reason = (
+            "Seeded bundled 2026 baseline sample calendar "
+            "(unverified; not suitable for VERIFIED market-hours enforcement)."
+        )
         for cal in DEFAULT_CALENDARS:
             existing = session.get(TradingCalendarModel, cal.code)
             if existing is None:
-                reason = (
-                    "Seeded bundled 2026 baseline sample calendar "
-                    "(unverified; not suitable for VERIFIED market-hours enforcement)."
-                )
-                session.add(
-                    TradingCalendarModel(
-                        code=cal.code,
-                        exchange=cal.exchange,
-                        timezone=cal.timezone,
-                        session_open_local=cal.session_open_local,
-                        session_close_local=cal.session_close_local,
-                        trading_weekdays=list(cal.trading_weekdays),
-                        version=cal.version,
-                        coverage_start_date=cal.coverage_start_date,
-                        coverage_end_date=cal.coverage_end_date,
-                        verification_status="SAMPLE_DEFAULT",
-                        source_name="Bundled Phase 1 Sample Calendar",
-                        verification_method="BUNDLED_SAMPLE",
-                        imported_at=now_utc,
-                        imported_by="system",
-                        status_change_reason=reason,
-                        updated_at=now_utc,
+                if dialect_name == "postgresql":
+                    inserted_code = session.execute(
+                        pg_insert(TradingCalendarModel)
+                        .values(
+                            code=cal.code,
+                            exchange=cal.exchange,
+                            timezone=cal.timezone,
+                            session_open_local=cal.session_open_local,
+                            session_close_local=cal.session_close_local,
+                            trading_weekdays=list(cal.trading_weekdays),
+                            version=cal.version,
+                            coverage_start_date=cal.coverage_start_date,
+                            coverage_end_date=cal.coverage_end_date,
+                            verification_status="SAMPLE_DEFAULT",
+                            source_name="Bundled Phase 1 Sample Calendar",
+                            verification_method="BUNDLED_SAMPLE",
+                            imported_at=now_utc,
+                            imported_by="system",
+                            status_change_reason=reason,
+                            updated_at=now_utc,
+                        )
+                        .on_conflict_do_nothing(index_elements=["code"])
+                        .returning(TradingCalendarModel.code)
+                    ).scalar_one_or_none()
+                    should_add_history = inserted_code is not None
+                else:
+                    session.add(
+                        TradingCalendarModel(
+                            code=cal.code,
+                            exchange=cal.exchange,
+                            timezone=cal.timezone,
+                            session_open_local=cal.session_open_local,
+                            session_close_local=cal.session_close_local,
+                            trading_weekdays=list(cal.trading_weekdays),
+                            version=cal.version,
+                            coverage_start_date=cal.coverage_start_date,
+                            coverage_end_date=cal.coverage_end_date,
+                            verification_status="SAMPLE_DEFAULT",
+                            source_name="Bundled Phase 1 Sample Calendar",
+                            verification_method="BUNDLED_SAMPLE",
+                            imported_at=now_utc,
+                            imported_by="system",
+                            status_change_reason=reason,
+                            updated_at=now_utc,
+                        )
                     )
-                )
-                session.flush()
-                session.add(
-                    CalendarVerificationHistoryModel(
-                        calendar_code=cal.code,
-                        calendar_version=cal.version,
-                        previous_status=None,
-                        new_status="SAMPLE_DEFAULT",
-                        coverage_start_date=cal.coverage_start_date,
-                        coverage_end_date=cal.coverage_end_date,
-                        source_name="Bundled Phase 1 Sample Calendar",
-                        verification_method="BUNDLED_SAMPLE",
-                        actor="system",
-                        reason=reason,
-                        imported_at=now_utc,
-                        recorded_at=now_utc,
+                    session.flush()
+                    should_add_history = True
+
+                if should_add_history:
+                    session.add(
+                        CalendarVerificationHistoryModel(
+                            calendar_code=cal.code,
+                            calendar_version=cal.version,
+                            previous_status=None,
+                            new_status="SAMPLE_DEFAULT",
+                            coverage_start_date=cal.coverage_start_date,
+                            coverage_end_date=cal.coverage_end_date,
+                            source_name="Bundled Phase 1 Sample Calendar",
+                            verification_method="BUNDLED_SAMPLE",
+                            actor="system",
+                            reason=reason,
+                            imported_at=now_utc,
+                            recorded_at=now_utc,
+                        )
                     )
-                )
             elif (
                 existing.verification_status == "SAMPLE_DEFAULT"
                 and existing.coverage_start_date is None
@@ -456,14 +488,12 @@ class MarketCalendarService:
         session.flush()
 
         for ov in DEFAULT_CALENDAR_OVERRIDES:
-            stmt = select(CalendarOverrideModel).where(
-                CalendarOverrideModel.calendar_code == ov.calendar_code,
-                CalendarOverrideModel.session_date == ov.session_date,
-            )
-            if session.execute(stmt).scalar_one_or_none() is None:
-                ov_type = ov.override_type or ("HOLIDAY" if ov.is_closed else "SPECIAL_SESSION")
-                session.add(
-                    CalendarOverrideModel(
+            ov_type = ov.override_type or ("HOLIDAY" if ov.is_closed else "SPECIAL_SESSION")
+            if dialect_name == "postgresql":
+                session.execute(
+                    pg_insert(CalendarOverrideModel)
+                    .values(
+                        id=uuid.uuid4(),
                         calendar_code=ov.calendar_code,
                         session_date=ov.session_date,
                         name=ov.name,
@@ -472,8 +502,28 @@ class MarketCalendarService:
                         open_local=ov.open_local,
                         close_local=ov.close_local,
                         version=ov.version,
+                        created_at=now_utc,
                     )
+                    .on_conflict_do_nothing(index_elements=["calendar_code", "session_date"])
                 )
+            else:
+                stmt = select(CalendarOverrideModel).where(
+                    CalendarOverrideModel.calendar_code == ov.calendar_code,
+                    CalendarOverrideModel.session_date == ov.session_date,
+                )
+                if session.execute(stmt).scalar_one_or_none() is None:
+                    session.add(
+                        CalendarOverrideModel(
+                            calendar_code=ov.calendar_code,
+                            session_date=ov.session_date,
+                            name=ov.name,
+                            override_type=ov_type,
+                            is_closed=ov.is_closed,
+                            open_local=ov.open_local,
+                            close_local=ov.close_local,
+                            version=ov.version,
+                        )
+                    )
         session.flush()
 
     def get_calendar(self, session: Session, calendar_code: str) -> TradingCalendarModel:
@@ -517,15 +567,56 @@ class MarketCalendarService:
         end_date: date | None = None,
         limit: int = 200,
     ) -> list[CalendarOverrideModel]:
-        """Return persisted calendar holiday/early-close/special-session overrides."""
-        cal = self.get_calendar(session, calendar_code)
-        stmt = select(CalendarOverrideModel).where(CalendarOverrideModel.calendar_code == cal.code)
-        if start_date is not None:
-            stmt = stmt.where(CalendarOverrideModel.session_date >= start_date)
-        if end_date is not None:
-            stmt = stmt.where(CalendarOverrideModel.session_date <= end_date)
-        stmt = stmt.order_by(CalendarOverrideModel.session_date.asc()).limit(limit)
-        return list(session.execute(stmt).scalars().all())
+        """Return calendar holiday/early-close/special-session overrides read-only."""
+        clean_code = calendar_code.strip().upper()
+        db_cal = session.get(TradingCalendarModel, clean_code)
+        default_cal = next((c for c in DEFAULT_CALENDARS if c.code == clean_code), None)
+        if db_cal is None and default_cal is None:
+            raise ResourceNotFoundError(f"Trading calendar '{calendar_code}' not found.")
+
+        persisted: list[CalendarOverrideModel] = []
+        if db_cal is not None:
+            stmt = select(CalendarOverrideModel).where(
+                CalendarOverrideModel.calendar_code == db_cal.code
+            )
+            if start_date is not None:
+                stmt = stmt.where(CalendarOverrideModel.session_date >= start_date)
+            if end_date is not None:
+                stmt = stmt.where(CalendarOverrideModel.session_date <= end_date)
+            persisted = list(
+                session.execute(stmt.order_by(CalendarOverrideModel.session_date.asc()))
+                .scalars()
+                .all()
+            )
+
+        by_date: dict[date, CalendarOverrideModel] = {row.session_date: row for row in persisted}
+        if db_cal is None or db_cal.verification_status == "SAMPLE_DEFAULT":
+            now_utc = datetime.now(UTC)
+            for ov in DEFAULT_CALENDAR_OVERRIDES:
+                if ov.calendar_code != clean_code or ov.session_date in by_date:
+                    continue
+                if start_date is not None and ov.session_date < start_date:
+                    continue
+                if end_date is not None and ov.session_date > end_date:
+                    continue
+                ov_type = ov.override_type or ("HOLIDAY" if ov.is_closed else "SPECIAL_SESSION")
+                by_date[ov.session_date] = CalendarOverrideModel(
+                    id=uuid.uuid5(
+                        uuid.NAMESPACE_DNS, f"{clean_code}:{ov.session_date.isoformat()}"
+                    ),
+                    calendar_code=ov.calendar_code,
+                    session_date=ov.session_date,
+                    name=ov.name,
+                    override_type=ov_type,
+                    is_closed=ov.is_closed,
+                    open_local=ov.open_local,
+                    close_local=ov.close_local,
+                    version=ov.version,
+                    created_at=now_utc,
+                )
+
+        ordered = sorted(by_date.values(), key=lambda r: r.session_date)
+        return ordered[:limit]
 
     def upsert_override(
         self,

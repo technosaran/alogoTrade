@@ -46,13 +46,23 @@ from tests.integration.db_safety import (
 
 
 def test_alembic_offline_sql_generation() -> None:
-    """Alembic offline upgrade & 0018/0017/0016 downgrade SQL runs without an active DB."""
+    """Alembic offline upgrade & 0019/0018/0017/0016 downgrade SQL runs without an active DB."""
     alembic_cfg = Config("alembic.ini")
     alembic_cfg.set_main_option(
         "sqlalchemy.url",
         "postgresql+psycopg://quant_user:placeholder@127.0.0.1:5432/quant_trading",
     )
     command.heads(alembic_cfg)
+    command.upgrade(
+        alembic_cfg,
+        "0018_phase8_market_data_infra:0019_phase8_ca_remediation",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0019_phase8_ca_remediation:0018_phase8_market_data_infra",
+        sql=True,
+    )
     command.upgrade(
         alembic_cfg,
         "0017_phase7_research_engine:0018_phase8_market_data_infra",
@@ -2410,6 +2420,16 @@ def _verify_least_privilege_runtime_role_postgres(
                 assert p8_ing_svc.query_bars(p8_sess, p8_inst.id, timeframe="1d")[
                     0
                 ].close == Decimal("1800")
+                from backend.market_data.datasets import HistoricalDatasetService
+
+                bhav3 = NseBhavcopyCsvAdapter().parse_bhavcopy_csv(
+                    "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+                    "PGP8INFY,EQ,860,870,855,864,12000,13-JAN-2026\n",
+                    p8_spec,
+                )
+                sum_pg3 = p8_ing_svc.ingest_batch(p8_sess, p8_inst.id, bhav3, ingest_actor="pg16")
+                assert sum_pg3.bars_inserted == 1
+
                 ca_svc = CorporateActionRegistryService(p8_inst_svc)
                 ca_svc.record_action(
                     p8_sess,
@@ -2418,8 +2438,48 @@ def _verify_least_privilege_runtime_role_postgres(
                     ex_date=date(2026, 1, 12),
                     ratio=Decimal("2"),
                 )
-                adj_pts, _ = ca_svc.compute_adjusted_series(p8_sess, p8_inst.id, timeframe="1d")
-                assert adj_pts[0].adjusted_close == Decimal("900.00000000")
+                ca_svc.record_action(
+                    p8_sess,
+                    instrument_id=p8_inst.id,
+                    action_type="RIGHTS",
+                    ex_date=date(2026, 1, 13),
+                    subscription_price=Decimal("720"),
+                    rights_existing_shares=Decimal("4"),
+                    rights_new_shares=Decimal("1"),
+                )
+                adj_strict = ca_svc.compute_adjusted_series(p8_sess, p8_inst.id, timeframe="1d")
+                assert len(adj_strict.applied_actions) == 0
+                assert len(adj_strict.excluded_actions) == 2
+                adj_res = ca_svc.compute_adjusted_series(
+                    p8_sess, p8_inst.id, timeframe="1d", include_unverified=True
+                )
+                assert adj_res.is_verified_adjustment is False
+                # Split factor 0.5 * Rights TERP factor ((900*4+720)/5/900 = 0.96) = 0.48
+                assert adj_res.bars[0].adjusted_close == Decimal("864.00000000")
+                assert adj_res.bars[1].adjusted_close == Decimal("864.00000000")
+
+                p8_ds_svc = HistoricalDatasetService(p8_inst_svc)
+                p8_raw_ds = p8_ds_svc.import_csv_dataset(
+                    p8_sess,
+                    instrument_id=p8_inst.id,
+                    timeframe="1d",
+                    csv_text=(
+                        "timestamp,open,high,low,close,volume\n"
+                        "2026-01-09,1800,1820,1790,1800,5000\n"
+                        "2026-01-12,900,915,890,900,10000\n"
+                        "2026-01-13,860,870,855,864,12000\n"
+                    ),
+                )
+                p8_adj_ds = p8_ds_svc.derive_adjusted_dataset(
+                    p8_sess,
+                    raw_dataset_id=p8_raw_ds.dataset.id,
+                    eligibility_policy="INCLUDE_UNVERIFIED",
+                    include_unverified=True,
+                )
+                assert p8_adj_ds.parent_dataset_id == p8_raw_ds.dataset.id
+                assert p8_adj_ds.adjustment_metadata_json is not None
+                p8_applied = p8_adj_ds.adjustment_metadata_json["applied_ca_ids"]
+                assert isinstance(p8_applied, list) and len(p8_applied) == 2
                 p8_sess.commit()
 
             # Real PostgreSQL ACL, sequence, function, default-ACL & future-object restore parity

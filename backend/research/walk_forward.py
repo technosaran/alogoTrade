@@ -181,6 +181,10 @@ class WalkForwardService:
         corporate_actions: Sequence[CorporateActionSpec] = (),
         start_timestamp: datetime | None = None,
         end_timestamp: datetime | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
         random_seed: int | None = None,
         enforce_non_overlapping_oos: bool = False,
         execution_mode: str = "SYNC",
@@ -211,6 +215,10 @@ class WalkForwardService:
             gap_policy=gap_policy,
             fee_schedule_code=fee_schedule_code,
             corporate_actions=corporate_actions,
+            adjustment_mode=adjustment_mode,
+            ca_eligibility_policy=ca_eligibility_policy,
+            include_unverified_ca=include_unverified_ca,
+            include_dividend_adjustments=include_dividend_adjustments,
         )
         strategy_meta = StrategyRegistry.get_metadata(strategy_id)
         if candidate_params_list and axes:
@@ -329,6 +337,8 @@ class WalkForwardService:
             "gap_policy": ctx.gap_policy,
             "exposure_policy": "1x long-only, cash-settled; no leverage or short selling",
         }
+        if ctx.ca_adjustment_provenance is not None:
+            assumptions["ca_adjustment_provenance"] = ctx.ca_adjustment_provenance
         config_snapshot = {
             "name": name,
             "execution_mode": clean_exec_mode,

@@ -24,6 +24,7 @@ from backend.research.context_loader import (
     OBJECTIVE_METRICS,
     ResearchConcurrencyGuard,
     canonical_params_hash,
+    extract_ca_provenance_for_research,
     extract_objective_score,
     load_simulation_context,
     serialize_json_value,
@@ -1169,6 +1170,9 @@ class RobustnessAnalysisService:
             "trade_resampling_model": "FIXED_POSITION_ADDITIVE_PNL",
             "return_resampling_model": "GEOMETRIC_COMPOUNDED_RETURNS",
             "source_experiment_id": str(src_exp.id) if src_exp else None,
+            "ca_adjustment_provenance": extract_ca_provenance_for_research(
+                session, backtest_run=loaded_run, experiment=src_exp
+            ),
             "disclaimer": (
                 "Monte Carlo distributions reflect historical sample resampling and do NOT "
                 "guarantee future returns or drawdown limits."
@@ -1462,6 +1466,9 @@ class RobustnessAnalysisService:
             "random_seed": random_seed,
             "min_trades_threshold": MIN_BOOTSTRAP_TRADES,
             "min_returns_threshold": MIN_BOOTSTRAP_RETURNS,
+            "ca_adjustment_provenance": extract_ca_provenance_for_research(
+                session, backtest_run=loaded_run, experiment=src_exp
+            ),
             "disclaimer": (
                 "Bootstrap percentile CIs depend on stationarity assumptions and do not "
                 "guarantee future bounds."
@@ -1911,6 +1918,7 @@ class RobustnessAnalysisService:
             "gap_policy": ctx.gap_policy,
             "slippage_bps": format_decimal(slippage_bps),
             "fee_schedule_id": ctx.fee_schedule.schedule_id,
+            "ca_adjustment_provenance": ctx.ca_adjustment_provenance,
         }
         summary = {
             "baseline_params": serialize_json_value(base_strat.params),
@@ -2302,6 +2310,7 @@ class RobustnessAnalysisService:
         conc_trade_pnls: list[float] = [float(x) for x in trade_pnls] if trade_pnls else []
         conc_trade_ts: list[datetime] | None = None
         conc_cap = 100_000.0
+        src_exp_meta: ResearchExperimentModel | None = None
         if source_experiment_id is not None:
             src_exp_meta = session.get(ResearchExperimentModel, source_experiment_id)
             if src_exp_meta is not None:
@@ -2549,6 +2558,9 @@ class RobustnessAnalysisService:
             "annualization_basis": annualization_basis,
             "effective_trials_tested": effective_trials,
             "multiple_testing_awareness": f"Evaluated against {effective_trials} trial(s).",
+            "ca_adjustment_provenance": extract_ca_provenance_for_research(
+                session, backtest_run=loaded_run, experiment=src_exp_meta
+            ),
             "disclaimer": "Statistical overfitting diagnostics cannot prove future OOS edge.",
         }
         if pbo_matrix is not None and int(pbo_matrix.size) <= 25_000:

@@ -63,6 +63,14 @@ class HistoricalDatasetModel(Base):
     source: Mapped[str] = mapped_column(String(64), nullable=False)
     license_note: Mapped[str] = mapped_column(String(255), nullable=False)
     is_adjusted: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=False)
+    parent_dataset_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(),
+        ForeignKey("historical_datasets.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    adjustment_metadata_json: Mapped[dict[str, object] | None] = mapped_column(
+        JSON_VARIANT_TYPE, nullable=True
+    )
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     record_count: Mapped[int] = mapped_column(Integer(), nullable=False)
     accepted_count: Mapped[int] = mapped_column(Integer(), nullable=False)

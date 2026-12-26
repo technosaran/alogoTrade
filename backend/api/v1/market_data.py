@@ -12,11 +12,13 @@ from backend.api.deps import AppSettings, DbSession, RequestId
 from backend.api.v1.schemas import (
     AdjustedBarPointResponse,
     AdjustedSeriesResponse,
+    AppliedCorporateActionResponse,
     CorporateActionAttestRequest,
     CorporateActionCreateRequest,
     CorporateActionDiscrepancyResponse,
     CorporateActionResponse,
     DataQualityEventResponse,
+    ExcludedCorporateActionResponse,
     IngestionRunResponse,
     IngestionSummaryResponse,
     IngestMarketDataRequest,
@@ -25,6 +27,7 @@ from backend.api.v1.schemas import (
     OhlcvBarResponse,
     ProviderCapabilitiesResponse,
     ProviderHealthResponse,
+    UnavailableCorporateActionResponse,
 )
 from backend.core.exceptions import DomainValidationError
 from backend.core.responses import ApiResponse, build_success_response
@@ -220,27 +223,42 @@ def get_adjusted_market_bars(
     start: datetime | None = None,
     end: datetime | None = None,
     include_dividends: bool = False,
-    limit: Annotated[int, Query(ge=1, le=2000)] = 500,
+    eligibility_policy: str = "VERIFIED_ONLY",
+    include_unverified: bool = False,
+    limit: Annotated[int | None, Query(ge=1, le=5000)] = None,
 ) -> ApiResponse[AdjustedSeriesResponse]:
-    """Return raw and split/bonus-adjusted OHLCV series computed dynamically from canonical CAs."""
-    points, actions = CorporateActionRegistryService().compute_adjusted_series(
+    """Return raw and CA-adjusted OHLCV bars enforcing explicit eligibility rules."""
+    result = CorporateActionRegistryService().compute_adjusted_series(
         session,
         instrument_id,
         timeframe=timeframe,
         start=start,
         end=end,
         include_dividends=include_dividends,
+        eligibility_policy=eligibility_policy,
+        include_unverified=include_unverified,
         limit=limit,
     )
     return build_success_response(
         data=AdjustedSeriesResponse(
-            instrument_id=instrument_id,
-            timeframe=timeframe.strip(),
-            include_dividends=include_dividends,
+            instrument_id=result.instrument_id,
+            timeframe=result.timeframe,
+            eligibility_policy=result.eligibility_policy,
+            include_dividends=result.include_dividends,
+            methodology_version=result.methodology_version,
+            is_verified_adjustment=result.is_verified_adjustment,
+            adjustment_available=result.adjustment_available,
             applied_actions=[
-                CorporateActionResponse.model_validate(a, from_attributes=True) for a in actions
+                AppliedCorporateActionResponse(**asdict(a)) for a in result.applied_actions
             ],
-            bars=[AdjustedBarPointResponse(**asdict(p)) for p in points],
+            excluded_actions=[
+                ExcludedCorporateActionResponse(**asdict(e)) for e in result.excluded_actions
+            ],
+            unavailable_actions=[
+                UnavailableCorporateActionResponse(**asdict(u)) for u in result.unavailable_actions
+            ],
+            warnings=list(result.warnings),
+            bars=[AdjustedBarPointResponse(**asdict(p)) for p in result.bars],
         ),
         request_id=request_id,
         version=settings.APP_VERSION,
@@ -416,6 +434,9 @@ def record_corporate_action(
         ex_date=body.ex_date,
         ratio=body.ratio,
         cash_amount=body.cash_amount,
+        subscription_price=body.subscription_price,
+        rights_existing_shares=body.rights_existing_shares,
+        rights_new_shares=body.rights_new_shares,
         record_date=body.record_date,
         effective_date=body.effective_date,
         new_symbol=body.new_symbol,
@@ -458,7 +479,7 @@ def list_corporate_actions(
     action_type: str | None = None,
     start_date: date | None = None,
     end_date: date | None = None,
-    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    limit: Annotated[int, Query(ge=1, le=2000)] = 200,
 ) -> ApiResponse[list[CorporateActionResponse]]:
     """List canonical instrument corporate actions chronologically."""
     rows = CorporateActionRegistryService().list_actions(

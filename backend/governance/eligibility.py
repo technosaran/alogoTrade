@@ -395,22 +395,66 @@ class ResearchEligibilityEvaluator:
         )
 
         # 7. Corporate action handling
-        raw_ca = (version.execution_assumptions_json or {}).get("corporate_actions")
+        exec_assump = version.execution_assumptions_json or {}
+        raw_ca = exec_assump.get("corporate_actions")
         ca_count = len(raw_ca) if isinstance(raw_ca, list) else 0
-        add_check(
-            "corporate_action_handling",
-            "DATA",
-            "PASS" if (dataset.is_adjusted or ca_count > 0) else "REVIEW_REQUIRED",
-            (
-                "Dataset/backtest includes explicit corporate-action provenance."
-                if (dataset.is_adjusted or ca_count > 0)
-                else (
-                    "Unadjusted dataset with 0 declared split/dividend actions; "
-                    "reviewer should confirm."
-                )
-            ),
-            {"dataset_is_adjusted": dataset.is_adjusted, "declared_actions_count": ca_count},
+        ds_adj_meta = getattr(dataset, "adjustment_metadata_json", None)
+        bt_adj_meta = exec_assump.get("ca_adjustment_provenance")
+        adj_meta = (
+            bt_adj_meta
+            if isinstance(bt_adj_meta, dict)
+            else (ds_adj_meta if isinstance(ds_adj_meta, dict) else None)
         )
+        if adj_meta is not None:
+            is_verified_adj = bool(adj_meta.get("is_verified_adjustment", False))
+            adj_available = bool(adj_meta.get("adjustment_available", True))
+            el_pol = str(adj_meta.get("eligibility_policy", "VERIFIED_ONLY"))
+            applied_ca_ids = adj_meta.get("applied_ca_ids", [])
+            applied_cnt = len(applied_ca_ids) if isinstance(applied_ca_ids, list) else 0
+            if not adj_available:
+                ca_status = "BLOCKED"
+                ca_reason = (
+                    "Adjusted dataset/backtest had unavailable corporate-action factors "
+                    "(missing prior close, subscription price, or invalid dividend)."
+                )
+            elif not is_verified_adj or el_pol == "INCLUDE_UNVERIFIED":
+                ca_status = "REVIEW_REQUIRED"
+                ca_reason = (
+                    f"Adjusted dataset/backtest applied {applied_cnt} exploratory/unverified "
+                    f"corporate action(s) under policy={el_pol}; not independently verified."
+                )
+            else:
+                ca_status = "PASS"
+                ca_reason = (
+                    f"Adjusted dataset provenance verified cleanly under policy={el_pol} "
+                    f"(applied_ca_count={applied_cnt})."
+                )
+            add_check(
+                "corporate_action_handling",
+                "DATA",
+                ca_status,
+                ca_reason,
+                {
+                    "dataset_is_adjusted": dataset.is_adjusted,
+                    "declared_actions_count": ca_count,
+                    "ca_adjustment_provenance": adj_meta,
+                },
+            )
+        else:
+            add_check(
+                "corporate_action_handling",
+                "DATA",
+                "PASS" if (dataset.is_adjusted or ca_count > 0) else "REVIEW_REQUIRED",
+                (
+                    "Dataset/backtest includes explicit corporate-action provenance."
+                    if (dataset.is_adjusted or ca_count > 0)
+                    else (
+                        "Unadjusted dataset with 0 declared split/dividend actions; "
+                        "reviewer should confirm."
+                    )
+                ),
+                {"dataset_is_adjusted": dataset.is_adjusted, "declared_actions_count": ca_count},
+            )
 
         # 8. Fee & slippage assumptions
         slip_ok = version.slippage_bps > ZERO

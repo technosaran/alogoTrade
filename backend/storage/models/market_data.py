@@ -171,10 +171,29 @@ class InstrumentCorporateActionModel(Base):
         CheckConstraint("ratio > 0", name="inst_ca_ratio_positive"),
         CheckConstraint("cash_amount >= 0", name="inst_ca_cash_non_negative"),
         CheckConstraint(
+            "subscription_price IS NULL OR subscription_price > 0",
+            name="inst_ca_subscription_price_positive",
+        ),
+        CheckConstraint(
+            "rights_existing_shares IS NULL OR rights_existing_shares > 0",
+            name="inst_ca_rights_existing_positive",
+        ),
+        CheckConstraint(
+            "rights_new_shares IS NULL OR rights_new_shares > 0",
+            name="inst_ca_rights_new_positive",
+        ),
+        CheckConstraint(
             "verification_status IN ('UNVERIFIED_MANUAL', 'USER_ATTESTED', 'VERIFIED')",
             name="inst_ca_verification_valid",
         ),
         Index("ix_inst_ca_lookup", "instrument_id", "ex_date"),
+        Index(
+            "ix_inst_ca_chronological",
+            "instrument_id",
+            "ex_date",
+            "created_at",
+            "id",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
@@ -191,6 +210,9 @@ class InstrumentCorporateActionModel(Base):
     cash_amount: Mapped[Decimal] = mapped_column(
         MONEY_NUMERIC, nullable=False, default=Decimal("0")
     )
+    subscription_price: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
+    rights_existing_shares: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
+    rights_new_shares: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
     new_symbol: Mapped[str | None] = mapped_column(String(64), nullable=True)
     target_instrument_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(),

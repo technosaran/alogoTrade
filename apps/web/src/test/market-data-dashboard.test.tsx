@@ -168,6 +168,59 @@ describe("MarketDataDashboard", () => {
           },
         ]);
       }
+      if (url.includes("/api/v1/market-data/adjusted-bars")) {
+        return jsonOk({
+          instrument_id: instId,
+          timeframe: "1d",
+          eligibility_policy: "VERIFIED_ONLY",
+          include_dividends: false,
+          methodology_version: "PHASE8-CA-2.0",
+          is_verified_adjustment: false,
+          adjustment_available: true,
+          applied_actions: [
+            {
+              id: "ca-rights-1",
+              action_type: "RIGHTS",
+              ex_date: "2026-01-12",
+              verification_status: "UNVERIFIED_MANUAL",
+              is_verified: false,
+              source: "manual_operator",
+              methodology: "RIGHTS_TERP",
+              single_event_factor: "0.95",
+              calculation_details: {
+                previous_close_P: "100",
+                existing_shares_N: "4",
+                new_shares_R: "1",
+                subscription_price_S: "75",
+                terp: "95",
+              },
+            },
+          ],
+          excluded_actions: [
+            {
+              id: "ca-excl-1",
+              action_type: "SPLIT",
+              ex_date: "2026-01-10",
+              verification_status: "UNVERIFIED_MANUAL",
+              source: "manual_operator",
+              reason: "Excluded SPLIT under VERIFIED_ONLY policy.",
+            },
+          ],
+          unavailable_actions: [],
+          warnings: ["Excluded SPLIT on 2026-01-10 under VERIFIED_ONLY policy."],
+          bars: [
+            {
+              bar_timestamp: "2026-01-09T10:00:00Z",
+              local_date: "2026-01-09",
+              raw_close: "100",
+              adjusted_close: "95",
+              adjustment_factor: "0.95",
+              raw_volume: "1000",
+              adjusted_volume: "1052.63157895",
+            },
+          ],
+        });
+      }
       if (url.includes("/api/v1/market-data/corporate-actions")) {
         return jsonOk([]);
       }
@@ -182,6 +235,13 @@ describe("MarketDataDashboard", () => {
     });
     expect(screen.getByText(/DELAYED \(1440m\)/)).toBeInTheDocument();
     expect(screen.getByText("Bar conflict preserved existing bar")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Adj View" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Applied Actions \(1\)/)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Excluded Actions \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText(/TERP=95/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Providers & Runs" }));
     expect(screen.getByText("NSE Bhavcopy CSV Adapter")).toBeInTheDocument();

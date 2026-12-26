@@ -3,8 +3,10 @@
 import csv
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 import hashlib
 import io
+import json
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -15,6 +17,11 @@ from backend.core.domain import MarketBar
 from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, MonetaryError, format_decimal, to_decimal
 from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.corporate_actions import (
+    AdjustedSeriesResult,
+    CorporateActionRegistryService,
+    resolve_eligibility_policy,
+)
 from backend.market_data.ingestion import SUPPORTED_BAR_TIMEFRAMES
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers import enforce_csv_limits
@@ -29,6 +36,8 @@ _INTRADAY_MINUTES: dict[str, int] = {
     "15m": 15,
     "1h": 60,
 }
+
+VALID_DATASET_ADJUSTMENT_MODES: frozenset[str] = frozenset({"DATASET_DEFAULT", "CA_ADJUSTED"})
 
 DATASET_QUALITY_STATUSES: frozenset[str] = frozenset(
     {
@@ -534,6 +543,274 @@ class HistoricalDatasetService:
             raise ResourceNotFoundError(f"Historical dataset '{dataset_id}' not found.")
         return dataset
 
+    def resolve_dataset_prior_close(
+        self,
+        session: Session,
+        *,
+        dataset_id: uuid.UUID,
+        instrument_id: uuid.UUID,
+        timeframe: str,
+        ex_date: date,
+        timezone_name: str,
+    ) -> tuple[Decimal, datetime] | None:
+        """Resolve latest valid close strictly before ex_date from full dataset then raw OHLCV."""
+        tz = ZoneInfo(timezone_name)
+        ex_midnight_utc = datetime.combine(ex_date, datetime.min.time(), tzinfo=tz).astimezone(UTC)
+        ds_candidates = list(
+            session.execute(
+                select(HistoricalDatasetBarModel)
+                .where(
+                    HistoricalDatasetBarModel.dataset_id == dataset_id,
+                    HistoricalDatasetBarModel.bar_timestamp < ex_midnight_utc + timedelta(hours=24),
+                )
+                .order_by(HistoricalDatasetBarModel.bar_timestamp.desc())
+                .limit(20)
+            )
+            .scalars()
+            .all()
+        )
+        for row in ds_candidates:
+            ts_utc = (
+                row.bar_timestamp.replace(tzinfo=UTC)
+                if row.bar_timestamp.tzinfo is None
+                else row.bar_timestamp.astimezone(UTC)
+            )
+            if ts_utc.astimezone(tz).date() < ex_date and row.close > ZERO:
+                return row.close, ts_utc
+
+        return CorporateActionRegistryService(self._instruments).resolve_ohlcv_prior_close(
+            session,
+            instrument_id=instrument_id,
+            timeframe=timeframe,
+            ex_date=ex_date,
+            timezone_name=timezone_name,
+        )
+
+    @staticmethod
+    def _build_adjustment_provenance(
+        *,
+        raw_dataset: HistoricalDatasetModel,
+        adj_result: AdjustedSeriesResult,
+    ) -> dict[str, object]:
+        """Serialize complete corporate-action adjustment provenance for datasets and research."""
+        return {
+            "raw_dataset_id": str(raw_dataset.id),
+            "raw_dataset_version": raw_dataset.version,
+            "raw_dataset_checksum_sha256": raw_dataset.checksum_sha256,
+            "eligibility_policy": adj_result.eligibility_policy,
+            "include_dividends": adj_result.include_dividends,
+            "methodology_version": adj_result.methodology_version,
+            "is_verified_adjustment": adj_result.is_verified_adjustment,
+            "adjustment_available": adj_result.adjustment_available,
+            "applied_ca_ids": [str(a.id) for a in adj_result.applied_actions],
+            "applied_actions": [
+                {
+                    "id": str(a.id),
+                    "action_type": a.action_type,
+                    "ex_date": a.ex_date.isoformat(),
+                    "verification_status": a.verification_status,
+                    "is_verified": a.is_verified,
+                    "source": a.source,
+                    "methodology": a.methodology,
+                    "single_event_factor": format_decimal(a.single_event_factor),
+                    "calculation_details": dict(a.calculation_details),
+                }
+                for a in adj_result.applied_actions
+            ],
+            "excluded_actions": [
+                {
+                    "id": str(e.id),
+                    "action_type": e.action_type,
+                    "ex_date": e.ex_date.isoformat(),
+                    "verification_status": e.verification_status,
+                    "source": e.source,
+                    "reason": e.reason,
+                }
+                for e in adj_result.excluded_actions
+            ],
+            "unavailable_actions": [
+                {
+                    "id": str(u.id),
+                    "action_type": u.action_type,
+                    "ex_date": u.ex_date.isoformat(),
+                    "verification_status": u.verification_status,
+                    "reason_code": u.reason_code,
+                    "summary": u.summary,
+                    "details": dict(u.details),
+                }
+                for u in adj_result.unavailable_actions
+            ],
+            "warnings": list(adj_result.warnings),
+        }
+
+    def derive_adjusted_dataset(
+        self,
+        session: Session,
+        *,
+        raw_dataset_id: uuid.UUID,
+        include_dividends: bool = False,
+        eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified: bool = False,
+        fail_on_unavailable_adjustment: bool = True,
+        dataset_tag: str | None = None,
+    ) -> HistoricalDatasetModel:
+        """Create an immutable corporate-action-adjusted dataset preserving full lineage."""
+        policy = resolve_eligibility_policy(
+            eligibility_policy=eligibility_policy,
+            include_unverified=include_unverified,
+        )
+        raw_dataset = self.get_dataset(session, raw_dataset_id)
+        if raw_dataset.is_adjusted:
+            raise DomainValidationError(
+                f"Dataset '{raw_dataset.id}' is already is_adjusted=True; cannot double-adjust."
+            )
+        if raw_dataset.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"}:
+            raise DomainValidationError(
+                f"Dataset '{raw_dataset.id}' has status={raw_dataset.status} "
+                "and cannot be adjusted."
+            )
+
+        locked_inst = session.execute(
+            select(InstrumentModel)
+            .where(InstrumentModel.id == raw_dataset.instrument_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if locked_inst is None:
+            raise ResourceNotFoundError(f"Instrument '{raw_dataset.instrument_id}' not found.")
+
+        _, instrument, raw_bars, _ = self.load_market_bars_with_ca_provenance(
+            session,
+            raw_dataset.id,
+        )
+        if len(raw_bars) < 2:
+            raise DomainValidationError(
+                "Source dataset requires at least 2 bars to derive an adjusted version."
+            )
+
+        spec = self._instruments.to_spec(instrument)
+        ca_svc = CorporateActionRegistryService(self._instruments)
+        adj_result = ca_svc.adjust_market_bars(
+            session,
+            spec=spec,
+            instrument_id=instrument.id,
+            timeframe=raw_dataset.timeframe,
+            bars=raw_bars,
+            include_dividends=include_dividends,
+            eligibility_policy=policy,
+            prior_close_resolver=lambda d: self.resolve_dataset_prior_close(
+                session,
+                dataset_id=raw_dataset.id,
+                instrument_id=instrument.id,
+                timeframe=raw_dataset.timeframe,
+                ex_date=d,
+                timezone_name=spec.timezone,
+            ),
+        )
+        if fail_on_unavailable_adjustment and not adj_result.adjustment_available:
+            reasons = "; ".join(u.summary for u in adj_result.unavailable_actions)
+            raise DomainValidationError(
+                f"Cannot derive adjusted dataset cleanly; missing/invalid inputs: {reasons}"
+            )
+
+        provenance = self._build_adjustment_provenance(
+            raw_dataset=raw_dataset,
+            adj_result=adj_result,
+        )
+        checksum_payload = {
+            "parent_dataset_id": str(raw_dataset.id),
+            "parent_checksum": raw_dataset.checksum_sha256,
+            "eligibility_policy": policy,
+            "include_dividends": include_dividends,
+            "applied_ca_ids": provenance["applied_ca_ids"],
+            "bars": [
+                {
+                    "ts": pt.bar_timestamp.isoformat(),
+                    "o": format_decimal(pt.adjusted_open),
+                    "h": format_decimal(pt.adjusted_high),
+                    "l": format_decimal(pt.adjusted_low),
+                    "c": format_decimal(pt.adjusted_close),
+                    "v": format_decimal(pt.adjusted_volume),
+                    "f": format_decimal(pt.adjustment_factor),
+                }
+                for pt in adj_result.bars
+            ],
+        }
+        checksum = hashlib.sha256(
+            json.dumps(checksum_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+        dup_ds = session.execute(
+            select(HistoricalDatasetModel).where(
+                HistoricalDatasetModel.instrument_id == instrument.id,
+                HistoricalDatasetModel.timeframe == raw_dataset.timeframe,
+                HistoricalDatasetModel.checksum_sha256 == checksum,
+            )
+        ).scalar_one_or_none()
+        if dup_ds is not None:
+            raise ConflictError(
+                f"Identical adjusted dataset already exists as v{dup_ds.version} "
+                f"('{dup_ds.dataset_tag}').",
+                code="DUPLICATE_DATASET_IMPORT",
+            )
+
+        max_version = session.execute(
+            select(func.coalesce(func.max(HistoricalDatasetModel.version), 0)).where(
+                HistoricalDatasetModel.instrument_id == instrument.id,
+                HistoricalDatasetModel.timeframe == raw_dataset.timeframe,
+            )
+        ).scalar_one()
+        next_version = int(max_version) + 1
+        default_adj_tag = (
+            f"{instrument.exchange}:{instrument.symbol}:{raw_dataset.timeframe}:adj:v{next_version}"
+        )
+        tag = dataset_tag.strip() if dataset_tag and dataset_tag.strip() else default_adj_tag
+
+        report = dict(raw_dataset.validation_report or {})
+        report["adjustment_provenance"] = provenance
+        derived = HistoricalDatasetModel(
+            instrument_id=instrument.id,
+            exchange=instrument.exchange,
+            symbol=instrument.symbol,
+            timeframe=raw_dataset.timeframe,
+            version=next_version,
+            dataset_tag=tag[:128],
+            source=f"{raw_dataset.source}|ca_adjusted"[:64],
+            license_note=raw_dataset.license_note,
+            is_adjusted=True,
+            parent_dataset_id=raw_dataset.id,
+            adjustment_metadata_json=provenance,
+            status=raw_dataset.status,
+            record_count=len(adj_result.bars),
+            accepted_count=len(adj_result.bars),
+            rejected_count=0,
+            missing_bars_count=raw_dataset.missing_bars_count,
+            start_timestamp=adj_result.bars[0].bar_timestamp,
+            end_timestamp=adj_result.bars[-1].bar_timestamp,
+            source_timezone=raw_dataset.source_timezone,
+            normalized_timezone=raw_dataset.normalized_timezone,
+            checksum_sha256=checksum,
+            validation_report=report,
+            imported_at=datetime.now(UTC),
+        )
+        session.add(derived)
+        session.flush()
+
+        for idx, pt in enumerate(adj_result.bars):
+            session.add(
+                HistoricalDatasetBarModel(
+                    dataset_id=derived.id,
+                    bar_index=idx,
+                    bar_timestamp=pt.bar_timestamp,
+                    open=pt.adjusted_open,
+                    high=pt.adjusted_high,
+                    low=pt.adjusted_low,
+                    close=pt.adjusted_close,
+                    volume=pt.adjusted_volume,
+                )
+            )
+        session.flush()
+        return derived
+
     def load_market_bars(
         self,
         session: Session,
@@ -542,8 +819,55 @@ class HistoricalDatasetService:
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
     ) -> tuple[HistoricalDatasetModel, InstrumentModel, list[MarketBar]]:
         """Load strictly chronological MarketBar sequence for a dataset version."""
+        dataset, instrument, bars, _ = self.load_market_bars_with_ca_provenance(
+            session,
+            dataset_id,
+            start=start,
+            end=end,
+            limit=limit,
+            adjustment_mode=adjustment_mode,
+            ca_eligibility_policy=ca_eligibility_policy,
+            include_unverified_ca=include_unverified_ca,
+            include_dividend_adjustments=include_dividend_adjustments,
+        )
+        return dataset, instrument, bars
+
+    def load_market_bars_with_ca_provenance(
+        self,
+        session: Session,
+        dataset_id: uuid.UUID,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int | None = None,
+        adjustment_mode: str = "DATASET_DEFAULT",
+        ca_eligibility_policy: str = "VERIFIED_ONLY",
+        include_unverified_ca: bool = False,
+        include_dividend_adjustments: bool = False,
+    ) -> tuple[
+        HistoricalDatasetModel,
+        InstrumentModel,
+        list[MarketBar],
+        dict[str, object] | None,
+    ]:
+        """Load bars chronologically while enforcing CA policy and returning provenance."""
+        clean_mode = adjustment_mode.strip().upper()
+        if clean_mode not in VALID_DATASET_ADJUSTMENT_MODES:
+            raise DomainValidationError(
+                f"Invalid adjustment_mode {adjustment_mode!r}; expected one of "
+                f"{sorted(VALID_DATASET_ADJUSTMENT_MODES)}."
+            )
+        policy = resolve_eligibility_policy(
+            eligibility_policy=ca_eligibility_policy,
+            include_unverified=include_unverified_ca,
+        )
+
         dataset = self.get_dataset(session, dataset_id)
         instrument = self._instruments.get_instrument(session, dataset.instrument_id)
         spec = self._instruments.to_spec(instrument)
@@ -580,4 +904,63 @@ class HistoricalDatasetService:
                     volume=row.volume,
                 )
             )
-        return dataset, instrument, bars
+
+        if clean_mode == "CA_ADJUSTED":
+            if dataset.is_adjusted:
+                raise DomainValidationError(
+                    f"Dataset '{dataset.id}' is already is_adjusted=True; cannot apply dynamic "
+                    "CA_ADJUSTED mode."
+                )
+            ca_svc = CorporateActionRegistryService(self._instruments)
+            adj_result = ca_svc.adjust_market_bars(
+                session,
+                spec=spec,
+                instrument_id=instrument.id,
+                timeframe=dataset.timeframe,
+                bars=bars,
+                include_dividends=include_dividend_adjustments,
+                eligibility_policy=policy,
+                prior_close_resolver=lambda d: self.resolve_dataset_prior_close(
+                    session,
+                    dataset_id=dataset.id,
+                    instrument_id=instrument.id,
+                    timeframe=dataset.timeframe,
+                    ex_date=d,
+                    timezone_name=spec.timezone,
+                ),
+            )
+            if not adj_result.adjustment_available:
+                reasons = "; ".join(u.summary for u in adj_result.unavailable_actions)
+                raise DomainValidationError(
+                    f"Adjusted market bars unavailable for dataset '{dataset.id}': {reasons}"
+                )
+            adjusted_bars = [
+                MarketBar(
+                    instrument=spec.instrument_id,
+                    timestamp=pt.bar_timestamp,
+                    open=pt.adjusted_open,
+                    high=pt.adjusted_high,
+                    low=pt.adjusted_low,
+                    close=pt.adjusted_close,
+                    volume=pt.adjusted_volume,
+                )
+                for pt in adj_result.bars
+            ]
+            provenance = self._build_adjustment_provenance(
+                raw_dataset=dataset,
+                adj_result=adj_result,
+            )
+            provenance["adjustment_mode"] = clean_mode
+            return dataset, instrument, adjusted_bars, provenance
+
+        if dataset.is_adjusted and dataset.adjustment_metadata_json is not None:
+            meta = dict(dataset.adjustment_metadata_json)
+            if policy == "VERIFIED_ONLY" and meta.get("is_verified_adjustment") is False:
+                raise DomainValidationError(
+                    f"Adjusted dataset '{dataset.id}' includes unverified corporate actions and "
+                    "cannot be loaded under eligibility_policy='VERIFIED_ONLY'. Pass "
+                    "ca_eligibility_policy='INCLUDE_UNVERIFIED' explicitly for exploratory use."
+                )
+            return dataset, instrument, bars, meta
+
+        return dataset, instrument, bars, None

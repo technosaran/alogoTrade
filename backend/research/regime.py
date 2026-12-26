@@ -359,6 +359,9 @@ class MarketRegimeService:
     ) -> tuple[ResearchExperimentModel, RobustnessResultModel]:
         """Run causal market regime analysis from a backtest run or dataset+strategy."""
         loaded_run: BacktestRunModel | None = None
+        run_adj_mode = "DATASET_DEFAULT"
+        run_ca_policy = "VERIFIED_ONLY"
+        run_inc_div = False
         if backtest_run_id is not None:
             loaded_run = session.get(BacktestRunModel, backtest_run_id)
             if loaded_run is None:
@@ -369,6 +372,11 @@ class MarketRegimeService:
             eff_gap_policy = loaded_run.gap_policy
             eff_start = loaded_run.start_timestamp
             eff_end = loaded_run.end_timestamp
+            raw_prov = (loaded_run.assumptions or {}).get("ca_adjustment_provenance")
+            if isinstance(raw_prov, dict):
+                run_adj_mode = str(raw_prov.get("adjustment_mode", "DATASET_DEFAULT"))
+                run_ca_policy = str(raw_prov.get("eligibility_policy", "VERIFIED_ONLY"))
+                run_inc_div = bool(raw_prov.get("include_dividends", False))
         elif dataset_id is not None and strategy_id is not None:
             target_dataset_id = dataset_id
             target_strategy_id = strategy_id
@@ -389,6 +397,9 @@ class MarketRegimeService:
             gap_policy=eff_gap_policy,
             fee_schedule_code=fee_schedule_code,
             corporate_actions=corporate_actions,
+            adjustment_mode=run_adj_mode,
+            ca_eligibility_policy=run_ca_policy,
+            include_dividend_adjustments=run_inc_div,
         )
 
         with ResearchConcurrencyGuard(
@@ -580,6 +591,7 @@ class MarketRegimeService:
             "trade_attribution_rule": (
                 "Trades are attributed to the causal regime active at entry_bar_index."
             ),
+            "ca_adjustment_provenance": ctx.ca_adjustment_provenance,
         }
         now_utc = datetime.now(UTC)
         exp = ResearchExperimentModel(

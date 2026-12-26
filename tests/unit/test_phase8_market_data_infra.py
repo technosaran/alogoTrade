@@ -279,13 +279,22 @@ def test_corporate_actions_adjusted_series_and_reconciliation() -> None:
                 idempotency_key="conflict-key",
             )
 
-        # Raw bars in DB remain completely unaltered while adjusted view scales pre-ex-date rows
-        points, applied = ca_svc.compute_adjusted_series(session, tcs_id, timeframe="1d")
-        assert len(applied) == 1
-        assert points[0].raw_close == Decimal("4000")
-        assert points[0].adjusted_close == Decimal("2000.00000000")
-        assert points[0].adjusted_volume == Decimal("2000.00000000")
-        assert points[2].adjusted_close == Decimal("2000.00000000")
+        # Fail-closed default excludes UNVERIFIED_MANUAL split
+        default_adj = ca_svc.compute_adjusted_series(session, tcs_id, timeframe="1d")
+        assert len(default_adj.applied_actions) == 0
+        assert len(default_adj.excluded_actions) == 1
+        assert default_adj.bars[0].adjusted_close == Decimal("4000.00000000")
+
+        # Raw bars in DB remain unaltered while explicit exploratory opt-in scales pre-ex-date rows
+        opt_in_adj = ca_svc.compute_adjusted_series(
+            session, tcs_id, timeframe="1d", include_unverified=True
+        )
+        assert opt_in_adj.is_verified_adjustment is False
+        assert len(opt_in_adj.applied_actions) == 1
+        assert opt_in_adj.bars[0].raw_close == Decimal("4000")
+        assert opt_in_adj.bars[0].adjusted_close == Decimal("2000.00000000")
+        assert opt_in_adj.bars[0].adjusted_volume == Decimal("2000.00000000")
+        assert opt_in_adj.bars[2].adjusted_close == Decimal("2000.00000000")
         assert isinstance(
             session.execute(
                 OhlcvBarModel.__table__.select().where(OhlcvBarModel.instrument_id == tcs_id)

@@ -623,7 +623,12 @@ class PromotionGovernanceService:
         )
         raw_ca_backtest = (backtest.assumptions or {}).get("corporate_actions")
         ca_list = list(raw_ca_backtest) if isinstance(raw_ca_backtest, list) else []
-        exec_assumptions = {
+        raw_ca_prov = (backtest.assumptions or {}).get("ca_adjustment_provenance")
+        if not isinstance(raw_ca_prov, dict) and isinstance(
+            getattr(dataset, "adjustment_metadata_json", None), dict
+        ):
+            raw_ca_prov = dict(dataset.adjustment_metadata_json)  # type: ignore[arg-type]
+        exec_assumptions: dict[str, object] = {
             "slippage_bps": format_decimal(backtest.slippage_bps),
             "volume_impact_bps": format_decimal(backtest.volume_impact_bps),
             "max_participation_rate": format_decimal(backtest.max_participation_rate),
@@ -632,6 +637,8 @@ class PromotionGovernanceService:
             "session_minutes_per_day": backtest.session_minutes_per_day,
             "corporate_actions": ca_list,
         }
+        if isinstance(raw_ca_prov, dict):
+            exec_assumptions["ca_adjustment_provenance"] = raw_ca_prov
 
         clean_risk_cfg = _json_dict(risk_cfg)
         config_payload = {

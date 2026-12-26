@@ -86,6 +86,42 @@ class ResolvedSimulationContext:
     session_minutes: int
     corporate_actions: list[CorporateActionSpec]
     gap_policy: str
+    ca_adjustment_provenance: dict[str, object] | None = None
+
+
+def extract_ca_provenance_for_research(
+    session: Session,
+    *,
+    ctx: ResolvedSimulationContext | None = None,
+    backtest_run: Any | None = None,
+    experiment: Any | None = None,
+) -> dict[str, object] | None:
+    """Resolve corporate-action adjustment provenance from context, run, experiment, or dataset."""
+    if ctx is not None and ctx.ca_adjustment_provenance is not None:
+        return dict(ctx.ca_adjustment_provenance)
+    if backtest_run is not None:
+        run_assump = getattr(backtest_run, "assumptions", None)
+        if isinstance(run_assump, dict):
+            raw = run_assump.get("ca_adjustment_provenance")
+            if isinstance(raw, dict):
+                return dict(raw)
+        ds_id = getattr(backtest_run, "dataset_id", None)
+        if ds_id is not None:
+            ds = session.get(HistoricalDatasetModel, ds_id)
+            if ds is not None and isinstance(ds.adjustment_metadata_json, dict):
+                return dict(ds.adjustment_metadata_json)
+    if experiment is not None:
+        exp_assump = getattr(experiment, "assumptions_json", None)
+        if isinstance(exp_assump, dict):
+            raw = exp_assump.get("ca_adjustment_provenance")
+            if isinstance(raw, dict):
+                return dict(raw)
+        ds_id = getattr(experiment, "dataset_id", None)
+        if ds_id is not None:
+            ds = session.get(HistoricalDatasetModel, ds_id)
+            if ds is not None and isinstance(ds.adjustment_metadata_json, dict):
+                return dict(ds.adjustment_metadata_json)
+    return None
 
 
 def normalize_gap_policy(gap_policy: str) -> str:
@@ -124,6 +160,10 @@ def load_simulation_context(
     gap_policy: str = "REJECT_INCOMPLETE",
     fee_schedule_code: str | None = None,
     corporate_actions: Sequence[CorporateActionSpec] = (),
+    adjustment_mode: str = "DATASET_DEFAULT",
+    ca_eligibility_policy: str = "VERIFIED_ONLY",
+    include_unverified_ca: bool = False,
+    include_dividend_adjustments: bool = False,
 ) -> ResolvedSimulationContext:
     """Load and fail-closed validate historical bars, fees, and calendar session metadata."""
     clean_gap_policy = normalize_gap_policy(gap_policy)
@@ -133,11 +173,15 @@ def load_simulation_context(
     fees = FeeScheduleService()
     calendars = MarketCalendarService()
 
-    dataset, instrument, bars = datasets.load_market_bars(
+    dataset, instrument, bars, ca_provenance = datasets.load_market_bars_with_ca_provenance(
         session,
         dataset_id,
         start=start_timestamp,
         end=end_timestamp,
+        adjustment_mode=adjustment_mode,
+        ca_eligibility_policy=ca_eligibility_policy,
+        include_unverified_ca=include_unverified_ca,
+        include_dividend_adjustments=include_dividend_adjustments,
     )
     if dataset.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
         dataset.rejected_count > 0
@@ -165,7 +209,7 @@ def load_simulation_context(
         raise DomainValidationError(
             "Dataset selection contains fewer than 2 chronological bars; cannot run simulation."
         )
-    if len(ca_list) > 0 and dataset.is_adjusted:
+    if len(ca_list) > 0 and (dataset.is_adjusted or ca_provenance is not None):
         raise DomainValidationError(
             "Corporate actions cannot be applied to a dataset marked is_adjusted=True."
         )
@@ -198,6 +242,7 @@ def load_simulation_context(
         session_minutes=session_minutes,
         corporate_actions=ca_list,
         gap_policy=clean_gap_policy,
+        ca_adjustment_provenance=ca_provenance,
     )
 
 

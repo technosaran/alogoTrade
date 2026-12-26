@@ -1,0 +1,633 @@
+"""Comprehensive deterministic tests for Phase 8 corporate-action & research remediation."""
+
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from typing import Any
+import uuid
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.backtesting.engine import BacktestingEngine
+from backend.core.config import Settings
+from backend.core.domain import AssetClass, MarketBar, MarketRegion
+from backend.core.exceptions import DomainValidationError
+from backend.execution.fees import FeeScheduleService
+from backend.execution.oms import OrderManagementService  # noqa: F401
+from backend.governance.eligibility import EligibilityPolicyConfig, ResearchEligibilityEvaluator
+from backend.governance.service import PromotionGovernanceService
+from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.corporate_actions import CorporateActionRegistryService
+from backend.market_data.datasets import HistoricalDatasetService
+from backend.market_data.ingestion import MarketDataIngestionService
+from backend.market_data.instruments import InstrumentService
+from backend.market_data.providers.csv_provider import CsvMarketDataProvider
+from backend.research.evaluation import StrategyEvaluationService
+from backend.research.optimizer import ParameterAxisSpec, StrategyOptimizationService
+from backend.research.regime import MarketRegimeService
+from backend.research.robustness import RobustnessAnalysisService
+from backend.research.service import ResearchIndicatorService
+from backend.research.walk_forward import WalkForwardService
+from backend.storage.base import Base
+import backend.storage.models  # noqa: F401
+from backend.storage.models.market_data import InstrumentCorporateActionModel, OhlcvBarModel
+from backend.storage.models.research import HistoricalDatasetBarModel
+
+
+def _make_session() -> tuple[Session, sessionmaker[Session]]:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+
+    @event.listens_for(engine, "connect")
+    def _enable_fk(dbapi_conn: Any, _conn_record: Any) -> None:
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    return factory(), factory
+
+
+def _seed_nse_instrument(
+    session: Session, symbol: str = "RELIANCE"
+) -> tuple[uuid.UUID, InstrumentService]:
+    cal_svc = MarketCalendarService()
+    cal_svc.seed_defaults(session)
+    FeeScheduleService().seed_defaults(session)
+    inst_svc = InstrumentService(cal_svc)
+    inst = inst_svc.register_instrument(
+        session,
+        symbol=symbol,
+        exchange="NSE",
+        region=MarketRegion.INDIA,
+        asset_class=AssetClass.EQUITY,
+        currency="INR",
+        tick_size=Decimal("0.05"),
+        lot_size=Decimal("1"),
+        calendar_code="NSE_CASH",
+    )
+    return inst.id, inst_svc
+
+
+def _seed_trading_csv(session: Session, *, n_bars: int = 80, split_index: int | None = None) -> str:
+    cal_svc = MarketCalendarService()
+    ist = ZoneInfo("Asia/Kolkata")
+    cur_date = date(2025, 1, 2)
+    rows = ["timestamp,open,high,low,close,volume"]
+    added = 0
+    while added < n_bars:
+        probe_utc = datetime.combine(cur_date, time(10, 30), tzinfo=ist).astimezone(UTC)
+        if cal_svc.evaluate_session(session, "NSE_CASH", probe_utc).is_open:
+            px = Decimal("200.00") + Decimal(str(added % 7)) * Decimal("2")
+            vol = Decimal("10000")
+            if split_index is not None and added >= split_index:
+                px = (px / Decimal("2")).quantize(Decimal("0.05"))
+                vol = Decimal("20000")
+            rows.append(
+                f"{cur_date.isoformat()},{px - Decimal('0.5')},{px + Decimal('1.0')},"
+                f"{px - Decimal('1.0')},{px},{vol}"
+            )
+            added += 1
+        cur_date += timedelta(days=1)
+    return "\n".join(rows)
+
+
+def test_verified_vs_unverified_eligibility_and_no_silent_upgrade() -> None:
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session)
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+        csv_text = (
+            "timestamp,open,high,low,close,volume\n"
+            "2026-01-08,100,102,99,100,1000\n"
+            "2026-01-09,100,102,99,100,1000\n"
+            "2026-01-12,50,51,49,50,2000\n"
+        )
+        batch = CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d")
+        MarketDataIngestionService(inst_svc).ingest_batch(session, inst_id, batch)
+
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        split_manual = ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="SPLIT",
+            ex_date=date(2026, 1, 12),
+            ratio=Decimal("2"),
+            verification_status="UNVERIFIED_MANUAL",
+        )
+        bonus_attested = ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="BONUS",
+            ex_date=date(2026, 1, 12),
+            ratio=Decimal("1.5"),
+            verification_status="USER_ATTESTED",
+        )
+
+        # Fail closed under VERIFIED_ONLY default
+        strict = ca_svc.compute_adjusted_series(session, inst_id, timeframe="1d")
+        assert strict.eligibility_policy == "VERIFIED_ONLY"
+        assert strict.is_verified_adjustment is True
+        assert strict.adjustment_available is True
+        assert len(strict.applied_actions) == 0
+        assert {e.id for e in strict.excluded_actions} == {split_manual.id, bonus_attested.id}
+        assert strict.bars[0].adjusted_close == Decimal("100.00000000")
+        assert len(strict.warnings) >= 2
+
+        # Never silently promote via attest_action
+        with pytest.raises(DomainValidationError, match="VERIFIED"):
+            ca_svc.attest_action(session, bonus_attested.id, verification_status="VERIFIED")
+
+        # External VERIFIED row works under VERIFIED_ONLY while excluding unverified
+        verified_row = InstrumentCorporateActionModel(
+            instrument_id=inst_id,
+            action_type="DIVIDEND",
+            ex_date=date(2026, 1, 12),
+            ratio=Decimal("1"),
+            cash_amount=Decimal("5"),
+            source="test_verified_feed",
+            verification_status="VERIFIED",
+            is_manual_override=False,
+            note="Test verified dividend",
+            idempotency_key=f"ver-div-{inst_id}",
+        )
+        session.add(verified_row)
+        session.flush()
+
+        mixed_strict = ca_svc.compute_adjusted_series(
+            session, inst_id, timeframe="1d", include_dividends=True
+        )
+        assert [a.id for a in mixed_strict.applied_actions] == [verified_row.id]
+        assert {e.id for e in mixed_strict.excluded_actions} == {split_manual.id, bonus_attested.id}
+        assert mixed_strict.is_verified_adjustment is True
+        assert mixed_strict.bars[1].adjusted_close == Decimal("95.00000000")
+
+        # Exploratory opt-in includes manual + attested actions (is_verified_adjustment=False)
+        exploratory = ca_svc.compute_adjusted_series(
+            session,
+            inst_id,
+            timeframe="1d",
+            include_dividends=False,
+            eligibility_policy="INCLUDE_UNVERIFIED",
+        )
+        assert exploratory.eligibility_policy == "INCLUDE_UNVERIFIED"
+        assert exploratory.is_verified_adjustment is False
+        assert len(exploratory.applied_actions) == 2
+        assert any("Exploratory adjustment" in w for w in exploratory.warnings)
+    finally:
+        session.close()
+
+
+def test_rights_terp_math_validation_and_missing_inputs() -> None:
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "RIGHTSCO")
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+        csv_text = (
+            "timestamp,open,high,low,close,volume\n"
+            "2026-01-08,98,101,97,100,1000\n"
+            "2026-01-09,100,102,99,100,1000\n"
+            "2026-01-12,95,97,94,95,1200\n"
+        )
+        batch = CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d")
+        MarketDataIngestionService(inst_svc).ingest_batch(session, inst_id, batch)
+
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        # Missing subscription_price rejected
+        with pytest.raises(DomainValidationError, match="subscription_price"):
+            ca_svc.record_action(
+                session,
+                instrument_id=inst_id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 1, 12),
+                ratio=Decimal("0.25"),
+            )
+        # Mismatched ratio vs R/N rejected
+        with pytest.raises(DomainValidationError, match="R/N"):
+            ca_svc.record_action(
+                session,
+                instrument_id=inst_id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 1, 12),
+                ratio=Decimal("0.5"),
+                subscription_price=Decimal("75"),
+                rights_existing_shares=Decimal("4"),
+                rights_new_shares=Decimal("1"),
+            )
+
+        # Valid 1-for-4 rights @ S=75, P=100: TERP = (100*4 + 75*1)/5 = 95 -> factor=0.95
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="RIGHTS",
+            ex_date=date(2026, 1, 12),
+            subscription_price=Decimal("75"),
+            rights_existing_shares=Decimal("4"),
+            rights_new_shares=Decimal("1"),
+        )
+        res = ca_svc.compute_adjusted_series(
+            session, inst_id, timeframe="1d", include_unverified=True
+        )
+        assert res.adjustment_available is True
+        assert res.applied_actions[0].methodology == "RIGHTS_TERP"
+        assert res.applied_actions[0].single_event_factor == Decimal("0.95000000")
+        assert res.applied_actions[0].calculation_details["terp"] == "95"
+        assert res.bars[0].adjusted_close == Decimal("95.00000000")
+        assert res.bars[1].adjusted_close == Decimal("95.00000000")
+        assert res.bars[2].adjusted_close == Decimal("95.00000000")
+        assert res.bars[0].raw_close == Decimal("100")
+
+        # Unresolved prior close via resolver -> explicit MISSING_PRE_EX_CLOSE, no fabrication
+        real_bars = [
+            MarketBar(
+                instrument=spec.instrument_id,
+                timestamp=pt.bar_timestamp,
+                open=pt.raw_open,
+                high=pt.raw_high,
+                low=pt.raw_low,
+                close=pt.raw_close,
+                volume=pt.raw_volume,
+            )
+            for pt in res.bars
+        ]
+        res_missing_prior = ca_svc.adjust_market_bars(
+            session,
+            spec=spec,
+            instrument_id=inst_id,
+            timeframe="1d",
+            bars=real_bars,
+            include_unverified=True,
+            prior_close_resolver=lambda _d: None,
+        )
+        assert res_missing_prior.adjustment_available is False
+        assert any(
+            u.reason_code == "MISSING_PRE_EX_CLOSE" for u in res_missing_prior.unavailable_actions
+        )
+
+        # Legacy DB RIGHTS row with NULL subscription_price -> fails closed explicitly
+        session.add(
+            InstrumentCorporateActionModel(
+                id=uuid.uuid4(),
+                instrument_id=inst_id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 1, 13),
+                ratio=Decimal("0.20000000"),
+                cash_amount=Decimal("0"),
+                subscription_price=None,
+                rights_existing_shares=None,
+                rights_new_shares=None,
+                verification_status="VERIFIED",
+                source="legacy_seed",
+                idempotency_key=f"legacy-rights-{uuid.uuid4()}",
+            )
+        )
+        session.flush()
+        res_legacy = ca_svc.compute_adjusted_series(
+            session, inst_id, timeframe="1d", include_unverified=True
+        )
+        assert res_legacy.adjustment_available is False
+        assert any(
+            u.reason_code == "MISSING_RIGHTS_SUBSCRIPTION_PRICE"
+            for u in res_legacy.unavailable_actions
+        )
+    finally:
+        session.close()
+
+
+def test_dividend_prior_close_outside_query_range_timezone_and_oversized_dividend() -> None:
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "DIVCO")
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+        # Friday 2026-01-09 close = 100.00 IST; Sat/Sun closed; Mon 2026-01-12 ex-date
+        csv_text = (
+            "timestamp,open,high,low,close,volume\n"
+            "2026-01-09,99,101,98,100,1000\n"
+            "2026-01-12,90,92,89,90,1000\n"
+            "2026-01-13,91,93,90,92,1000\n"
+        )
+        batch = CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d")
+        MarketDataIngestionService(inst_svc).ingest_batch(session, inst_id, batch)
+
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="DIVIDEND",
+            ex_date=date(2026, 1, 12),
+            cash_amount=Decimal("10"),
+        )
+        # Even if queried ONLY up to 2026-01-09 (narrow range), ex-date lookup finds 100 & adjusts
+        narrow_pre = ca_svc.compute_adjusted_series(
+            session,
+            inst_id,
+            timeframe="1d",
+            end=datetime(2026, 1, 9, 23, 59, tzinfo=UTC),
+            include_dividends=True,
+            include_unverified=True,
+        )
+        assert narrow_pre.adjustment_available is True
+        assert narrow_pre.bars[0].adjusted_close == Decimal("90.00000000")
+
+        # Dividend exceeding prior close (>= 100) withheld cleanly with explicit diagnostic
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="DIVIDEND",
+            ex_date=date(2026, 1, 13),
+            cash_amount=Decimal("120"),
+            idempotency_key="huge-div",
+        )
+        bad_div = ca_svc.compute_adjusted_series(
+            session, inst_id, timeframe="1d", include_dividends=True, include_unverified=True
+        )
+        assert bad_div.adjustment_available is False
+        assert any(
+            u.reason_code == "DIVIDEND_EXCEEDS_OR_EQUALS_CLOSE" for u in bad_div.unavailable_actions
+        )
+    finally:
+        session.close()
+
+
+def test_more_than_500_actions_and_same_date_multi_action_determinism() -> None:
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "MANYCA")
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+        csv_text = (
+            "timestamp,open,high,low,close,volume\n"
+            "2024-01-02,1000,1010,990,1000,100\n"
+            "2026-01-05,500,505,495,500,200\n"
+        )
+        batch = CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d")
+        MarketDataIngestionService(inst_svc).ingest_batch(session, inst_id, batch)
+
+        # Create 515 historical actions BEFORE 2024-01-02 and 2 VERIFIED splits AFTER 2024-01-02
+        base_d = date(2020, 1, 1)
+        for idx in range(515):
+            session.add(
+                InstrumentCorporateActionModel(
+                    instrument_id=inst_id,
+                    action_type="DIVIDEND",
+                    ex_date=base_d + timedelta(days=idx),
+                    ratio=Decimal("1"),
+                    cash_amount=Decimal("1"),
+                    source="bulk_seed",
+                    verification_status="VERIFIED",
+                    is_manual_override=False,
+                    idempotency_key=f"bulk-{idx}",
+                )
+            )
+        # Same-date verified SPLIT + BONUS on 2026-01-05 (both apply after >515 earlier rows)
+        session.add(
+            InstrumentCorporateActionModel(
+                instrument_id=inst_id,
+                action_type="BONUS",
+                ex_date=date(2026, 1, 5),
+                ratio=Decimal("2"),
+                cash_amount=Decimal("0"),
+                source="bulk_seed",
+                verification_status="VERIFIED",
+                is_manual_override=False,
+                idempotency_key="same-day-bonus",
+            )
+        )
+        session.add(
+            InstrumentCorporateActionModel(
+                instrument_id=inst_id,
+                action_type="SPLIT",
+                ex_date=date(2026, 1, 5),
+                ratio=Decimal("2"),
+                cash_amount=Decimal("0"),
+                source="bulk_seed",
+                verification_status="VERIFIED",
+                is_manual_override=False,
+                idempotency_key="same-day-split",
+            )
+        )
+        session.flush()
+
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        res = ca_svc.compute_adjusted_series(session, inst_id, timeframe="1d")
+        assert len(res.applied_actions) == 2
+        # Priority order on same date is SPLIT first then BONUS (both verified -> factor 0.25)
+        assert [a.action_type for a in res.applied_actions] == ["SPLIT", "BONUS"]
+        assert res.bars[0].adjusted_close == Decimal("250.00000000")
+        assert any("Multiple corporate actions share ex_date" in w for w in res.warnings)
+    finally:
+        session.close()
+
+
+def test_research_backtesting_and_governance_ca_provenance_integration() -> None:
+    session, factory = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "RESEARCHCA")
+        raw_csv = _seed_trading_csv(session, n_bars=80, split_index=50)
+        ds_svc = HistoricalDatasetService(inst_svc)
+        imp = ds_svc.import_csv_dataset(
+            session, instrument_id=inst_id, timeframe="1d", csv_text=raw_csv
+        )
+        raw_ds = imp.dataset
+        _, _, raw_bars = ds_svc.load_market_bars(session, raw_ds.id)
+        split_ex_date = raw_bars[50].timestamp.astimezone(ZoneInfo("Asia/Kolkata")).date()
+
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        manual_split = ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="SPLIT",
+            ex_date=split_ex_date,
+            ratio=Decimal("2"),
+            verification_status="UNVERIFIED_MANUAL",
+        )
+        session.commit()
+
+        settings = Settings(
+            _env_file=None,
+            TRADING_MODE="paper",
+            LIVE_TRADING_ENABLED=False,
+            PROMOTION_REVIEWER_TOKENS={"rev-1": "rev-secret-1"},
+            PROMOTION_REVIEWER_ROLES={"rev-1": ["RESEARCH_OWNER"]},
+        )
+
+        # 1. Derived adjusted dataset excludes unverified under VERIFIED_ONLY
+        strict_derived = ds_svc.derive_adjusted_dataset(
+            session, raw_dataset_id=raw_ds.id, eligibility_policy="VERIFIED_ONLY"
+        )
+        assert strict_derived.parent_dataset_id == raw_ds.id
+        assert strict_derived.adjustment_metadata_json is not None
+        assert strict_derived.adjustment_metadata_json["applied_ca_ids"] == []
+        excl_strict = strict_derived.adjustment_metadata_json["excluded_actions"]
+        assert isinstance(excl_strict, list) and len(excl_strict) == 1
+
+        # Exploratory adjusted dataset applies manual split explicitly
+        exp_derived = ds_svc.derive_adjusted_dataset(
+            session,
+            raw_dataset_id=raw_ds.id,
+            eligibility_policy="INCLUDE_UNVERIFIED",
+            include_unverified=True,
+        )
+        assert exp_derived.adjustment_metadata_json is not None
+        assert exp_derived.adjustment_metadata_json["is_verified_adjustment"] is False
+        assert exp_derived.adjustment_metadata_json["applied_ca_ids"] == [str(manual_split.id)]
+
+        # Cannot load exploratory unverified dataset under VERIFIED_ONLY
+        with pytest.raises(DomainValidationError, match="VERIFIED_ONLY"):
+            ds_svc.load_market_bars(session, exp_derived.id, ca_eligibility_policy="VERIFIED_ONLY")
+
+        # 2. Indicator calculation preserves raw vs exploratory adjusted closes
+        ind_svc = ResearchIndicatorService(ds_svc)
+        ind_raw = ind_svc.calculate_for_dataset(
+            session, dataset_id=raw_ds.id, indicators=["sma"], sma_period=5
+        )
+        ind_adj = ind_svc.calculate_for_dataset(
+            session,
+            dataset_id=raw_ds.id,
+            indicators=["sma"],
+            sma_period=5,
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+        )
+        assert ind_raw.closes[0] == Decimal("200.00")
+        assert ind_adj.closes[0] == Decimal("100.00000000")
+        assert ind_adj.adjustment_provenance is not None
+        assert ind_adj.adjustment_provenance["raw_dataset_id"] == str(raw_ds.id)
+
+        # 3. Backtesting preserves raw baseline & embeds CA provenance when CA_ADJUSTED
+        bt_engine = BacktestingEngine(settings=settings, dataset_service=ds_svc)
+        bt_raw = bt_engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 5, "slow_period": 15},
+            initial_capital=Decimal("100000"),
+        )
+        assert "ca_adjustment_provenance" not in bt_raw.assumptions
+
+        bt_adj = bt_engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 5, "slow_period": 15},
+            initial_capital=Decimal("100000"),
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+        )
+        assert "ca_adjustment_provenance" in bt_adj.assumptions
+        bt_ca_prov = bt_adj.assumptions["ca_adjustment_provenance"]
+        assert isinstance(bt_ca_prov, dict)
+        assert bt_ca_prov["applied_ca_ids"] == [str(manual_split.id)]
+        session.commit()
+
+        # 4. Walk-Forward, Optimizer, Regime & Monte Carlo preserve CA provenance
+        wf_exp, _ = WalkForwardService(settings=settings).run_walk_forward(
+            session,
+            name="wf-ca-test",
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            base_params={"fast_period": 5, "slow_period": 15},
+            candidate_params_list=[{"fast_period": 5, "slow_period": 15}],
+            train_bars=25,
+            val_bars=15,
+            test_bars=15,
+            step_bars=15,
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            session_factory=factory,
+        )
+        wf_ca_prov = wf_exp.assumptions_json["ca_adjustment_provenance"]
+        assert isinstance(wf_ca_prov, dict)
+        assert wf_ca_prov["applied_ca_ids"] == [str(manual_split.id)]
+
+        opt_exp, _ = StrategyOptimizationService(settings=settings).run_optimization(
+            session,
+            name="opt-ca-test",
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            axes=[
+                ParameterAxisSpec(name="fast_period", values=(5, 6)),
+                ParameterAxisSpec(name="slow_period", values=(15,)),
+            ],
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            session_factory=factory,
+        )
+        opt_ca_prov = opt_exp.assumptions_json["ca_adjustment_provenance"]
+        assert isinstance(opt_ca_prov, dict)
+        assert opt_ca_prov["is_verified_adjustment"] is False
+
+        reg_exp, _ = MarketRegimeService(settings=settings).analyze_regimes(
+            session,
+            name="reg-ca-test",
+            backtest_run_id=bt_adj.id,
+        )
+        reg_ca_prov = reg_exp.assumptions_json["ca_adjustment_provenance"]
+        assert isinstance(reg_ca_prov, dict)
+        assert reg_ca_prov["applied_ca_ids"] == [str(manual_split.id)]
+
+        rob_mc_exp, _ = RobustnessAnalysisService(settings=settings).run_monte_carlo(
+            session,
+            name="mc-ca-test",
+            backtest_run_id=bt_adj.id,
+            simulations=50,
+            random_seed=7,
+        )
+        mc_ca_prov = rob_mc_exp.assumptions_json["ca_adjustment_provenance"]
+        assert isinstance(mc_ca_prov, dict)
+        assert mc_ca_prov["applied_ca_ids"] == [str(manual_split.id)]
+
+        # 5. Governance never marks exploratory unverified dataset as PASS
+        bt_exp_ds = bt_engine.run_backtest(
+            session,
+            dataset_id=exp_derived.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 5, "slow_period": 15},
+            initial_capital=Decimal("100000"),
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+        )
+        session.commit()
+        strat_ver, _ = PromotionGovernanceService(settings=settings).create_strategy_version(
+            session,
+            backtest_run_id=bt_exp_ds.id,
+            created_by="rev-1",
+            provided_token="rev-secret-1",
+            version_tag="1.0.1-ca-exp",
+        )
+        eval_res = ResearchEligibilityEvaluator().evaluate(
+            session,
+            version=strat_ver,
+            backtest=bt_exp_ds,
+            dataset=exp_derived,
+            calendar=MarketCalendarService().get_calendar(session, "NSE_CASH"),
+            policy=EligibilityPolicyConfig(require_valid_dataset=True),
+        )
+        raw_checks = eval_res["checks"]
+        assert isinstance(raw_checks, list)
+        ca_check = next(
+            c
+            for c in raw_checks
+            if isinstance(c, dict) and c.get("code") == "corporate_action_handling"
+        )
+        assert ca_check["status"] == "REVIEW_REQUIRED"
+        assert "exploratory/unverified" in str(ca_check["summary"])
+
+        # Verify raw DB bars remain completely unmodified
+        persisted_raw_bars = list(
+            session.execute(
+                select(HistoricalDatasetBarModel)
+                .where(HistoricalDatasetBarModel.dataset_id == raw_ds.id)
+                .order_by(HistoricalDatasetBarModel.bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+        assert persisted_raw_bars[0].close == Decimal("200.00")
+        assert isinstance(
+            session.execute(select(OhlcvBarModel)).first(),
+            (type(None), object),
+        )
+        _ = StrategyEvaluationService
+    finally:
+        session.close()

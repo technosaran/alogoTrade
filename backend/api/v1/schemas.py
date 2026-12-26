@@ -488,6 +488,8 @@ class HistoricalDatasetResponse(BaseModel):
     source: str
     license_note: str
     is_adjusted: bool
+    parent_dataset_id: uuid.UUID | None = None
+    adjustment_metadata_json: dict[str, Any] | None = None
     status: str
     record_count: int
     accepted_count: int
@@ -517,6 +519,14 @@ class HistoricalDatasetReportResponse(BaseModel):
     bars_preview: list[DatasetBarPreviewResponse]
 
 
+class DeriveAdjustedDatasetRequest(BaseModel):
+    include_dividends: bool = False
+    eligibility_policy: Literal["VERIFIED_ONLY", "INCLUDE_UNVERIFIED"] = "VERIFIED_ONLY"
+    include_unverified: bool = False
+    fail_on_unavailable_adjustment: bool = True
+    dataset_tag: str | None = Field(default=None, max_length=128)
+
+
 class IndicatorCalculationResponse(BaseModel):
     dataset_id: uuid.UUID
     dataset_version: int
@@ -524,6 +534,7 @@ class IndicatorCalculationResponse(BaseModel):
     timestamps: list[datetime]
     closes: list[StrictDecimal]
     series: dict[str, list[StrictDecimal | None]]
+    adjustment_provenance: dict[str, Any] | None = None
 
 
 class StrategyParameterSpecResponse(BaseModel):
@@ -599,6 +610,10 @@ class RunBacktestRequest(BaseModel):
     risk_config: BacktestRiskConfigRequest = Field(default_factory=BacktestRiskConfigRequest)
     start_timestamp: datetime | None = None
     end_timestamp: datetime | None = None
+    adjustment_mode: Literal["DATASET_DEFAULT", "CA_ADJUSTED"] = "DATASET_DEFAULT"
+    ca_eligibility_policy: Literal["VERIFIED_ONLY", "INCLUDE_UNVERIFIED"] = "VERIFIED_ONLY"
+    include_unverified_ca: bool = False
+    include_dividend_adjustments: bool = False
 
 
 class BacktestRunResponse(BaseModel):
@@ -1197,6 +1212,9 @@ class CorporateActionCreateRequest(BaseModel):
     ex_date: date
     ratio: StrictDecimal = Decimal("1")
     cash_amount: StrictDecimal = Decimal("0")
+    subscription_price: StrictDecimal | None = None
+    rights_existing_shares: StrictDecimal | None = None
+    rights_new_shares: StrictDecimal | None = None
     record_date: date | None = None
     effective_date: date | None = None
     new_symbol: str | None = Field(default=None, max_length=64)
@@ -1226,6 +1244,9 @@ class CorporateActionResponse(BaseModel):
     effective_date: date | None
     ratio: StrictDecimal
     cash_amount: StrictDecimal
+    subscription_price: StrictDecimal | None = None
+    rights_existing_shares: StrictDecimal | None = None
+    rights_new_shares: StrictDecimal | None = None
     new_symbol: str | None
     target_instrument_id: uuid.UUID | None
     source: str
@@ -1236,6 +1257,37 @@ class CorporateActionResponse(BaseModel):
     note: str
     idempotency_key: str
     created_at: datetime
+
+
+class AppliedCorporateActionResponse(BaseModel):
+    id: uuid.UUID
+    action_type: str
+    ex_date: date
+    verification_status: str
+    is_verified: bool
+    source: str
+    methodology: str
+    single_event_factor: StrictDecimal
+    calculation_details: dict[str, Any]
+
+
+class ExcludedCorporateActionResponse(BaseModel):
+    id: uuid.UUID
+    action_type: str
+    ex_date: date
+    verification_status: str
+    source: str
+    reason: str
+
+
+class UnavailableCorporateActionResponse(BaseModel):
+    id: uuid.UUID
+    action_type: str
+    ex_date: date
+    verification_status: str
+    reason_code: str
+    summary: str
+    details: dict[str, Any]
 
 
 class AdjustedBarPointResponse(BaseModel):
@@ -1257,8 +1309,15 @@ class AdjustedBarPointResponse(BaseModel):
 class AdjustedSeriesResponse(BaseModel):
     instrument_id: uuid.UUID
     timeframe: str
+    eligibility_policy: str
     include_dividends: bool
-    applied_actions: list[CorporateActionResponse]
+    methodology_version: str
+    is_verified_adjustment: bool
+    adjustment_available: bool
+    applied_actions: list[AppliedCorporateActionResponse]
+    excluded_actions: list[ExcludedCorporateActionResponse]
+    unavailable_actions: list[UnavailableCorporateActionResponse]
+    warnings: list[str]
     bars: list[AdjustedBarPointResponse]
 
 

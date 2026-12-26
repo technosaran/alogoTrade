@@ -233,10 +233,8 @@ def list_calendar_overrides(
     end_date: date | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ) -> ApiResponse[list[CalendarOverrideResponse]]:
-    """List persisted calendar holiday, early close, and special session overrides."""
-    svc = MarketCalendarService()
-    svc.seed_defaults(session)
-    rows = svc.list_overrides(
+    """List calendar holiday, early close, and special session overrides read-only."""
+    rows = MarketCalendarService().list_overrides(
         session,
         code,
         start_date=start_date,

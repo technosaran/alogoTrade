@@ -18,6 +18,7 @@ from backend.api.v1.schemas import (
     BacktestTradeResponse,
     CompareBacktestsRequest,
     DatasetBarPreviewResponse,
+    DeriveAdjustedDatasetRequest,
     HistoricalDatasetReportResponse,
     HistoricalDatasetResponse,
     ImportHistoricalDatasetRequest,
@@ -192,6 +193,65 @@ def get_historical_dataset_report(
     )
 
 
+@router.post(
+    "/datasets/{dataset_id}/adjust",
+    response_model=ApiResponse[HistoricalDatasetReportResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+def derive_adjusted_dataset(
+    dataset_id: uuid.UUID,
+    body: DeriveAdjustedDatasetRequest,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[HistoricalDatasetReportResponse]:
+    """Derive a versioned adjusted dataset from a raw dataset using CA eligibility rules."""
+    derived = HistoricalDatasetService().derive_adjusted_dataset(
+        session,
+        raw_dataset_id=dataset_id,
+        include_dividends=body.include_dividends,
+        eligibility_policy=body.eligibility_policy,
+        include_unverified=body.include_unverified,
+        fail_on_unavailable_adjustment=body.fail_on_unavailable_adjustment,
+        dataset_tag=body.dataset_tag,
+    )
+    bars_preview = list(
+        session.execute(
+            select(HistoricalDatasetBarModel)
+            .where(HistoricalDatasetBarModel.dataset_id == derived.id)
+            .order_by(HistoricalDatasetBarModel.bar_index.asc())
+            .limit(50)
+        )
+        .scalars()
+        .all()
+    )
+    AuditService().record(
+        session,
+        request_id=request_id,
+        event_type="HISTORICAL_ADJUSTED_DATASET_DERIVED",
+        entity_type="historical_dataset",
+        entity_id=str(derived.id),
+        payload={
+            "parent_dataset_id": str(derived.parent_dataset_id),
+            "version": derived.version,
+            "eligibility_policy": body.eligibility_policy,
+            "include_unverified": body.include_unverified,
+        },
+    )
+    return build_success_response(
+        data=HistoricalDatasetReportResponse(
+            dataset=_serialize_dataset(derived),
+            validation_report=dict(derived.validation_report),
+            bars_preview=[
+                DatasetBarPreviewResponse.model_validate(b, from_attributes=True)
+                for b in bars_preview
+            ],
+        ),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
 @router.get("/indicators", response_model=ApiResponse[IndicatorCalculationResponse])
 def compute_indicators(
     dataset_id: uuid.UUID,
@@ -212,6 +272,10 @@ def compute_indicators(
     volume_ma_period: Annotated[int, Query(ge=1, le=200)] = 20,
     start: datetime | None = None,
     end: datetime | None = None,
+    adjustment_mode: str = "DATASET_DEFAULT",
+    ca_eligibility_policy: str = "VERIFIED_ONLY",
+    include_unverified_ca: bool = False,
+    include_dividend_adjustments: bool = False,
 ) -> ApiResponse[IndicatorCalculationResponse]:
     """Calculate zero-lookahead technical indicators on a persisted historical dataset."""
     names = [part.strip() for part in indicators.split(",") if part.strip()]
@@ -232,6 +296,10 @@ def compute_indicators(
         volume_ma_period=volume_ma_period,
         start=start,
         end=end,
+        adjustment_mode=adjustment_mode,
+        ca_eligibility_policy=ca_eligibility_policy,
+        include_unverified_ca=include_unverified_ca,
+        include_dividend_adjustments=include_dividend_adjustments,
     )
     return build_success_response(
         data=IndicatorCalculationResponse(
@@ -241,6 +309,7 @@ def compute_indicators(
             timestamps=list(res.timestamps),
             closes=list(res.closes),
             series={k: list(v) for k, v in res.series.items()},
+            adjustment_provenance=res.adjustment_provenance,
         ),
         request_id=request_id,
         version=settings.APP_VERSION,
@@ -366,6 +435,10 @@ def run_backtest(
         corporate_actions=ca_specs,
         start_timestamp=body.start_timestamp,
         end_timestamp=body.end_timestamp,
+        adjustment_mode=body.adjustment_mode,
+        ca_eligibility_policy=body.ca_eligibility_policy,
+        include_unverified_ca=body.include_unverified_ca,
+        include_dividend_adjustments=body.include_dividend_adjustments,
         request_id=request_id,
     )
     return build_success_response(

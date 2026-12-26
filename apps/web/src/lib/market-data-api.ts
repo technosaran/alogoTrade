@@ -104,10 +104,44 @@ export interface CorporateActionItem {
   ex_date: string;
   ratio: string;
   cash_amount: string;
+  subscription_price: string | null;
+  rights_existing_shares: string | null;
+  rights_new_shares: string | null;
   new_symbol: string | null;
   source: string;
   verification_status: string;
   note: string;
+}
+
+export interface AppliedCorporateActionItem {
+  id: string;
+  action_type: string;
+  ex_date: string;
+  verification_status: string;
+  is_verified: boolean;
+  source: string;
+  methodology: string;
+  single_event_factor: string;
+  calculation_details: Record<string, unknown>;
+}
+
+export interface ExcludedCorporateActionItem {
+  id: string;
+  action_type: string;
+  ex_date: string;
+  verification_status: string;
+  source: string;
+  reason: string;
+}
+
+export interface UnavailableCorporateActionItem {
+  id: string;
+  action_type: string;
+  ex_date: string;
+  verification_status: string;
+  reason_code: string;
+  summary: string;
+  details: Record<string, unknown>;
 }
 
 export interface AdjustedBarPointItem {
@@ -123,8 +157,15 @@ export interface AdjustedBarPointItem {
 export interface AdjustedSeriesItem {
   instrument_id: string;
   timeframe: string;
+  eligibility_policy: string;
   include_dividends: boolean;
-  applied_actions: CorporateActionItem[];
+  methodology_version: string;
+  is_verified_adjustment: boolean;
+  adjustment_available: boolean;
+  applied_actions: AppliedCorporateActionItem[];
+  excluded_actions: ExcludedCorporateActionItem[];
+  unavailable_actions: UnavailableCorporateActionItem[];
+  warnings: string[];
   bars: AdjustedBarPointItem[];
 }
 
@@ -245,6 +286,9 @@ export function createCorporateAction(body: {
   ex_date: string;
   ratio: string;
   cash_amount: string;
+  subscription_price?: string;
+  rights_existing_shares?: string;
+  rights_new_shares?: string;
   note?: string;
 }): Promise<BackendCheckResult<CorporateActionItem>> {
   return requestEndpoint<CorporateActionItem>("/api/v1/market-data/corporate-actions", {
@@ -266,9 +310,21 @@ export function reconcileCorporateActions(
 export function fetchAdjustedBars(
   instrumentId: string,
   timeframe: string = "1d",
+  options?: {
+    includeDividends?: boolean;
+    eligibilityPolicy?: "VERIFIED_ONLY" | "INCLUDE_UNVERIFIED";
+    includeUnverified?: boolean;
+  },
 ): Promise<BackendCheckResult<AdjustedSeriesItem>> {
+  const qs = new URLSearchParams({
+    instrument_id: instrumentId,
+    timeframe,
+    include_dividends: options?.includeDividends ? "true" : "false",
+    eligibility_policy: options?.eligibilityPolicy ?? "VERIFIED_ONLY",
+    include_unverified: options?.includeUnverified ? "true" : "false",
+  });
   return requestEndpoint<AdjustedSeriesItem>(
-    `/api/v1/market-data/adjusted-bars?instrument_id=${encodeURIComponent(instrumentId)}&timeframe=${encodeURIComponent(timeframe)}`,
+    `/api/v1/market-data/adjusted-bars?${qs.toString()}`,
   );
 }
 
