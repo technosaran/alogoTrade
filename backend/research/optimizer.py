@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 import itertools
 import uuid
@@ -297,6 +297,8 @@ class StrategyOptimizationService:
         ca_eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified_ca: bool = False,
         include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
         execution_mode: str = "SYNC",
         session_factory: sessionmaker[Session] | None = None,
         idempotency_key: str | None = None,
@@ -331,6 +333,8 @@ class StrategyOptimizationService:
             ca_eligibility_policy=ca_eligibility_policy,
             include_unverified_ca=include_unverified_ca,
             include_dividend_adjustments=include_dividend_adjustments,
+            ca_cutoff_mode=ca_cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
         )
         strategy_meta = StrategyRegistry.get_metadata(strategy_id)
         candidates, cartesian_total, pruned_count = generate_candidate_trials(

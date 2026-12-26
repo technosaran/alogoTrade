@@ -1,6 +1,6 @@
 """Phase 2 Quantitative Research, Indicators, Strategies, and Backtesting API endpoints."""
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated
 import uuid
@@ -212,6 +212,8 @@ def derive_adjusted_dataset(
         include_dividends=body.include_dividends,
         eligibility_policy=body.eligibility_policy,
         include_unverified=body.include_unverified,
+        ca_cutoff_mode=body.ca_cutoff_mode,
+        ca_cutoff_date=body.ca_cutoff_date,
         fail_on_unavailable_adjustment=body.fail_on_unavailable_adjustment,
         dataset_tag=body.dataset_tag,
     )
@@ -276,6 +278,8 @@ def compute_indicators(
     ca_eligibility_policy: str = "VERIFIED_ONLY",
     include_unverified_ca: bool = False,
     include_dividend_adjustments: bool = False,
+    ca_cutoff_mode: str = "POINT_IN_TIME",
+    ca_cutoff_date: date | None = None,
 ) -> ApiResponse[IndicatorCalculationResponse]:
     """Calculate zero-lookahead technical indicators on a persisted historical dataset."""
     names = [part.strip() for part in indicators.split(",") if part.strip()]
@@ -300,6 +304,8 @@ def compute_indicators(
         ca_eligibility_policy=ca_eligibility_policy,
         include_unverified_ca=include_unverified_ca,
         include_dividend_adjustments=include_dividend_adjustments,
+        ca_cutoff_mode=ca_cutoff_mode,
+        ca_cutoff_date=ca_cutoff_date,
     )
     return build_success_response(
         data=IndicatorCalculationResponse(
@@ -439,6 +445,8 @@ def run_backtest(
         ca_eligibility_policy=body.ca_eligibility_policy,
         include_unverified_ca=body.include_unverified_ca,
         include_dividend_adjustments=body.include_dividend_adjustments,
+        ca_cutoff_mode=body.ca_cutoff_mode,
+        ca_cutoff_date=body.ca_cutoff_date,
         request_id=request_id,
     )
     return build_success_response(

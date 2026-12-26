@@ -3,7 +3,7 @@
 from dataclasses import asdict
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 import uuid
 
 from fastapi import APIRouter, Query, status
@@ -225,6 +225,8 @@ def get_adjusted_market_bars(
     include_dividends: bool = False,
     eligibility_policy: str = "VERIFIED_ONLY",
     include_unverified: bool = False,
+    cutoff_mode: Literal["CURRENT_RETROSPECTIVE", "POINT_IN_TIME"] = "CURRENT_RETROSPECTIVE",
+    ca_cutoff_date: date | None = None,
     limit: Annotated[int | None, Query(ge=1, le=5000)] = None,
 ) -> ApiResponse[AdjustedSeriesResponse]:
     """Return raw and CA-adjusted OHLCV bars enforcing explicit eligibility rules."""
@@ -237,6 +239,8 @@ def get_adjusted_market_bars(
         include_dividends=include_dividends,
         eligibility_policy=eligibility_policy,
         include_unverified=include_unverified,
+        cutoff_mode=cutoff_mode,
+        ca_cutoff_date=ca_cutoff_date,
         limit=limit,
     )
     return build_success_response(
@@ -246,6 +250,9 @@ def get_adjusted_market_bars(
             eligibility_policy=result.eligibility_policy,
             include_dividends=result.include_dividends,
             methodology_version=result.methodology_version,
+            cutoff_mode=result.cutoff_mode,
+            ca_cutoff_date=result.ca_cutoff_date,
+            is_point_in_time_safe=result.is_point_in_time_safe,
             is_verified_adjustment=result.is_verified_adjustment,
             adjustment_available=result.adjustment_available,
             applied_actions=[

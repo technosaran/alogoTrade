@@ -631,3 +631,289 @@ def test_research_backtesting_and_governance_ca_provenance_integration() -> None
         _ = StrategyEvaluationService
     finally:
         session.close()
+
+
+def test_rights_ratio_never_invented_at_record_and_compute_time() -> None:
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "RIGHTSNODEF")
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+        csv_text = (
+            "timestamp,open,high,low,close,volume\n"
+            "2026-01-08,98,101,97,100,1000\n"
+            "2026-01-09,100,102,99,100,1000\n"
+            "2026-01-12,90,92,89,90,1200\n"
+        )
+        batch = CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d")
+        MarketDataIngestionService(inst_svc).ingest_batch(session, inst_id, batch)
+
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        # Missing N, R AND omitted ratio must fail closed rather than defaulting 1:1
+        with pytest.raises(DomainValidationError, match="1:1 ratio is never defaulted"):
+            ca_svc.record_action(
+                session,
+                instrument_id=inst_id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 1, 12),
+                subscription_price=Decimal("75"),
+            )
+
+        # Partial N without R fails closed
+        with pytest.raises(DomainValidationError, match="rights_existing_shares"):
+            ca_svc.record_action(
+                session,
+                instrument_id=inst_id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 1, 12),
+                subscription_price=Decimal("75"),
+                rights_existing_shares=Decimal("4"),
+            )
+
+        # Explicit ratio without N/R works when explicitly attested
+        ca_explicit = ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="RIGHTS",
+            ex_date=date(2026, 1, 12),
+            ratio=Decimal("0.25"),
+            subscription_price=Decimal("75"),
+        )
+        assert ca_explicit.raw_payload_json["rights_ratio_source"] == "EXPLICIT_RATIO"
+        res_ok = ca_svc.compute_adjusted_series(
+            session, inst_id, timeframe="1d", include_unverified=True
+        )
+        assert res_ok.adjustment_available is True
+        assert res_ok.applied_actions[0].single_event_factor == Decimal("0.95000000")
+
+        # Legacy unattested RIGHTS DB row with N=None, R=None, ratio=1 fails closed
+        session.add(
+            InstrumentCorporateActionModel(
+                id=uuid.uuid4(),
+                instrument_id=inst_id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 1, 13),
+                ratio=Decimal("1"),
+                cash_amount=Decimal("0"),
+                subscription_price=Decimal("75"),
+                rights_existing_shares=None,
+                rights_new_shares=None,
+                raw_payload_json={},
+                verification_status="UNVERIFIED_MANUAL",
+                source="legacy_unattested",
+                idempotency_key=f"legacy-unattested-{uuid.uuid4()}",
+            )
+        )
+        session.flush()
+        res_bad = ca_svc.compute_adjusted_series(
+            session, inst_id, timeframe="1d", include_unverified=True
+        )
+        assert res_bad.adjustment_available is False
+        assert any(u.reason_code == "MISSING_RIGHTS_RATIO" for u in res_bad.unavailable_actions)
+    finally:
+        session.close()
+
+
+def test_point_in_time_cutoff_prevents_future_ca_lookahead() -> None:
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "PITCA")
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+        csv_lines = ["timestamp,open,high,low,close,volume"]
+        start_d = date(2026, 1, 1)
+        written = 0
+        offset = 0
+        while written < 35:
+            d = start_d + timedelta(days=offset)
+            offset += 1
+            if d.weekday() >= 5 or d == date(2026, 1, 26):
+                continue
+            price = Decimal("100") if written < 25 else Decimal("50")
+            hi, lo = price + Decimal("1"), price - Decimal("1")
+            csv_lines.append(f"{d.isoformat()},{price},{hi},{lo},{price},1000")
+            written += 1
+        csv_text = "\n".join(csv_lines) + "\n"
+
+        ds_svc = HistoricalDatasetService(inst_svc)
+        raw_ds = ds_svc.import_csv_dataset(
+            session, instrument_id=inst_id, timeframe="1d", csv_text=csv_text
+        ).dataset
+        MarketDataIngestionService(inst_svc).ingest_batch(
+            session,
+            inst_id,
+            CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d"),
+        )
+        _, _, raw_bars = ds_svc.load_market_bars(session, raw_ds.id)
+        ist = ZoneInfo("Asia/Kolkata")
+        early_end_ts = raw_bars[15].timestamp
+        early_end_date = early_end_ts.astimezone(ist).date()
+        future_ex_date = raw_bars[25].timestamp.astimezone(ist).date()
+        assert future_ex_date > early_end_date
+
+        # Baseline indicator calculation BEFORE recording the future 2026-02 corporate action
+        ind_svc = ResearchIndicatorService(ds_svc)
+        ind_before = ind_svc.calculate_for_dataset(
+            session,
+            dataset_id=raw_ds.id,
+            indicators=["sma"],
+            sma_period=5,
+            end=early_end_ts,
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+        )
+
+        # Record a future split after early_end_date
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="SPLIT",
+            ex_date=future_ex_date,
+            ratio=Decimal("2"),
+            verification_status="UNVERIFIED_MANUAL",
+        )
+
+        # 1. Research indicator run with default POINT_IN_TIME is bit-identical (zero look-ahead)
+        ind_after_pit = ind_svc.calculate_for_dataset(
+            session,
+            dataset_id=raw_ds.id,
+            indicators=["sma"],
+            sma_period=5,
+            end=early_end_ts,
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+        )
+        assert ind_after_pit.closes == ind_before.closes
+        assert ind_after_pit.series == ind_before.series
+        assert ind_after_pit.adjustment_provenance is not None
+        assert ind_after_pit.adjustment_provenance["is_point_in_time_safe"] is True
+        assert ind_after_pit.adjustment_provenance["applied_ca_ids"] == []
+        excl = ind_after_pit.adjustment_provenance["excluded_actions"]
+        assert isinstance(excl, list) and len(excl) == 1
+
+        # 2. Chart retrospective view applies future split when requested explicitly & flags it
+        chart_retro = ca_svc.compute_adjusted_series(
+            session,
+            inst_id,
+            timeframe="1d",
+            end=early_end_ts,
+            cutoff_mode="CURRENT_RETROSPECTIVE",
+            include_unverified=True,
+        )
+        assert chart_retro.is_point_in_time_safe is False
+        assert chart_retro.bars[0].adjusted_close == Decimal("50.00000000")
+
+        # 3. Chart POINT_IN_TIME excludes future split cleanly
+        chart_pit = ca_svc.compute_adjusted_series(
+            session,
+            inst_id,
+            timeframe="1d",
+            end=early_end_ts,
+            cutoff_mode="POINT_IN_TIME",
+            include_unverified=True,
+        )
+        assert chart_pit.is_point_in_time_safe is True
+        assert chart_pit.bars[0].adjusted_close == Decimal("100")
+
+        # 4. Pre-derived full dataset cannot be loaded for an earlier POINT_IN_TIME slice
+        full_derived = ds_svc.derive_adjusted_dataset(
+            session,
+            raw_dataset_id=raw_ds.id,
+            eligibility_policy="INCLUDE_UNVERIFIED",
+            include_unverified=True,
+        )
+        with pytest.raises(DomainValidationError, match="beyond point-in-time cutoff"):
+            ds_svc.load_market_bars(
+                session,
+                full_derived.id,
+                end=early_end_ts,
+                ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            )
+
+        # 5. Backtesting with explicit ca_cutoff_date excludes post-cutoff corporate actions
+        bt_engine = BacktestingEngine(settings=Settings(_env_file=None, TRADING_MODE="paper"))
+        bt_pit = bt_engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 8},
+            initial_capital=Decimal("100000"),
+            end_timestamp=early_end_ts,
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+        )
+        bt_prov = bt_pit.assumptions["ca_adjustment_provenance"]
+        assert isinstance(bt_prov, dict)
+        assert bt_prov["applied_ca_ids"] == []
+        assert bt_prov["is_point_in_time_safe"] is True
+    finally:
+        session.close()
+
+
+def test_intraday_1m_prior_close_exceeding_20_bars_on_ex_date() -> None:
+    session, _ = _make_session()
+    try:
+        inst_id, inst_svc = _seed_nse_instrument(session, "MIN1CO")
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+        ist = ZoneInfo("Asia/Kolkata")
+        rows = ["timestamp,open,high,low,close,volume"]
+        # Prior trading day 2026-01-09 final 5 minute bars closing at 100.00
+        for m in range(5):
+            ts = datetime(2026, 1, 9, 15, 25 + m, tzinfo=ist)
+            close_p = Decimal("99") if m < 4 else Decimal("100")
+            rows.append(f"{ts.isoformat()},99,101,98,{close_p},500")
+        # Ex-date 2026-01-12 has 45 1m bars (> 20!) starting 09:15 IST
+        for m in range(45):
+            ts = datetime(2026, 1, 12, 9, 15 + m, tzinfo=ist)
+            rows.append(f"{ts.isoformat()},90,91,89,90,400")
+        csv_text = "\n".join(rows) + "\n"
+
+        batch = CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1m")
+        MarketDataIngestionService(inst_svc).ingest_batch(session, inst_id, batch)
+        ds = (
+            HistoricalDatasetService(inst_svc)
+            .import_csv_dataset(session, instrument_id=inst_id, timeframe="1m", csv_text=csv_text)
+            .dataset
+        )
+
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="DIVIDEND",
+            ex_date=date(2026, 1, 12),
+            cash_amount=Decimal("10"),
+        )
+        # Direct 1m OHLCV prior close resolves 2026-01-09 15:29 IST despite 45 bars on ex-date
+        prior_ohlcv = ca_svc.resolve_ohlcv_prior_close(
+            session,
+            instrument_id=inst_id,
+            timeframe="1m",
+            ex_date=date(2026, 1, 12),
+            timezone_name="Asia/Kolkata",
+        )
+        assert prior_ohlcv is not None
+        assert prior_ohlcv[0] == Decimal("100")
+
+        # Adjusted 1m dataset resolves prior close = 100 and applies (100 - 10)/100 = 0.9
+        adj_res = ca_svc.compute_adjusted_series(
+            session,
+            inst_id,
+            timeframe="1m",
+            include_dividends=True,
+            include_unverified=True,
+        )
+        assert adj_res.adjustment_available is True
+        assert adj_res.bars[0].adjusted_close == Decimal("89.10000000")
+        assert adj_res.bars[4].adjusted_close == Decimal("90.00000000")
+
+        derived = HistoricalDatasetService(inst_svc).derive_adjusted_dataset(
+            session,
+            raw_dataset_id=ds.id,
+            include_dividends=True,
+            eligibility_policy="INCLUDE_UNVERIFIED",
+            include_unverified=True,
+        )
+        assert derived.adjustment_metadata_json is not None
+        assert derived.adjustment_metadata_json["adjustment_available"] is True
+    finally:
+        session.close()

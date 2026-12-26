@@ -314,6 +314,8 @@ class BacktestingEngine:
         ca_eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified_ca: bool = False,
         include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
         reproduced_from_run_id: uuid.UUID | None = None,
         request_id: str = "system",
     ) -> BacktestRunModel:
@@ -361,6 +363,8 @@ class BacktestingEngine:
                 ca_eligibility_policy=ca_eligibility_policy,
                 include_unverified_ca=include_unverified_ca,
                 include_dividend_adjustments=include_dividend_adjustments,
+                ca_cutoff_mode=ca_cutoff_mode,
+                ca_cutoff_date=ca_cutoff_date,
             )
         )
 

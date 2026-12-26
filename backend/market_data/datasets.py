@@ -20,6 +20,7 @@ from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.corporate_actions import (
     AdjustedSeriesResult,
     CorporateActionRegistryService,
+    resolve_ca_cutoff_mode,
     resolve_eligibility_policy,
 )
 from backend.market_data.ingestion import SUPPORTED_BAR_TIMEFRAMES
@@ -561,10 +562,11 @@ class HistoricalDatasetService:
                 select(HistoricalDatasetBarModel)
                 .where(
                     HistoricalDatasetBarModel.dataset_id == dataset_id,
-                    HistoricalDatasetBarModel.bar_timestamp < ex_midnight_utc + timedelta(hours=24),
+                    HistoricalDatasetBarModel.bar_timestamp < ex_midnight_utc,
+                    HistoricalDatasetBarModel.close > ZERO,
                 )
                 .order_by(HistoricalDatasetBarModel.bar_timestamp.desc())
-                .limit(20)
+                .limit(5)
             )
             .scalars()
             .all()
@@ -600,6 +602,11 @@ class HistoricalDatasetService:
             "eligibility_policy": adj_result.eligibility_policy,
             "include_dividends": adj_result.include_dividends,
             "methodology_version": adj_result.methodology_version,
+            "ca_cutoff_mode": adj_result.cutoff_mode,
+            "ca_cutoff_date": (
+                adj_result.ca_cutoff_date.isoformat() if adj_result.ca_cutoff_date else None
+            ),
+            "is_point_in_time_safe": adj_result.is_point_in_time_safe,
             "is_verified_adjustment": adj_result.is_verified_adjustment,
             "adjustment_available": adj_result.adjustment_available,
             "applied_ca_ids": [str(a.id) for a in adj_result.applied_actions],
@@ -651,6 +658,8 @@ class HistoricalDatasetService:
         include_dividends: bool = False,
         eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
         fail_on_unavailable_adjustment: bool = True,
         dataset_tag: str | None = None,
     ) -> HistoricalDatasetModel:
@@ -659,6 +668,7 @@ class HistoricalDatasetService:
             eligibility_policy=eligibility_policy,
             include_unverified=include_unverified,
         )
+        clean_cutoff_mode = resolve_ca_cutoff_mode(ca_cutoff_mode)
         raw_dataset = self.get_dataset(session, raw_dataset_id)
         if raw_dataset.is_adjusted:
             raise DomainValidationError(
@@ -697,6 +707,8 @@ class HistoricalDatasetService:
             bars=raw_bars,
             include_dividends=include_dividends,
             eligibility_policy=policy,
+            cutoff_mode=clean_cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
             prior_close_resolver=lambda d: self.resolve_dataset_prior_close(
                 session,
                 dataset_id=raw_dataset.id,
@@ -721,6 +733,8 @@ class HistoricalDatasetService:
             "parent_checksum": raw_dataset.checksum_sha256,
             "eligibility_policy": policy,
             "include_dividends": include_dividends,
+            "ca_cutoff_mode": provenance["ca_cutoff_mode"],
+            "ca_cutoff_date": provenance["ca_cutoff_date"],
             "applied_ca_ids": provenance["applied_ca_ids"],
             "bars": [
                 {
@@ -823,6 +837,8 @@ class HistoricalDatasetService:
         ca_eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified_ca: bool = False,
         include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
     ) -> tuple[HistoricalDatasetModel, InstrumentModel, list[MarketBar]]:
         """Load strictly chronological MarketBar sequence for a dataset version."""
         dataset, instrument, bars, _ = self.load_market_bars_with_ca_provenance(
@@ -835,6 +851,8 @@ class HistoricalDatasetService:
             ca_eligibility_policy=ca_eligibility_policy,
             include_unverified_ca=include_unverified_ca,
             include_dividend_adjustments=include_dividend_adjustments,
+            ca_cutoff_mode=ca_cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
         )
         return dataset, instrument, bars
 
@@ -850,6 +868,8 @@ class HistoricalDatasetService:
         ca_eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified_ca: bool = False,
         include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
     ) -> tuple[
         HistoricalDatasetModel,
         InstrumentModel,
@@ -867,6 +887,7 @@ class HistoricalDatasetService:
             eligibility_policy=ca_eligibility_policy,
             include_unverified=include_unverified_ca,
         )
+        clean_cutoff_mode = resolve_ca_cutoff_mode(ca_cutoff_mode)
 
         dataset = self.get_dataset(session, dataset_id)
         instrument = self._instruments.get_instrument(session, dataset.instrument_id)
@@ -920,6 +941,8 @@ class HistoricalDatasetService:
                 bars=bars,
                 include_dividends=include_dividend_adjustments,
                 eligibility_policy=policy,
+                cutoff_mode=clean_cutoff_mode,
+                ca_cutoff_date=ca_cutoff_date,
                 prior_close_resolver=lambda d: self.resolve_dataset_prior_close(
                     session,
                     dataset_id=dataset.id,
@@ -961,6 +984,30 @@ class HistoricalDatasetService:
                     "cannot be loaded under eligibility_policy='VERIFIED_ONLY'. Pass "
                     "ca_eligibility_policy='INCLUDE_UNVERIFIED' explicitly for exploratory use."
                 )
+            if clean_cutoff_mode == "POINT_IN_TIME":
+                if meta.get("is_point_in_time_safe") is False or (
+                    meta.get("ca_cutoff_mode") == "CURRENT_RETROSPECTIVE"
+                ):
+                    raise DomainValidationError(
+                        f"Adjusted dataset '{dataset.id}' was built with retrospective corporate "
+                        "actions (not point-in-time safe); derive a POINT_IN_TIME dataset or load "
+                        "the raw dataset with adjustment_mode='CA_ADJUSTED'."
+                    )
+                slice_cutoff: date | None = ca_cutoff_date or (
+                    bars[-1].timestamp.astimezone(ZoneInfo(spec.timezone)).date() if bars else None
+                )
+                raw_applied = meta.get("applied_actions")
+                if slice_cutoff is not None and isinstance(raw_applied, list):
+                    for item in raw_applied:
+                        if isinstance(item, dict) and item.get("ex_date"):
+                            item_ex = date.fromisoformat(str(item["ex_date"]))
+                            if item_ex > slice_cutoff:
+                                raise DomainValidationError(
+                                    f"Adjusted dataset '{dataset.id}' applies future corporate "
+                                    f"action (ex_date={item_ex.isoformat()}) beyond point-in-time "
+                                    f"cutoff {slice_cutoff.isoformat()}; load raw parent dataset "
+                                    "with adjustment_mode='CA_ADJUSTED' instead."
+                                )
             return dataset, instrument, bars, meta
 
         return dataset, instrument, bars, None

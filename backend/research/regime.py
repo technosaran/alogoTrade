@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 import math
 import uuid
@@ -362,6 +362,8 @@ class MarketRegimeService:
         run_adj_mode = "DATASET_DEFAULT"
         run_ca_policy = "VERIFIED_ONLY"
         run_inc_div = False
+        run_cutoff_mode = "POINT_IN_TIME"
+        run_cutoff_date: date | None = None
         if backtest_run_id is not None:
             loaded_run = session.get(BacktestRunModel, backtest_run_id)
             if loaded_run is None:
@@ -377,6 +379,10 @@ class MarketRegimeService:
                 run_adj_mode = str(raw_prov.get("adjustment_mode", "DATASET_DEFAULT"))
                 run_ca_policy = str(raw_prov.get("eligibility_policy", "VERIFIED_ONLY"))
                 run_inc_div = bool(raw_prov.get("include_dividends", False))
+                run_cutoff_mode = str(raw_prov.get("ca_cutoff_mode", "POINT_IN_TIME"))
+                raw_cd = raw_prov.get("ca_cutoff_date")
+                if raw_cd:
+                    run_cutoff_date = date.fromisoformat(str(raw_cd))
         elif dataset_id is not None and strategy_id is not None:
             target_dataset_id = dataset_id
             target_strategy_id = strategy_id
@@ -400,6 +406,8 @@ class MarketRegimeService:
             adjustment_mode=run_adj_mode,
             ca_eligibility_policy=run_ca_policy,
             include_dividend_adjustments=run_inc_div,
+            ca_cutoff_mode=run_cutoff_mode,
+            ca_cutoff_date=run_cutoff_date,
         )
 
         with ResearchConcurrencyGuard(

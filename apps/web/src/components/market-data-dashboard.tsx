@@ -79,6 +79,9 @@ export function MarketDataDashboard() {
   const [adjPolicy, setAdjPolicy] = React.useState<"VERIFIED_ONLY" | "INCLUDE_UNVERIFIED">(
     "VERIFIED_ONLY",
   );
+  const [adjCutoffMode, setAdjCutoffMode] = React.useState<
+    "CURRENT_RETROSPECTIVE" | "POINT_IN_TIME"
+  >("CURRENT_RETROSPECTIVE");
 
   const applyResults = React.useCallback(
     (
@@ -203,14 +206,17 @@ export function MarketDataDashboard() {
     instrumentId: string,
     overridePolicy?: "VERIFIED_ONLY" | "INCLUDE_UNVERIFIED",
     overrideDiv?: boolean,
+    overrideCutoffMode?: "CURRENT_RETROSPECTIVE" | "POINT_IN_TIME",
   ) {
     setErrorMessage(null);
     const pol = overridePolicy ?? adjPolicy;
     const incDiv = overrideDiv ?? adjIncludeDividends;
+    const cMode = overrideCutoffMode ?? adjCutoffMode;
     const res = await fetchAdjustedBars(instrumentId, timeframe, {
       includeDividends: incDiv,
       eligibilityPolicy: pol,
       includeUnverified: pol === "INCLUDE_UNVERIFIED",
+      cutoffMode: cMode,
     });
     if (res.ok && res.payload?.data) {
       setAdjustedSeries(res.payload.data);
@@ -274,16 +280,37 @@ export function MarketDataDashboard() {
     e.preventDefault();
     if (!selectedInstrumentId) return;
     setErrorMessage(null);
+    const hasSharesNR = Boolean(caRightsExisting.trim() && caRightsNew.trim());
+    const hasPartialSharesNR =
+      Boolean(caRightsExisting.trim()) !== Boolean(caRightsNew.trim());
+    if (caActionType === "RIGHTS") {
+      if (!caSubPrice.trim()) {
+        setErrorMessage("RIGHTS action requires a positive Subscription Price S.");
+        return;
+      }
+      if (hasPartialSharesNR) {
+        setErrorMessage(
+          "Provide both Existing Shares (N) and New Rights Shares (R), or neither.",
+        );
+        return;
+      }
+      if (!hasSharesNR && !caRatio.trim()) {
+        setErrorMessage(
+          "RIGHTS action requires both Existing/New shares (N & R) or an explicit positive R/N ratio.",
+        );
+        return;
+      }
+    }
     const res = await createCorporateAction({
       instrument_id: selectedInstrumentId,
       action_type: caActionType,
       ex_date: caExDate,
-      ratio: caRatio,
+      ...(caRatio.trim() ? { ratio: caRatio.trim() } : {}),
       cash_amount: caCash,
       ...(caActionType === "RIGHTS" && caSubPrice.trim()
         ? { subscription_price: caSubPrice.trim() }
         : {}),
-      ...(caActionType === "RIGHTS" && caRightsExisting.trim() && caRightsNew.trim()
+      ...(caActionType === "RIGHTS" && hasSharesNR
         ? {
             rights_existing_shares: caRightsExisting.trim(),
             rights_new_shares: caRightsNew.trim(),
@@ -563,7 +590,10 @@ export function MarketDataDashboard() {
                     </CardTitle>
                     <CardDescription>
                       Methodology: {adjustedSeries.methodology_version} · Policy:{" "}
-                      {adjustedSeries.eligibility_policy}
+                      {adjustedSeries.eligibility_policy} · Scope: {adjustedSeries.cutoff_mode}
+                      {adjustedSeries.ca_cutoff_date
+                        ? ` (cutoff ${adjustedSeries.ca_cutoff_date})`
+                        : ""}
                     </CardDescription>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -575,6 +605,15 @@ export function MarketDataDashboard() {
                       {adjustedSeries.is_verified_adjustment
                         ? "VERIFIED ADJUSTMENT"
                         : "EXPLORATORY / UNVERIFIED"}
+                    </Badge>
+                    <Badge
+                      variant={
+                        adjustedSeries.is_point_in_time_safe ? "secondary" : "warning"
+                      }
+                    >
+                      {adjustedSeries.is_point_in_time_safe
+                        ? "POINT-IN-TIME SAFE"
+                        : "RETROSPECTIVE POST-RANGE"}
                     </Badge>
                     <Badge
                       variant={
@@ -605,6 +644,26 @@ export function MarketDataDashboard() {
                       <option value="INCLUDE_UNVERIFIED">
                         INCLUDE_UNVERIFIED (Exploratory)
                       </option>
+                    </select>
+                    <select
+                      aria-label="Adjustment Cutoff Scope"
+                      className="rounded-md border border-border bg-background px-2 py-1"
+                      value={adjCutoffMode}
+                      onChange={(e) => {
+                        const nextScope = e.target.value as
+                          | "CURRENT_RETROSPECTIVE"
+                          | "POINT_IN_TIME";
+                        setAdjCutoffMode(nextScope);
+                        void handleLoadAdjusted(
+                          adjustedSeries.instrument_id,
+                          adjPolicy,
+                          adjIncludeDividends,
+                          nextScope,
+                        );
+                      }}
+                    >
+                      <option value="CURRENT_RETROSPECTIVE">Chart Retrospective</option>
+                      <option value="POINT_IN_TIME">Point-in-Time (Research)</option>
                     </select>
                     <label className="flex items-center gap-1">
                       <input
@@ -990,7 +1049,15 @@ export function MarketDataDashboard() {
                   aria-label="CA Action Type"
                   className="rounded-md border border-border bg-background px-2 py-1.5"
                   value={caActionType}
-                  onChange={(e) => setCaActionType(e.target.value)}
+                  onChange={(e) => {
+                    const nextType = e.target.value;
+                    setCaActionType(nextType);
+                    if (nextType === "RIGHTS") {
+                      setCaRatio("");
+                    } else if (!caRatio.trim() && (nextType === "SPLIT" || nextType === "BONUS")) {
+                      setCaRatio("2.0");
+                    }
+                  }}
                 >
                   <option value="SPLIT">SPLIT</option>
                   <option value="BONUS">BONUS</option>
@@ -1010,7 +1077,11 @@ export function MarketDataDashboard() {
                 <input
                   aria-label="CA Ratio"
                   className="rounded-md border border-border bg-background px-2 py-1.5"
-                  placeholder="Ratio (e.g. 2.0)"
+                  placeholder={
+                    caActionType === "RIGHTS"
+                      ? "Explicit R/N ratio (optional if N & R set)"
+                      : "Ratio (e.g. 2.0)"
+                  }
                   value={caRatio}
                   onChange={(e) => setCaRatio(e.target.value)}
                 />

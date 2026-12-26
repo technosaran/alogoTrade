@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 import uuid
 from zoneinfo import ZoneInfo
@@ -34,6 +34,7 @@ VALID_CA_VERIFICATION_STATUSES: frozenset[str] = frozenset(
     {"UNVERIFIED_MANUAL", "USER_ATTESTED", "VERIFIED"}
 )
 VALID_CA_ELIGIBILITY_POLICIES: frozenset[str] = frozenset({"VERIFIED_ONLY", "INCLUDE_UNVERIFIED"})
+VALID_CA_CUTOFF_MODES: frozenset[str] = frozenset({"CURRENT_RETROSPECTIVE", "POINT_IN_TIME"})
 # Fail closed: no unverified automated claim may be promoted to VERIFIED.
 SUPPORTED_CA_VERIFICATION_METHODS: frozenset[str] = frozenset()
 
@@ -116,6 +117,9 @@ class AdjustedSeriesResult:
     eligibility_policy: str
     include_dividends: bool
     methodology_version: str
+    cutoff_mode: str
+    ca_cutoff_date: date | None
+    is_point_in_time_safe: bool
     is_verified_adjustment: bool
     adjustment_available: bool
     applied_actions: tuple[AppliedCorporateActionRecord, ...]
@@ -154,6 +158,17 @@ def resolve_eligibility_policy(
     return clean
 
 
+def resolve_ca_cutoff_mode(cutoff_mode: str = "CURRENT_RETROSPECTIVE") -> str:
+    """Validate corporate-action point-in-time vs current-retrospective cutoff policy."""
+    clean = cutoff_mode.strip().upper()
+    if clean not in VALID_CA_CUTOFF_MODES:
+        raise DomainValidationError(
+            f"Invalid corporate-action cutoff_mode {cutoff_mode!r}; "
+            f"expected one of {sorted(VALID_CA_CUTOFF_MODES)}."
+        )
+    return clean
+
+
 class CorporateActionRegistryService:
     """Manages canonical instrument corporate actions, adjustments, and CA diagnostics."""
 
@@ -167,7 +182,7 @@ class CorporateActionRegistryService:
         instrument_id: uuid.UUID,
         action_type: str,
         ex_date: date,
-        ratio: Decimal = Decimal("1"),
+        ratio: Decimal | None = None,
         cash_amount: Decimal = ZERO,
         subscription_price: Decimal | None = None,
         rights_existing_shares: Decimal | None = None,
@@ -196,19 +211,20 @@ class CorporateActionRegistryService:
                 f"Unsupported corporate action type {action_type!r}; expected one of "
                 f"{sorted(VALID_CA_ACTION_TYPES)}."
             )
-        if ratio <= ZERO:
-            raise DomainValidationError("Corporate action ratio must be strictly positive.")
         if cash_amount < ZERO:
             raise DomainValidationError("Corporate action cash_amount cannot be negative.")
-        if clean_type in {"SPLIT", "BONUS"} and ratio == Decimal("1"):
+        if clean_type in {"SPLIT", "BONUS"} and (
+            ratio is None or ratio <= ZERO or ratio == Decimal("1")
+        ):
             raise DomainValidationError(
-                f"{clean_type} corporate action requires ratio != 1 "
+                f"{clean_type} corporate action requires ratio != 1 and > 0 "
                 "(e.g., 2.0 for a 2-for-1 split / 1:1 bonus)."
             )
         if clean_type == "DIVIDEND" and cash_amount <= ZERO:
             raise DomainValidationError("DIVIDEND corporate action requires cash_amount > 0.")
 
-        eff_ratio = ratio
+        payload = dict(raw_payload_json or {})
+        eff_ratio: Decimal
         if clean_type == "RIGHTS":
             if subscription_price is None or subscription_price <= ZERO:
                 raise DomainValidationError(
@@ -226,12 +242,34 @@ class CorporateActionRegistryService:
                 derived_ratio = (rights_new_shares / rights_existing_shares).quantize(
                     Decimal("0.00000001")
                 )
-                if ratio != Decimal("1") and abs(ratio - derived_ratio) > Decimal("0.0001"):
-                    raise DomainValidationError(
-                        f"Provided ratio ({ratio}) does not match R/N ({derived_ratio})."
-                    )
+                if ratio is not None:
+                    if ratio <= ZERO:
+                        raise DomainValidationError(
+                            "Corporate action ratio must be strictly positive."
+                        )
+                    if abs(ratio - derived_ratio) > Decimal("0.0001"):
+                        raise DomainValidationError(
+                            f"Provided ratio ({ratio}) does not match R/N ({derived_ratio})."
+                        )
                 eff_ratio = derived_ratio
+                payload["rights_ratio_source"] = "SHARES_N_R"
+            else:
+                if ratio is None:
+                    raise DomainValidationError(
+                        "RIGHTS corporate action requires explicit rights_existing_shares (N) and "
+                        "rights_new_shares (R), or an explicitly supplied positive R/N ratio; "
+                        "1:1 ratio is never defaulted."
+                    )
+                if ratio <= ZERO:
+                    raise DomainValidationError(
+                        "RIGHTS corporate action ratio must be strictly positive."
+                    )
+                eff_ratio = ratio
+                payload["rights_ratio_source"] = "EXPLICIT_RATIO"
         else:
+            eff_ratio = Decimal("1") if ratio is None else ratio
+            if eff_ratio <= ZERO:
+                raise DomainValidationError("Corporate action ratio must be strictly positive.")
             if (
                 subscription_price is not None
                 or rights_existing_shares is not None
@@ -316,7 +354,7 @@ class CorporateActionRegistryService:
             rights_new_shares=rights_new_shares,
             new_symbol=clean_new_sym,
             target_instrument_id=target_instrument_id,
-            raw_payload_json=dict(raw_payload_json or {}),
+            raw_payload_json=payload,
             source=clean_source[:128],
             source_url=source_url.strip()[:512] if source_url else None,
             source_document_checksum=(
@@ -464,17 +502,19 @@ class CorporateActionRegistryService:
         """Fetch latest valid close strictly before ex_date independent of query window."""
         tz = ZoneInfo(timezone_name)
         ex_midnight_utc = datetime.combine(ex_date, time(0, 0), tzinfo=tz).astimezone(UTC)
-        # Fetch candidates strictly before ex-date + 24h buffer to safely verify local_date.
+        # Filter strictly < ex_date midnight in SQL so high-frequency intraday bars on ex_date
+        # never crowd out the previous trading day's final bar.
         candidates = list(
             session.execute(
                 select(OhlcvBarModel)
                 .where(
                     OhlcvBarModel.instrument_id == instrument_id,
                     OhlcvBarModel.timeframe == timeframe,
-                    OhlcvBarModel.bar_timestamp < ex_midnight_utc + timedelta(hours=24),
+                    OhlcvBarModel.bar_timestamp < ex_midnight_utc,
+                    OhlcvBarModel.close > ZERO,
                 )
                 .order_by(OhlcvBarModel.bar_timestamp.desc())
-                .limit(20)
+                .limit(5)
             )
             .scalars()
             .all()
@@ -496,6 +536,8 @@ class CorporateActionRegistryService:
         include_dividends: bool = False,
         eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified: bool = False,
+        cutoff_mode: str = "CURRENT_RETROSPECTIVE",
+        ca_cutoff_date: date | None = None,
         prior_close_resolver: PriorCloseResolver | None = None,
     ) -> AdjustedSeriesResult:
         """Apply eligible historical adjustments onto raw bars without mutating raw values."""
@@ -506,6 +548,7 @@ class CorporateActionRegistryService:
             eligibility_policy=eligibility_policy,
             include_unverified=include_unverified,
         )
+        clean_cutoff_mode = resolve_ca_cutoff_mode(cutoff_mode)
         tz = ZoneInfo(spec.timezone)
         resolver = prior_close_resolver or (
             lambda d: self.resolve_ohlcv_prior_close(
@@ -525,6 +568,9 @@ class CorporateActionRegistryService:
                 eligibility_policy=policy,
                 include_dividends=include_dividends,
                 methodology_version=CA_METHODOLOGY_VERSION,
+                cutoff_mode=clean_cutoff_mode,
+                ca_cutoff_date=ca_cutoff_date,
+                is_point_in_time_safe=True,
                 is_verified_adjustment=True,
                 adjustment_available=True,
                 applied_actions=(),
@@ -536,6 +582,12 @@ class CorporateActionRegistryService:
 
         bar_dates = [_ensure_utc(b.timestamp).astimezone(tz).date() for b in ordered_bars]
         min_bar_date = bar_dates[0]
+        max_bar_date = bar_dates[-1]
+        effective_cutoff: date | None = (
+            ca_cutoff_date
+            if ca_cutoff_date is not None
+            else (max_bar_date if clean_cutoff_mode == "POINT_IN_TIME" else None)
+        )
 
         all_candidate_actions = self.fetch_actions_for_window(
             session,
@@ -564,6 +616,8 @@ class CorporateActionRegistryService:
         # Check same-date mixed actions for explicit operational warning
         actions_by_date: dict[date, list[InstrumentCorporateActionModel]] = {}
         for ca in relevant_actions:
+            if effective_cutoff is not None and ca.ex_date > effective_cutoff:
+                continue
             actions_by_date.setdefault(ca.ex_date, []).append(ca)
         for ex_d, same_day_list in sorted(actions_by_date.items()):
             if len(same_day_list) > 1:
@@ -574,6 +628,25 @@ class CorporateActionRegistryService:
                 )
 
         for ca in relevant_actions:
+            if effective_cutoff is not None and ca.ex_date > effective_cutoff:
+                reason = (
+                    f"Excluded future {ca.action_type} on {ca.ex_date.isoformat()} beyond "
+                    f"point-in-time cutoff {effective_cutoff.isoformat()} "
+                    f"(cutoff_mode={clean_cutoff_mode})."
+                )
+                excluded_records.append(
+                    ExcludedCorporateActionRecord(
+                        id=ca.id,
+                        action_type=ca.action_type,
+                        ex_date=ca.ex_date,
+                        verification_status=ca.verification_status,
+                        source=ca.source,
+                        reason=reason,
+                    )
+                )
+                warnings.append(reason)
+                continue
+
             is_verified = ca.verification_status == "VERIFIED"
             if policy == "VERIFIED_ONLY" and not is_verified:
                 reason = (
@@ -637,13 +710,11 @@ class CorporateActionRegistryService:
                 )
             elif ca.action_type == "RIGHTS":
                 sub_price = ca.subscription_price
-                n_shares = ca.rights_existing_shares or Decimal("1")
-                r_shares = ca.rights_new_shares or ca.ratio
-                if sub_price is None or sub_price <= ZERO or n_shares <= ZERO or r_shares <= ZERO:
+                if sub_price is None or sub_price <= ZERO:
                     adjustment_available = False
                     msg = (
-                        f"RIGHTS on {ca.ex_date.isoformat()} lacks valid subscription_price / "
-                        "rights share ratio; TERP adjustment unavailable."
+                        f"RIGHTS on {ca.ex_date.isoformat()} lacks valid subscription_price; "
+                        "TERP adjustment unavailable."
                     )
                     unavailable_records.append(
                         UnavailableCorporateActionRecord(
@@ -657,8 +728,62 @@ class CorporateActionRegistryService:
                                 "subscription_price": (
                                     format_decimal(sub_price) if sub_price is not None else None
                                 ),
-                                "existing_shares_N": format_decimal(n_shares),
-                                "new_shares_R": format_decimal(r_shares),
+                            },
+                        )
+                    )
+                    warnings.append(msg)
+                    continue
+
+                raw_meta = ca.raw_payload_json if isinstance(ca.raw_payload_json, dict) else {}
+                rights_ratio_source: str | None = None
+                n_shares: Decimal | None = None
+                r_shares: Decimal | None = None
+                if (
+                    ca.rights_existing_shares is not None
+                    and ca.rights_new_shares is not None
+                    and ca.rights_existing_shares > ZERO
+                    and ca.rights_new_shares > ZERO
+                ):
+                    n_shares = ca.rights_existing_shares
+                    r_shares = ca.rights_new_shares
+                    rights_ratio_source = "SHARES_N_R"
+                elif (
+                    ca.rights_existing_shares is None
+                    and ca.rights_new_shares is None
+                    and raw_meta.get("rights_ratio_source") == "EXPLICIT_RATIO"
+                    and ca.ratio > ZERO
+                ):
+                    n_shares = Decimal("1")
+                    r_shares = ca.ratio
+                    rights_ratio_source = "EXPLICIT_RATIO"
+
+                if n_shares is None or r_shares is None or rights_ratio_source is None:
+                    adjustment_available = False
+                    msg = (
+                        f"RIGHTS on {ca.ex_date.isoformat()} lacks explicit share counts (N, R) "
+                        "or explicitly attested R/N ratio; TERP withheld without inventing 1:1."
+                    )
+                    unavailable_records.append(
+                        UnavailableCorporateActionRecord(
+                            id=ca.id,
+                            action_type=ca.action_type,
+                            ex_date=ca.ex_date,
+                            verification_status=ca.verification_status,
+                            reason_code="MISSING_RIGHTS_RATIO",
+                            summary=msg,
+                            details={
+                                "rights_existing_shares": (
+                                    format_decimal(ca.rights_existing_shares)
+                                    if ca.rights_existing_shares is not None
+                                    else None
+                                ),
+                                "rights_new_shares": (
+                                    format_decimal(ca.rights_new_shares)
+                                    if ca.rights_new_shares is not None
+                                    else None
+                                ),
+                                "recorded_ratio": format_decimal(ca.ratio),
+                                "rights_ratio_source": raw_meta.get("rights_ratio_source"),
                             },
                         )
                     )
@@ -707,6 +832,7 @@ class CorporateActionRegistryService:
                         single_event_factor=single_factor,
                         calculation_details={
                             "formula": "TERP = (P * N + S * R) / (N + R); factor = TERP / P",
+                            "rights_ratio_source": rights_ratio_source,
                             "previous_close_P": format_decimal(prev_close),
                             "prior_bar_timestamp": prev_ts.isoformat(),
                             "existing_shares_N": format_decimal(n_shares),
@@ -844,6 +970,17 @@ class CorporateActionRegistryService:
                 )
             )
 
+        used_post_range_action = any(a.ex_date > max_bar_date for a in applied_records)
+        if clean_cutoff_mode == "CURRENT_RETROSPECTIVE" and used_post_range_action:
+            warnings.append(
+                "Retrospective chart adjustment includes corporate action(s) with ex_date after "
+                f"last bar ({max_bar_date.isoformat()}); not point-in-time safe for research."
+            )
+        is_point_in_time_safe = not used_post_range_action and (
+            clean_cutoff_mode == "POINT_IN_TIME"
+            or effective_cutoff is not None
+            or not used_post_range_action
+        )
         is_verified_adjustment = (
             policy == "VERIFIED_ONLY" and not used_unverified and adjustment_available
         )
@@ -853,6 +990,9 @@ class CorporateActionRegistryService:
             eligibility_policy=policy,
             include_dividends=include_dividends,
             methodology_version=CA_METHODOLOGY_VERSION,
+            cutoff_mode=clean_cutoff_mode,
+            ca_cutoff_date=effective_cutoff,
+            is_point_in_time_safe=is_point_in_time_safe,
             is_verified_adjustment=is_verified_adjustment,
             adjustment_available=adjustment_available,
             applied_actions=tuple(applied_records),
@@ -873,6 +1013,8 @@ class CorporateActionRegistryService:
         include_dividends: bool = False,
         eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified: bool = False,
+        cutoff_mode: str = "CURRENT_RETROSPECTIVE",
+        ca_cutoff_date: date | None = None,
         limit: int | None = None,
     ) -> AdjustedSeriesResult:
         """Compute backward-adjusted OHLCV series without altering raw DB rows."""
@@ -916,6 +1058,8 @@ class CorporateActionRegistryService:
             include_dividends=include_dividends,
             eligibility_policy=eligibility_policy,
             include_unverified=include_unverified,
+            cutoff_mode=cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
         )
 
     def reconcile_bars_with_corporate_actions(

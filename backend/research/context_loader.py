@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import hashlib
 import json
@@ -164,6 +164,8 @@ def load_simulation_context(
     ca_eligibility_policy: str = "VERIFIED_ONLY",
     include_unverified_ca: bool = False,
     include_dividend_adjustments: bool = False,
+    ca_cutoff_mode: str = "POINT_IN_TIME",
+    ca_cutoff_date: date | None = None,
 ) -> ResolvedSimulationContext:
     """Load and fail-closed validate historical bars, fees, and calendar session metadata."""
     clean_gap_policy = normalize_gap_policy(gap_policy)
@@ -182,6 +184,8 @@ def load_simulation_context(
         ca_eligibility_policy=ca_eligibility_policy,
         include_unverified_ca=include_unverified_ca,
         include_dividend_adjustments=include_dividend_adjustments,
+        ca_cutoff_mode=ca_cutoff_mode,
+        ca_cutoff_date=ca_cutoff_date,
     )
     if dataset.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
         dataset.rejected_count > 0

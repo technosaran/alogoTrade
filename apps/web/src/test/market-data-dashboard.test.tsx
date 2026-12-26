@@ -175,6 +175,9 @@ describe("MarketDataDashboard", () => {
           eligibility_policy: "VERIFIED_ONLY",
           include_dividends: false,
           methodology_version: "PHASE8-CA-2.0",
+          cutoff_mode: "CURRENT_RETROSPECTIVE",
+          ca_cutoff_date: null,
+          is_point_in_time_safe: true,
           is_verified_adjustment: false,
           adjustment_available: true,
           applied_actions: [

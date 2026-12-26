@@ -157,9 +157,33 @@ def test_phase8_market_data_api_end_to_end(tmp_path: Path) -> None:
         )
         assert adj_strict.status_code == 200
         assert adj_strict.json()["data"]["eligibility_policy"] == "VERIFIED_ONLY"
+        assert adj_strict.json()["data"]["cutoff_mode"] == "CURRENT_RETROSPECTIVE"
         assert len(adj_strict.json()["data"]["applied_actions"]) == 0
         assert len(adj_strict.json()["data"]["excluded_actions"]) == 1
         assert Decimal(adj_strict.json()["data"]["bars"][0]["adjusted_close"]) == Decimal("1800")
+
+        # Point-in-time cutoff up to 2026-01-09 excludes future 2026-01-12 split even when opted in
+        adj_pit = client.get(
+            f"/api/v1/market-data/adjusted-bars?instrument_id={inst_id}&timeframe=1d"
+            "&end=2026-01-09T23:59:59Z&cutoff_mode=POINT_IN_TIME"
+            "&eligibility_policy=INCLUDE_UNVERIFIED&include_unverified=true"
+        )
+        assert adj_pit.status_code == 200
+        assert adj_pit.json()["data"]["is_point_in_time_safe"] is True
+        assert len(adj_pit.json()["data"]["applied_actions"]) == 0
+        assert Decimal(adj_pit.json()["data"]["bars"][0]["adjusted_close"]) == Decimal("1800")
+
+        # RIGHTS without N/R and without explicit ratio fails closed (422)
+        bad_rights = client.post(
+            "/api/v1/market-data/corporate-actions",
+            json={
+                "instrument_id": inst_id,
+                "action_type": "RIGHTS",
+                "ex_date": "2026-01-14",
+                "subscription_price": "750",
+            },
+        )
+        assert bad_rights.status_code in {400, 422}
 
         # Explicit exploratory opt-in applies manual split with provenance
         adj_resp = client.get(

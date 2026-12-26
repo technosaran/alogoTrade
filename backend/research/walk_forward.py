@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 import uuid
 
@@ -185,6 +185,8 @@ class WalkForwardService:
         ca_eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified_ca: bool = False,
         include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
         random_seed: int | None = None,
         enforce_non_overlapping_oos: bool = False,
         execution_mode: str = "SYNC",
@@ -219,6 +221,8 @@ class WalkForwardService:
             ca_eligibility_policy=ca_eligibility_policy,
             include_unverified_ca=include_unverified_ca,
             include_dividend_adjustments=include_dividend_adjustments,
+            ca_cutoff_mode=ca_cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
         )
         strategy_meta = StrategyRegistry.get_metadata(strategy_id)
         if candidate_params_list and axes:

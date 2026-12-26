@@ -523,6 +523,8 @@ class DeriveAdjustedDatasetRequest(BaseModel):
     include_dividends: bool = False
     eligibility_policy: Literal["VERIFIED_ONLY", "INCLUDE_UNVERIFIED"] = "VERIFIED_ONLY"
     include_unverified: bool = False
+    ca_cutoff_mode: Literal["POINT_IN_TIME", "CURRENT_RETROSPECTIVE"] = "POINT_IN_TIME"
+    ca_cutoff_date: date | None = None
     fail_on_unavailable_adjustment: bool = True
     dataset_tag: str | None = Field(default=None, max_length=128)
 
@@ -614,6 +616,8 @@ class RunBacktestRequest(BaseModel):
     ca_eligibility_policy: Literal["VERIFIED_ONLY", "INCLUDE_UNVERIFIED"] = "VERIFIED_ONLY"
     include_unverified_ca: bool = False
     include_dividend_adjustments: bool = False
+    ca_cutoff_mode: Literal["POINT_IN_TIME", "CURRENT_RETROSPECTIVE"] = "POINT_IN_TIME"
+    ca_cutoff_date: date | None = None
 
 
 class BacktestRunResponse(BaseModel):
@@ -1210,7 +1214,7 @@ class CorporateActionCreateRequest(BaseModel):
         "SPLIT", "BONUS", "DIVIDEND", "RIGHTS", "SYMBOL_CHANGE", "MERGER", "DELISTING"
     ]
     ex_date: date
-    ratio: StrictDecimal = Decimal("1")
+    ratio: StrictDecimal | None = Field(default=None, gt=Decimal("0"))
     cash_amount: StrictDecimal = Decimal("0")
     subscription_price: StrictDecimal | None = None
     rights_existing_shares: StrictDecimal | None = None
@@ -1312,6 +1316,9 @@ class AdjustedSeriesResponse(BaseModel):
     eligibility_policy: str
     include_dividends: bool
     methodology_version: str
+    cutoff_mode: str
+    ca_cutoff_date: date | None = None
+    is_point_in_time_safe: bool
     is_verified_adjustment: bool
     adjustment_available: bool
     applied_actions: list[AppliedCorporateActionResponse]

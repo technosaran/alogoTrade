@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import uuid
 
@@ -69,6 +69,8 @@ class ResearchIndicatorService:
         ca_eligibility_policy: str = "VERIFIED_ONLY",
         include_unverified_ca: bool = False,
         include_dividend_adjustments: bool = False,
+        ca_cutoff_mode: str = "POINT_IN_TIME",
+        ca_cutoff_date: date | None = None,
     ) -> IndicatorCalculationResult:
         """Compute requested indicators strictly from dataset OHLCV history."""
         if not indicators:
@@ -89,6 +91,8 @@ class ResearchIndicatorService:
             ca_eligibility_policy=ca_eligibility_policy,
             include_unverified_ca=include_unverified_ca,
             include_dividend_adjustments=include_dividend_adjustments,
+            ca_cutoff_mode=ca_cutoff_mode,
+            ca_cutoff_date=ca_cutoff_date,
         )
         series = self.compute_indicator_map(
             bars,

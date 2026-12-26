@@ -160,6 +160,9 @@ export interface AdjustedSeriesItem {
   eligibility_policy: string;
   include_dividends: boolean;
   methodology_version: string;
+  cutoff_mode: string;
+  ca_cutoff_date: string | null;
+  is_point_in_time_safe: boolean;
   is_verified_adjustment: boolean;
   adjustment_available: boolean;
   applied_actions: AppliedCorporateActionItem[];
@@ -284,7 +287,7 @@ export function createCorporateAction(body: {
   instrument_id: string;
   action_type: string;
   ex_date: string;
-  ratio: string;
+  ratio?: string;
   cash_amount: string;
   subscription_price?: string;
   rights_existing_shares?: string;
@@ -314,6 +317,8 @@ export function fetchAdjustedBars(
     includeDividends?: boolean;
     eligibilityPolicy?: "VERIFIED_ONLY" | "INCLUDE_UNVERIFIED";
     includeUnverified?: boolean;
+    cutoffMode?: "CURRENT_RETROSPECTIVE" | "POINT_IN_TIME";
+    caCutoffDate?: string;
   },
 ): Promise<BackendCheckResult<AdjustedSeriesItem>> {
   const qs = new URLSearchParams({
@@ -322,7 +327,11 @@ export function fetchAdjustedBars(
     include_dividends: options?.includeDividends ? "true" : "false",
     eligibility_policy: options?.eligibilityPolicy ?? "VERIFIED_ONLY",
     include_unverified: options?.includeUnverified ? "true" : "false",
+    cutoff_mode: options?.cutoffMode ?? "CURRENT_RETROSPECTIVE",
   });
+  if (options?.caCutoffDate) {
+    qs.set("ca_cutoff_date", options.caCutoffDate);
+  }
   return requestEndpoint<AdjustedSeriesItem>(
     `/api/v1/market-data/adjusted-bars?${qs.toString()}`,
   );
