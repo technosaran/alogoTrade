@@ -1074,7 +1074,7 @@ class PortfolioAccountingService:
                     position.avg_entry_price = round_money((old_cost + sub_cost) / post_qty)
                     position.updated_at = eff_utc
                     entry = JournalEntry(
-                        reference_type="CORPORATE_ACTION_RIGHTS_SUBSCRIBE",
+                        reference_type="CORPORATE_ACTION_RIGHTS_SUB",
                         reference_id=str(ca_id),
                         currency=account.base_currency,
                         occurred_at=eff_utc,

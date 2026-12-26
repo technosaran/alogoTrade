@@ -390,7 +390,7 @@ class ExecutionReconciliationService:
                     JournalEntryModel.reference_type.in_(
                         [
                             "CORPORATE_ACTION_DIVIDEND",
-                            "CORPORATE_ACTION_RIGHTS_SUBSCRIBE",
+                            "CORPORATE_ACTION_RIGHTS_SUB",
                             "CORPORATE_ACTION_RIGHTS_SALE",
                         ]
                     ),

@@ -1640,6 +1640,17 @@ def test_portfolio_ledger_rights_accounting_reconciliation_and_idempotency() -> 
         assert acct.cash_balance == Decimal("280.00")
 
         # Trial balance + full portfolio reconciliation report ZERO discrepancies
+        from backend.storage.models.portfolio import JournalEntryModel
+
+        journal_entries = (
+            session.execute(
+                select(JournalEntryModel).where(JournalEntryModel.account_id == acct.id)
+            )
+            .scalars()
+            .all()
+        )
+        assert journal_entries
+        assert all(len(je.reference_type) <= 32 for je in journal_entries)
         tb = ledger.verify_trial_balance(session, acct.id)
         assert tb.is_balanced is True
         rec_report = recon.reconcile_account(session, account_id=acct.id, persist=False)
