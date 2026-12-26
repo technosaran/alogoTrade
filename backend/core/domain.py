@@ -6,6 +6,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 
+from backend.core.exceptions import DomainValidationError
 from backend.core.money import ZERO, assert_same_currency
 
 
@@ -159,6 +160,53 @@ class MarketBar:
     volume: Decimal
 
 
+VALID_RIGHTS_ENTITLEMENT_POLICIES: frozenset[str] = frozenset(
+    {"SUBSCRIBE", "SELL_ENTITLEMENT", "EXPIRE", "IGNORE"}
+)
+
+
+def validate_rights_entitlement_policy(
+    rights_policy: str | None,
+    *,
+    sale_price: Decimal | None = None,
+    required: bool = False,
+) -> tuple[str | None, Decimal | None]:
+    """Validate explicit rights-issue entitlement handling without silent defaults."""
+    if rights_policy is None:
+        if sale_price is not None:
+            raise DomainValidationError(
+                "rights_entitlement_sale_price cannot be provided without "
+                "rights_entitlement_policy='SELL_ENTITLEMENT'."
+            )
+        if required:
+            raise DomainValidationError(
+                "RIGHTS corporate action requires an explicit rights_entitlement_policy "
+                "('SUBSCRIBE', 'SELL_ENTITLEMENT', 'EXPIRE', or 'IGNORE'); never assumes "
+                "automatic entitlement cash realization."
+            )
+        return None, None
+
+    clean_policy = rights_policy.strip().upper()
+    if clean_policy not in VALID_RIGHTS_ENTITLEMENT_POLICIES:
+        raise DomainValidationError(
+            f"Invalid rights_entitlement_policy {rights_policy!r}; expected one of "
+            f"{sorted(VALID_RIGHTS_ENTITLEMENT_POLICIES)}."
+        )
+    if clean_policy == "SELL_ENTITLEMENT":
+        if sale_price is None or sale_price <= ZERO or not sale_price.is_finite():
+            raise DomainValidationError(
+                "rights_entitlement_policy='SELL_ENTITLEMENT' requires an explicit positive "
+                "sale price; theoretical (previous_close - TERP) is never assumed realized."
+            )
+        return clean_policy, sale_price
+    if sale_price is not None:
+        raise DomainValidationError(
+            f"rights_entitlement_sale_price is valid only for "
+            f"rights_entitlement_policy='SELL_ENTITLEMENT', not '{clean_policy}'."
+        )
+    return clean_policy, None
+
+
 @dataclass(frozen=True, slots=True)
 class PointInTimeCaEvent:
     """Causal corporate-action event for per-bar raw execution and as-of indicator accounting."""
@@ -171,6 +219,8 @@ class PointInTimeCaEvent:
     cash_per_share: Decimal
     verification_status: str
     methodology: str
+    rights_ratio: Decimal | None = None
+    subscription_price: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)

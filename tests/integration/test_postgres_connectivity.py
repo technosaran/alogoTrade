@@ -55,6 +55,16 @@ def test_alembic_offline_sql_generation() -> None:
     command.heads(alembic_cfg)
     command.upgrade(
         alembic_cfg,
+        "0019_phase8_ca_remediation:0020_phase8_portfolio_rights_accounting",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0020_phase8_portfolio_rights_accounting:0019_phase8_ca_remediation",
+        sql=True,
+    )
+    command.upgrade(
+        alembic_cfg,
         "0018_phase8_market_data_infra:0019_phase8_ca_remediation",
         sql=True,
     )
@@ -2480,6 +2490,57 @@ def _verify_least_privilege_runtime_role_postgres(
                 assert p8_adj_ds.adjustment_metadata_json is not None
                 p8_applied = p8_adj_ds.adjustment_metadata_json["applied_ca_ids"]
                 assert isinstance(p8_applied, list) and len(p8_applied) == 2
+
+                # Live PG16 portfolio RIGHTS SUBSCRIBE accounting under quant_app ACLs (0020)
+                from backend.core.domain import ExecutionEnvironment as PgExecEnv
+                from backend.core.domain import FeeBreakdown as PgFeeBreakdown
+                from backend.portfolio.ledger import PortfolioAccountingService as PgLedgerSvc
+
+                pg_ledger = PgLedgerSvc(p8_ing_svc)
+                pg_acct = pg_ledger.create_account(
+                    p8_sess,
+                    name="pg16-rights-acct",
+                    base_currency="INR",
+                    initial_cash=Decimal("10000"),
+                    reporting_timezone="Asia/Kolkata",
+                    environment=PgExecEnv.PAPER,
+                )
+                pg_ledger.apply_fill_settlement(
+                    p8_sess,
+                    account_id=pg_acct.id,
+                    instrument=p8_inst,
+                    order_id=uuid.uuid4(),
+                    fill_id=uuid.uuid4(),
+                    side=OrderSide.BUY,
+                    fill_quantity=Decimal("8"),
+                    fill_price=Decimal("1000"),
+                    fees=PgFeeBreakdown(
+                        commission=Decimal("0"),
+                        slippage_cost=Decimal("0"),
+                        tax_cost=Decimal("0"),
+                        exchange_fee=Decimal("0"),
+                        other_charges=Decimal("0"),
+                        is_estimate=False,
+                        schedule_id="ZERO",
+                    ),
+                    order_reserved_remaining=Decimal("0"),
+                    occurred_at=datetime(2026, 1, 12, 10, 0, tzinfo=UTC),
+                )
+                pg_ca_sub = pg_ledger.apply_corporate_action(
+                    p8_sess,
+                    account_id=pg_acct.id,
+                    instrument_id=p8_inst.id,
+                    action_type="RIGHTS",
+                    ex_date=date(2026, 1, 13),
+                    ratio=Decimal("0.25"),
+                    rights_policy="SUBSCRIBE",
+                    subscription_price=Decimal("720"),
+                    idempotency_key="pg16-rights-sub-1",
+                    effective_at=datetime(2026, 1, 13, 4, 0, tzinfo=UTC),
+                )
+                assert pg_ca_sub.subscribed_quantity == Decimal("2")
+                assert pg_ca_sub.cash_delta_amount == Decimal("-1440.00")
+                assert pg_ledger.verify_trial_balance(p8_sess, pg_acct.id).is_balanced is True
                 p8_sess.commit()
 
             # Real PostgreSQL ACL, sequence, function, default-ACL & future-object restore parity

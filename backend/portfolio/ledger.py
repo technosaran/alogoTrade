@@ -17,6 +17,7 @@ from backend.core.domain import (
     JournalEntry,
     LedgerPostingLine,
     OrderSide,
+    validate_rights_entitlement_policy,
 )
 from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
 from backend.core.money import (
@@ -880,14 +881,24 @@ class PortfolioAccountingService:
         idempotency_key: str,
         effective_at: datetime | None = None,
         rounding_mode: str = "ROUND_DOWN",
+        rights_policy: str | None = None,
+        subscription_price: Decimal | None = None,
+        entitlement_sale_price: Decimal | None = None,
+        allow_partial_subscription: bool = False,
         source: str = "manual_user_entry",
         note: str = "",
         is_manual_override: bool = True,
     ) -> PortfolioCorporateActionModel:
-        """Persist and apply a manual-provenance SPLIT or DIVIDEND to portfolio state."""
+        """Persist and apply a manual-provenance SPLIT, DIVIDEND, or RIGHTS action."""
         clean_key = idempotency_key.strip()
         if not clean_key or len(clean_key) > 128:
             raise DomainValidationError("idempotency_key must be 1 to 128 characters.")
+        clean_type = action_type.strip().upper()
+        req_r_pol, req_sale_px = validate_rights_entitlement_policy(
+            rights_policy,
+            sale_price=entitlement_sale_price,
+            required=(clean_type == "RIGHTS"),
+        )
         existing_idem = session.execute(
             select(PortfolioCorporateActionModel).where(
                 PortfolioCorporateActionModel.idempotency_key == clean_key
@@ -897,9 +908,12 @@ class PortfolioAccountingService:
             if (
                 existing_idem.account_id != account_id
                 or existing_idem.instrument_id != instrument_id
-                or existing_idem.action_type != action_type.strip().upper()
+                or existing_idem.action_type != clean_type
                 or existing_idem.ex_date != ex_date
                 or existing_idem.ratio != ratio
+                or existing_idem.rights_policy != req_r_pol
+                or existing_idem.subscription_price != subscription_price
+                or existing_idem.entitlement_sale_price != req_sale_px
             ):
                 raise ConflictError(
                     "Corporate action Idempotency-Key reused with different parameters.",
@@ -907,11 +921,28 @@ class PortfolioAccountingService:
                 )
             return existing_idem
 
-        clean_type = action_type.strip().upper()
-        if clean_type not in {"SPLIT", "DIVIDEND"}:
+        if clean_type not in {"SPLIT", "DIVIDEND", "RIGHTS"}:
             raise DomainValidationError(f"Unsupported corporate action type '{action_type}'.")
         if ratio <= ZERO:
             raise DomainValidationError("Corporate action ratio/amount must be positive.")
+        if clean_type != "RIGHTS" and (
+            rights_policy is not None
+            or subscription_price is not None
+            or entitlement_sale_price is not None
+        ):
+            raise DomainValidationError(
+                "rights_policy, subscription_price, and entitlement_sale_price are valid only for "
+                "RIGHTS corporate actions."
+            )
+        if clean_type == "RIGHTS":
+            if req_r_pol == "SUBSCRIBE" and (
+                subscription_price is None or subscription_price <= ZERO
+            ):
+                raise DomainValidationError(
+                    "RIGHTS action with rights_policy='SUBSCRIBE' requires subscription_price > 0."
+                )
+            if subscription_price is not None and subscription_price <= ZERO:
+                raise DomainValidationError("subscription_price must be strictly positive.")
         clean_mode = rounding_mode.strip().upper()
         if clean_mode not in VALID_CA_ROUNDING_MODES:
             raise DomainValidationError(
@@ -974,7 +1005,11 @@ class PortfolioAccountingService:
         pre_qty = position.quantity
         post_qty = pre_qty
         applied_cash = ZERO
+        cash_delta = ZERO
+        entitled_qty: Decimal | None = None
+        subscribed_qty: Decimal | None = None
         ca_id = uuid.uuid4()
+        inventory_code = f"ASSET:INVENTORY:{instrument.exchange}:{instrument.symbol}"
 
         if clean_type == "SPLIT":
             post_qty = compute_split_quantity(
@@ -993,9 +1028,134 @@ class PortfolioAccountingService:
                 position.quantity = post_qty
                 position.avg_entry_price = round_money(old_cost / post_qty)
                 position.updated_at = eff_utc
+        elif clean_type == "RIGHTS":
+            entitled_qty = compute_split_quantity(
+                pre_qty,
+                ratio,
+                lot_size=instrument.lot_size,
+                rounding_mode=clean_mode,
+            )
+            subscribed_qty = ZERO
+            if req_r_pol == "SUBSCRIBE":
+                if subscription_price is None or subscription_price <= ZERO:
+                    raise DomainValidationError(
+                        "RIGHTS SUBSCRIBE requires positive subscription_price."
+                    )
+                available_unreserved = round_money(account.cash_balance - account.reserved_cash)
+                if allow_partial_subscription:
+                    max_afford = (
+                        quantize_to_step(
+                            max(ZERO, available_unreserved) / subscription_price,
+                            instrument.lot_size,
+                            rounding=ROUND_DOWN,
+                        )
+                        if available_unreserved > ZERO
+                        else ZERO
+                    )
+                    subscribed_qty = min(entitled_qty, max_afford)
+                else:
+                    full_cost = round_money(entitled_qty * subscription_price)
+                    if full_cost > available_unreserved:
+                        raise DomainValidationError(
+                            f"Insufficient unreserved cash ({available_unreserved}) to subscribe "
+                            f"{entitled_qty} rights shares @ {subscription_price} "
+                            f"(cost={full_cost}).",
+                            code="INSUFFICIENT_FUNDS",
+                        )
+                    subscribed_qty = entitled_qty
+                if subscribed_qty > ZERO:
+                    sub_cost = round_money(subscribed_qty * subscription_price)
+                    cash_delta = -sub_cost
+                    account.cash_balance = round_money(account.cash_balance - sub_cost)
+                    account.updated_at = eff_utc
+                    old_cost = round_money(pre_qty * position.avg_entry_price)
+                    post_qty = round_money(pre_qty + subscribed_qty)
+                    position.quantity = post_qty
+                    position.avg_entry_price = round_money((old_cost + sub_cost) / post_qty)
+                    position.updated_at = eff_utc
+                    entry = JournalEntry(
+                        reference_type="CORPORATE_ACTION_RIGHTS_SUBSCRIBE",
+                        reference_id=str(ca_id),
+                        currency=account.base_currency,
+                        occurred_at=eff_utc,
+                        memo=(
+                            f"Rights subscription: {subscribed_qty} {instrument.symbol} "
+                            f"@ {subscription_price}/sh (ex {ex_date.isoformat()})"
+                        ),
+                        lines=(
+                            LedgerPostingLine(
+                                account_code=inventory_code,
+                                account_category=AccountCategory.ASSET,
+                                side=EntrySide.DEBIT,
+                                currency=account.base_currency,
+                                amount=sub_cost,
+                                description=(
+                                    f"Rights subscribe cost basis {instrument.symbol} ex={ex_date}"
+                                ),
+                            ),
+                            LedgerPostingLine(
+                                account_code="ASSET:CASH",
+                                account_category=AccountCategory.ASSET,
+                                side=EntrySide.CREDIT,
+                                currency=account.base_currency,
+                                amount=sub_cost,
+                                description=f"Rights subscribe {instrument.symbol} ex={ex_date}",
+                            ),
+                        ),
+                    )
+                    self._record_journal_entry(session, account.id, entry)
+            elif req_r_pol == "SELL_ENTITLEMENT":
+                if req_sale_px is None or req_sale_px <= ZERO:
+                    raise DomainValidationError(
+                        "RIGHTS SELL_ENTITLEMENT requires positive entitlement_sale_price."
+                    )
+                proceeds = round_money(entitled_qty * req_sale_px) if entitled_qty > ZERO else ZERO
+                applied_cash = proceeds
+                cash_delta = proceeds
+                if proceeds > ZERO:
+                    account.cash_balance = round_money(account.cash_balance + proceeds)
+                    account.updated_at = eff_utc
+                    position.realized_pnl = round_money(position.realized_pnl + proceeds)
+                    position.updated_at = eff_utc
+                    entry = JournalEntry(
+                        reference_type="CORPORATE_ACTION_RIGHTS_SALE",
+                        reference_id=str(ca_id),
+                        currency=account.base_currency,
+                        occurred_at=eff_utc,
+                        memo=(
+                            f"Rights entitlement sale: {entitled_qty} {instrument.symbol} REs "
+                            f"@ {req_sale_px} (ex {ex_date.isoformat()})"
+                        ),
+                        lines=(
+                            LedgerPostingLine(
+                                account_code="ASSET:CASH",
+                                account_category=AccountCategory.ASSET,
+                                side=EntrySide.DEBIT,
+                                currency=account.base_currency,
+                                amount=proceeds,
+                                description=(
+                                    f"Rights entitlement proceeds {instrument.symbol} ex={ex_date}"
+                                ),
+                            ),
+                            LedgerPostingLine(
+                                account_code="INCOME:RIGHTS_SALE",
+                                account_category=AccountCategory.INCOME,
+                                side=EntrySide.CREDIT,
+                                currency=account.base_currency,
+                                amount=proceeds,
+                                description=(
+                                    f"Rights entitlement sale income {instrument.symbol} "
+                                    f"ex={ex_date}"
+                                ),
+                            ),
+                        ),
+                    )
+                    self._record_journal_entry(session, account.id, entry)
+            # For EXPIRE / IGNORE: zero cash credit, zero share addition; row persisted cleanly.
         else:
             if pre_qty > ZERO:
                 applied_cash = round_money(pre_qty * ratio)
+                cash_delta = applied_cash
                 if applied_cash > ZERO:
                     account.cash_balance = round_money(account.cash_balance + applied_cash)
                     account.updated_at = eff_utc
@@ -1042,6 +1202,12 @@ class PortfolioAccountingService:
             pre_action_quantity=pre_qty,
             post_action_quantity=post_qty,
             applied_cash_amount=applied_cash,
+            rights_policy=req_r_pol,
+            subscription_price=subscription_price if clean_type == "RIGHTS" else None,
+            entitlement_sale_price=req_sale_px if clean_type == "RIGHTS" else None,
+            entitled_quantity=entitled_qty,
+            subscribed_quantity=subscribed_qty,
+            cash_delta_amount=cash_delta,
             applied_to_position=True,
             source=clean_source,
             note=note.strip(),

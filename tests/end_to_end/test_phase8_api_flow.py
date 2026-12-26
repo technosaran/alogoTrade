@@ -279,4 +279,73 @@ def test_phase8_market_data_api_end_to_end(tmp_path: Path) -> None:
         assert ind_prov["is_verified_adjustment"] is False
         assert len(ind_prov["applied_ca_ids"]) == 2
 
+        # 9. Research backtest with RIGHTS requires explicit rights_entitlement_policy
+        bt_missing_rpol = client.post(
+            "/api/v1/research/backtests",
+            json={
+                "dataset_id": raw_ds_id,
+                "strategy_id": "sma_crossover",
+                "strategy_params": {"fast_period": 2, "slow_period": 3},
+                "initial_capital": "100000",
+                "gap_policy": "ALLOW_GAPS_EXPLICIT",
+                "adjustment_mode": "CA_ADJUSTED",
+                "ca_eligibility_policy": "INCLUDE_UNVERIFIED",
+                "include_unverified_ca": True,
+            },
+        )
+        assert bt_missing_rpol.status_code in {400, 422}
+
+        bt_r_exp = client.post(
+            "/api/v1/research/backtests",
+            json={
+                "dataset_id": raw_ds_id,
+                "strategy_id": "sma_crossover",
+                "strategy_params": {"fast_period": 2, "slow_period": 3},
+                "initial_capital": "100000",
+                "gap_policy": "ALLOW_GAPS_EXPLICIT",
+                "adjustment_mode": "CA_ADJUSTED",
+                "ca_eligibility_policy": "INCLUDE_UNVERIFIED",
+                "include_unverified_ca": True,
+                "rights_entitlement_policy": "EXPIRE",
+            },
+        )
+        assert bt_r_exp.status_code == 201
+        bt_data = bt_r_exp.json()["data"]
+        assert bt_data["metrics"]["dividends_received"] == "0"
+        assert bt_data["metrics"]["rights_sale_proceeds"] == "0"
+        assert bt_data["assumptions"]["rights_entitlement_policy"] == "EXPIRE"
+
+        # 10. Paper Portfolio RIGHTS endpoint respects idempotency and audit reconciliation
+        acct_resp = client.post(
+            "/api/v1/portfolio/accounts",
+            json={
+                "name": "p8-rights-e2e-acct",
+                "base_currency": "INR",
+                "initial_cash": "50000",
+                "reporting_timezone": "Asia/Kolkata",
+            },
+        )
+        assert acct_resp.status_code == 201
+        acct_id = acct_resp.json()["data"]["account_id"]
+
+        port_r_resp = client.post(
+            f"/api/v1/portfolio/accounts/{acct_id}/corporate-actions",
+            headers={"Idempotency-Key": "e2e-rights-ignore-1"},
+            json={
+                "instrument_id": inst_id,
+                "action_type": "RIGHTS",
+                "ex_date": "2026-01-13",
+                "ratio": "0.25",
+                "rights_policy": "IGNORE",
+                "subscription_price": "800",
+            },
+        )
+        assert port_r_resp.status_code == 201
+        assert port_r_resp.json()["data"]["rights_policy"] == "IGNORE"
+        assert port_r_resp.json()["data"]["applied_cash_amount"] == "0"
+
+        recon_resp = client.post(f"/api/v1/paper-trading/reconciliation/{acct_id}")
+        assert recon_resp.status_code == 200
+        assert recon_resp.json()["data"]["discrepancy_count"] == 0
+
     _run_with_client(tmp_path, _verify)

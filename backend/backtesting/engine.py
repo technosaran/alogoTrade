@@ -24,6 +24,7 @@ from backend.core.domain import (
     OrderSide,
     OrderType,
     PointInTimeCaEvent,
+    validate_rights_entitlement_policy,
 )
 from backend.core.exceptions import (
     DomainValidationError,
@@ -317,6 +318,8 @@ class BacktestingEngine:
         include_dividend_adjustments: bool = False,
         ca_cutoff_mode: str = "POINT_IN_TIME",
         ca_cutoff_date: date | None = None,
+        rights_entitlement_policy: str | None = None,
+        rights_entitlement_sale_price: Decimal | None = None,
         reproduced_from_run_id: uuid.UUID | None = None,
         request_id: str = "system",
     ) -> BacktestRunModel:
@@ -366,6 +369,8 @@ class BacktestingEngine:
                 include_dividend_adjustments=include_dividend_adjustments,
                 ca_cutoff_mode=ca_cutoff_mode,
                 ca_cutoff_date=ca_cutoff_date,
+                rights_entitlement_policy=rights_entitlement_policy,
+                rights_entitlement_sale_price=rights_entitlement_sale_price,
             )
         )
 
@@ -505,6 +510,8 @@ class BacktestingEngine:
             risk_free_rate=risk_free_rate,
             corporate_actions=ca_list,
             point_in_time_ca_events=pit_ca_events,
+            rights_entitlement_policy=rights_entitlement_policy,
+            rights_entitlement_sale_price=rights_entitlement_sale_price,
             exec_bars=exec_bars,
             exec_timeframe=exec_timeframe,
             execution_dataset_id=execution_dataset_id,
@@ -640,6 +647,8 @@ class BacktestingEngine:
         risk_free_rate: Decimal = ZERO,
         corporate_actions: Sequence[CorporateActionSpec] = (),
         point_in_time_ca_events: Sequence[PointInTimeCaEvent] = (),
+        rights_entitlement_policy: str | None = None,
+        rights_entitlement_sale_price: Decimal | None = None,
         exec_bars: Sequence[MarketBar] = (),
         exec_timeframe: str | None = None,
         execution_dataset_id: uuid.UUID | None = None,
@@ -672,6 +681,11 @@ class BacktestingEngine:
             raise DomainValidationError(
                 "Cannot mix manual corporate_actions with dynamic DB point_in_time_ca_events."
             )
+        clean_rights_policy, clean_rights_sale_px = validate_rights_entitlement_policy(
+            rights_entitlement_policy,
+            sale_price=rights_entitlement_sale_price,
+            required=any(ev.action_type == "RIGHTS" for ev in pit_list),
+        )
         seen_ca_keys: set[tuple[date, str]] = set()
         for ca in ca_list:
             ca.validate()
@@ -702,9 +716,13 @@ class BacktestingEngine:
         realized_net_pnl = ZERO
         dividends_received = ZERO
         splits_applied_count = 0
+        rights_sale_proceeds = ZERO
+        rights_subscription_cost = ZERO
+        rights_subscribed_shares = ZERO
+        rights_audit_events: list[dict[str, object]] = []
         total_traded_notional = ZERO
 
-        ca_by_date: dict[date, list[tuple[str, Decimal, Decimal]]] = {}
+        ca_by_date: dict[date, list[tuple[str, Decimal, Decimal, PointInTimeCaEvent | None]]] = {}
         _ca_sort_order = {"SPLIT": 0, "BONUS": 1, "RIGHTS": 2, "DIVIDEND": 3}
         for ca in ca_list:
             ca_by_date.setdefault(ca.ex_date, []).append(
@@ -712,11 +730,12 @@ class BacktestingEngine:
                     ca.action_type,
                     ca.ratio if ca.action_type == "SPLIT" else Decimal("1"),
                     ca.ratio if ca.action_type == "DIVIDEND" else ZERO,
+                    None,
                 )
             )
         for ev in pit_list:
             ca_by_date.setdefault(ev.ex_date, []).append(
-                (ev.action_type, ev.share_multiplier, ev.cash_per_share)
+                (ev.action_type, ev.share_multiplier, ev.cash_per_share, ev)
             )
         applied_ca_dates: set[date] = set()
         sub_ptr = 0
@@ -760,7 +779,7 @@ class BacktestingEngine:
                     ca_by_date[local_day],
                     key=lambda item: _ca_sort_order.get(item[0], 99),
                 )
-                for ev_type, share_mult, cash_per_share in day_actions:
+                for ev_type, share_mult, cash_per_share, pit_ev in day_actions:
                     if ev_type in {"SPLIT", "BONUS"} and share_mult != Decimal("1"):
                         splits_applied_count += 1
                         if position_qty > ZERO:
@@ -832,6 +851,156 @@ class BacktestingEngine:
                                     )
                                 )
                                 pending_order = None
+                    elif ev_type == "RIGHTS" and pit_ev is not None:
+                        if pending_order is not None and pending_order.order_type in {
+                            OrderType.LIMIT,
+                            OrderType.STOP,
+                            OrderType.STOP_LIMIT,
+                        }:
+                            order_records.append(
+                                pending_order.next_event(
+                                    run_id=run_id,
+                                    execution_bar_index=idx,
+                                    execution_timestamp=bar.timestamp,
+                                    event_fill_quantity=ZERO,
+                                    fill_price=None,
+                                    status="CANCELLED",
+                                    reason="Pending limit/stop order cancelled on RIGHTS ex-date.",
+                                )
+                            )
+                            pending_order = None
+                        if (
+                            pit_ev.rights_ratio is None
+                            or pit_ev.rights_ratio <= ZERO
+                            or pit_ev.subscription_price is None
+                            or pit_ev.subscription_price <= ZERO
+                        ):
+                            raise DomainValidationError(
+                                f"RIGHTS event {pit_ev.action_id} missing ratio/subscription_price."
+                            )
+                        pre_qty = position_qty
+                        pre_cash = cash_balance
+                        raw_ent = pre_qty * pit_ev.rights_ratio
+                        entitled_lots = (
+                            quantize_to_step(raw_ent, spec.lot_size, rounding=ROUND_DOWN)
+                            if raw_ent > ZERO
+                            else ZERO
+                        )
+                        if clean_rights_policy == "SUBSCRIBE":
+                            sub_px = pit_ev.subscription_price
+                            max_afford = (
+                                quantize_to_step(
+                                    cash_balance / sub_px, spec.lot_size, rounding=ROUND_DOWN
+                                )
+                                if cash_balance > ZERO
+                                else ZERO
+                            )
+                            subscribed = min(entitled_lots, max_afford)
+                            lapsed = round_money(entitled_lots - subscribed)
+                            sub_cost = (
+                                round_money(subscribed * sub_px) if subscribed > ZERO else ZERO
+                            )
+                            if subscribed > ZERO:
+                                cash_balance = round_money(cash_balance - sub_cost)
+                                open_cost_basis = round_money(open_cost_basis + sub_cost)
+                                position_qty = round_money(position_qty + subscribed)
+                                avg_entry_price = round_money(open_cost_basis / position_qty)
+                                total_traded_notional = round_money(
+                                    total_traded_notional + sub_cost
+                                )
+                                rights_subscription_cost = round_money(
+                                    rights_subscription_cost + sub_cost
+                                )
+                                rights_subscribed_shares = round_money(
+                                    rights_subscribed_shares + subscribed
+                                )
+                            if entitled_lots == ZERO:
+                                r_status = "NO_ELIGIBLE_HOLDINGS"
+                            elif lapsed > ZERO and subscribed > ZERO:
+                                r_status = "PARTIAL_INSUFFICIENT_CASH"
+                            elif lapsed > ZERO:
+                                r_status = "LAPSED_INSUFFICIENT_CASH"
+                            else:
+                                r_status = "SUBSCRIBED"
+                            rights_audit_events.append(
+                                {
+                                    "action_id": pit_ev.action_id,
+                                    "ex_date": pit_ev.ex_date.isoformat(),
+                                    "policy": "SUBSCRIBE",
+                                    "status": r_status,
+                                    "pre_position_qty": format_decimal(pre_qty),
+                                    "rights_ratio": format_decimal(pit_ev.rights_ratio),
+                                    "entitled_lots": format_decimal(entitled_lots),
+                                    "subscribed_shares": format_decimal(subscribed),
+                                    "lapsed_shares": format_decimal(lapsed),
+                                    "subscription_price": format_decimal(sub_px),
+                                    "cash_delta": format_decimal(-sub_cost),
+                                    "cash_before": format_decimal(pre_cash),
+                                    "cash_after": format_decimal(cash_balance),
+                                    "post_position_qty": format_decimal(position_qty),
+                                }
+                            )
+                        elif clean_rights_policy == "SELL_ENTITLEMENT":
+                            if clean_rights_sale_px is None or clean_rights_sale_px <= ZERO:
+                                raise DomainValidationError(
+                                    "SELL_ENTITLEMENT requires positive sale price."
+                                )
+                            proceeds = (
+                                round_money(entitled_lots * clean_rights_sale_px)
+                                if entitled_lots > ZERO
+                                else ZERO
+                            )
+                            if proceeds > ZERO:
+                                cash_balance = round_money(cash_balance + proceeds)
+                                rights_sale_proceeds = round_money(rights_sale_proceeds + proceeds)
+                                realized_gross_pnl = round_money(realized_gross_pnl + proceeds)
+                                realized_net_pnl = round_money(realized_net_pnl + proceeds)
+                                daily_pnl_map[local_day] = round_money(
+                                    daily_pnl_map[local_day] + proceeds
+                                )
+                                total_traded_notional = round_money(
+                                    total_traded_notional + proceeds
+                                )
+                            rights_audit_events.append(
+                                {
+                                    "action_id": pit_ev.action_id,
+                                    "ex_date": pit_ev.ex_date.isoformat(),
+                                    "policy": "SELL_ENTITLEMENT",
+                                    "status": (
+                                        "ENTITLEMENT_SOLD"
+                                        if proceeds > ZERO
+                                        else "NO_ELIGIBLE_HOLDINGS"
+                                    ),
+                                    "pre_position_qty": format_decimal(pre_qty),
+                                    "rights_ratio": format_decimal(pit_ev.rights_ratio),
+                                    "entitled_lots": format_decimal(entitled_lots),
+                                    "subscribed_shares": "0",
+                                    "sale_price": format_decimal(clean_rights_sale_px),
+                                    "cash_delta": format_decimal(proceeds),
+                                    "cash_before": format_decimal(pre_cash),
+                                    "cash_after": format_decimal(cash_balance),
+                                    "post_position_qty": format_decimal(position_qty),
+                                }
+                            )
+                        else:
+                            rights_audit_events.append(
+                                {
+                                    "action_id": pit_ev.action_id,
+                                    "ex_date": pit_ev.ex_date.isoformat(),
+                                    "policy": clean_rights_policy,
+                                    "status": (
+                                        "EXPIRED" if clean_rights_policy == "EXPIRE" else "IGNORED"
+                                    ),
+                                    "pre_position_qty": format_decimal(pre_qty),
+                                    "rights_ratio": format_decimal(pit_ev.rights_ratio),
+                                    "entitled_lots": format_decimal(entitled_lots),
+                                    "subscribed_shares": "0",
+                                    "cash_delta": "0",
+                                    "cash_before": format_decimal(pre_cash),
+                                    "cash_after": format_decimal(cash_balance),
+                                    "post_position_qty": format_decimal(position_qty),
+                                }
+                            )
                     elif cash_per_share > ZERO and position_qty > ZERO:
                         cash_ca = round_money(position_qty * cash_per_share)
                         cash_balance = round_money(cash_balance + cash_ca)
@@ -1430,6 +1599,10 @@ class BacktestingEngine:
             session_minutes_per_day=session_minutes,
             dividends_received=dividends_received,
             splits_applied_count=splits_applied_count,
+            rights_sale_proceeds=rights_sale_proceeds,
+            rights_subscription_cost=rights_subscription_cost,
+            rights_subscribed_shares=rights_subscribed_shares,
+            rights_events_count=len(rights_audit_events),
             total_traded_notional=total_traded_notional,
             extra_notes=computed_extra_notes,
         )
@@ -1486,6 +1659,11 @@ class BacktestingEngine:
             "missing_subbar_windows_skipped": missing_subbar_windows,
             "session_minutes_per_day": session_minutes,
             "corporate_actions_count": len(ca_list) + len(pit_list),
+            "rights_entitlement_policy": clean_rights_policy,
+            "rights_entitlement_sale_price": (
+                format_decimal(clean_rights_sale_px) if clean_rights_sale_px is not None else None
+            ),
+            "rights_audit_events": rights_audit_events,
             "ca_accounting_model": (
                 "RAW_EXECUTION_PER_BAR_AS_OF_CA_ACCOUNTING"
                 if pit_list

@@ -14,9 +14,13 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend.core.domain import MarketBar, PointInTimeCaEvent
+from backend.core.domain import (
+    MarketBar,
+    PointInTimeCaEvent,
+    validate_rights_entitlement_policy,
+)
 from backend.core.exceptions import ConflictError, DomainValidationError, ResourceNotFoundError
-from backend.core.money import ZERO, MonetaryError, format_decimal, round_money, to_decimal
+from backend.core.money import ZERO, MonetaryError, format_decimal, to_decimal
 from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.corporate_actions import (
     AdjustedSeriesResult,
@@ -869,6 +873,8 @@ class HistoricalDatasetService:
         """Convert validated applied CA records into causal per-bar accounting events."""
         events: list[PointInTimeCaEvent] = []
         for a in adj_result.applied_actions:
+            rights_ratio: Decimal | None = None
+            sub_price: Decimal | None = None
             if a.action_type in {"SPLIT", "BONUS"}:
                 share_mult = Decimal(str(a.calculation_details["ratio"]))
                 cash_per_share = ZERO
@@ -877,9 +883,11 @@ class HistoricalDatasetService:
                 cash_per_share = Decimal(str(a.calculation_details["cash_dividend_D"]))
             elif a.action_type == "RIGHTS":
                 share_mult = Decimal("1")
-                prev_p = Decimal(str(a.calculation_details["previous_close_P"]))
-                terp = Decimal(str(a.calculation_details["terp"]))
-                cash_per_share = max(ZERO, round_money(prev_p - terp))
+                cash_per_share = ZERO
+                n_val = Decimal(str(a.calculation_details["existing_shares_N"]))
+                r_val = Decimal(str(a.calculation_details["new_shares_R"]))
+                rights_ratio = r_val / n_val
+                sub_price = Decimal(str(a.calculation_details["subscription_price_S"]))
             else:
                 continue
             events.append(
@@ -894,6 +902,8 @@ class HistoricalDatasetService:
                     cash_per_share=cash_per_share,
                     verification_status=a.verification_status,
                     methodology=a.methodology,
+                    rights_ratio=rights_ratio,
+                    subscription_price=sub_price,
                 )
             )
         return tuple(events)
@@ -912,6 +922,8 @@ class HistoricalDatasetService:
         include_dividend_adjustments: bool = False,
         ca_cutoff_mode: str = "POINT_IN_TIME",
         ca_cutoff_date: date | None = None,
+        rights_entitlement_policy: str | None = None,
+        rights_entitlement_sale_price: Decimal | None = None,
     ) -> tuple[
         HistoricalDatasetModel,
         InstrumentModel,
@@ -932,6 +944,8 @@ class HistoricalDatasetService:
             include_dividend_adjustments=include_dividend_adjustments,
             ca_cutoff_mode=ca_cutoff_mode,
             ca_cutoff_date=ca_cutoff_date,
+            rights_entitlement_policy=rights_entitlement_policy,
+            rights_entitlement_sale_price=rights_entitlement_sale_price,
             for_simulation=True,
         )
 
@@ -986,6 +1000,8 @@ class HistoricalDatasetService:
         include_dividend_adjustments: bool = False,
         ca_cutoff_mode: str = "POINT_IN_TIME",
         ca_cutoff_date: date | None = None,
+        rights_entitlement_policy: str | None = None,
+        rights_entitlement_sale_price: Decimal | None = None,
         for_simulation: bool = False,
     ) -> tuple[
         HistoricalDatasetModel,
@@ -1076,6 +1092,13 @@ class HistoricalDatasetService:
                     f"Adjusted market bars unavailable for dataset '{dataset.id}': {reasons}"
                 )
             if for_simulation and clean_cutoff_mode == "POINT_IN_TIME":
+                pit_events = self._build_pit_ca_events(adj_result)
+                has_rights_event = any(ev.action_type == "RIGHTS" for ev in pit_events)
+                clean_r_pol, clean_sale_px = validate_rights_entitlement_policy(
+                    rights_entitlement_policy,
+                    sale_price=rights_entitlement_sale_price,
+                    required=has_rights_event,
+                )
                 provenance = self._build_adjustment_provenance(
                     raw_dataset=dataset,
                     adj_result=adj_result,
@@ -1083,7 +1106,11 @@ class HistoricalDatasetService:
                 )
                 provenance["adjustment_mode"] = clean_mode
                 provenance["is_point_in_time_safe"] = True
-                pit_events = self._build_pit_ca_events(adj_result)
+                provenance["rights_entitlement_policy"] = clean_r_pol
+                provenance["rights_entitlement_sale_price"] = (
+                    format_decimal(clean_sale_px) if clean_sale_px is not None else None
+                )
+                provenance["terp_cash_fabrication_disabled"] = True
                 return dataset, instrument, bars, provenance, pit_events
 
             adjusted_bars = [

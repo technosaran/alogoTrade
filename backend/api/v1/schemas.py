@@ -525,6 +525,10 @@ class DeriveAdjustedDatasetRequest(BaseModel):
     include_unverified: bool = False
     ca_cutoff_mode: Literal["POINT_IN_TIME", "CURRENT_RETROSPECTIVE"] = "POINT_IN_TIME"
     ca_cutoff_date: date | None = None
+    rights_entitlement_policy: (
+        Literal["SUBSCRIBE", "SELL_ENTITLEMENT", "EXPIRE", "IGNORE"] | None
+    ) = None
+    rights_entitlement_sale_price: StrictDecimal | None = None
     fail_on_unavailable_adjustment: bool = True
     dataset_tag: str | None = Field(default=None, max_length=128)
 
@@ -618,6 +622,10 @@ class RunBacktestRequest(BaseModel):
     include_dividend_adjustments: bool = False
     ca_cutoff_mode: Literal["POINT_IN_TIME", "CURRENT_RETROSPECTIVE"] = "POINT_IN_TIME"
     ca_cutoff_date: date | None = None
+    rights_entitlement_policy: (
+        Literal["SUBSCRIBE", "SELL_ENTITLEMENT", "EXPIRE", "IGNORE"] | None
+    ) = None
+    rights_entitlement_sale_price: StrictDecimal | None = None
 
 
 class BacktestRunResponse(BaseModel):
@@ -835,11 +843,15 @@ class BarProcessingResponse(BaseModel):
 
 class ApplyPortfolioCorporateActionRequest(BaseModel):
     instrument_id: uuid.UUID
-    action_type: Literal["SPLIT", "DIVIDEND"]
+    action_type: Literal["SPLIT", "DIVIDEND", "RIGHTS"]
     ex_date: date
     effective_at: datetime | None = None
     ratio: StrictDecimal
     rounding_mode: Literal["ROUND_DOWN", "ROUND_HALF_UP", "EXACT"] = "ROUND_DOWN"
+    rights_policy: Literal["SUBSCRIBE", "SELL_ENTITLEMENT", "EXPIRE", "IGNORE"] | None = None
+    subscription_price: StrictDecimal | None = None
+    entitlement_sale_price: StrictDecimal | None = None
+    allow_partial_subscription: bool = False
     source: str = Field(default="manual_user_entry", min_length=1, max_length=128)
     note: str = Field(default="", max_length=500)
     is_manual_override: bool = True
@@ -858,6 +870,12 @@ class PortfolioCorporateActionResponse(BaseModel):
     pre_action_quantity: StrictDecimal
     post_action_quantity: StrictDecimal
     applied_cash_amount: StrictDecimal
+    rights_policy: str | None = None
+    subscription_price: StrictDecimal | None = None
+    entitlement_sale_price: StrictDecimal | None = None
+    entitled_quantity: StrictDecimal | None = None
+    subscribed_quantity: StrictDecimal | None = None
+    cash_delta_amount: StrictDecimal | None = None
     applied_to_position: bool
     source: str
     note: str

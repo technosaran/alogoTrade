@@ -417,11 +417,24 @@ class ResearchEligibilityEvaluator:
             el_pol = str(adj_meta.get("eligibility_policy", "VERIFIED_ONLY"))
             applied_ca_ids = adj_meta.get("applied_ca_ids", [])
             applied_cnt = len(applied_ca_ids) if isinstance(applied_ca_ids, list) else 0
+            applied_types = {
+                str(item.get("action_type", "")).upper()
+                for item in adj_meta.get("applied_actions", [])
+                if isinstance(item, dict)
+            }
+            rights_policy = adj_meta.get("rights_entitlement_policy")
             if not adj_available:
                 ca_status = "BLOCKED"
                 ca_reason = (
                     "Adjusted dataset/backtest had unavailable corporate-action factors "
                     "(missing prior close, subscription price, rights ratio, or invalid dividend)."
+                )
+            elif "RIGHTS" in applied_types and not rights_policy:
+                ca_status = "BLOCKED"
+                ca_reason = (
+                    "Research run applied a RIGHTS issue without an explicit "
+                    "rights_entitlement_policy ('SUBSCRIBE', 'SELL_ENTITLEMENT', 'EXPIRE', "
+                    "or 'IGNORE')."
                 )
             elif (
                 not is_pit_safe

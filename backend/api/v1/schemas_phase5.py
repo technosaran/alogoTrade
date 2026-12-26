@@ -1,6 +1,6 @@
 """Pydantic v2 API schemas for Phase 5 quantitative research and optimization."""
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 import uuid
@@ -70,6 +70,16 @@ class WalkForwardRequest(BaseModel):
     corporate_actions: list[CorporateActionRequest] = Field(default_factory=list)
     start_timestamp: datetime | None = None
     end_timestamp: datetime | None = None
+    adjustment_mode: Literal["DATASET_DEFAULT", "CA_ADJUSTED"] = "DATASET_DEFAULT"
+    ca_eligibility_policy: Literal["VERIFIED_ONLY", "INCLUDE_UNVERIFIED"] = "VERIFIED_ONLY"
+    include_unverified_ca: bool = False
+    include_dividend_adjustments: bool = False
+    ca_cutoff_mode: Literal["POINT_IN_TIME", "CURRENT_RETROSPECTIVE"] = "POINT_IN_TIME"
+    ca_cutoff_date: date | None = None
+    rights_entitlement_policy: (
+        Literal["SUBSCRIBE", "SELL_ENTITLEMENT", "EXPIRE", "IGNORE"] | None
+    ) = None
+    rights_entitlement_sale_price: StrictDecimal | None = None
     random_seed: int | None = None
     enforce_non_overlapping_oos: bool = False
     execution_mode: Literal["SYNC", "ASYNC"] = "SYNC"
@@ -143,6 +153,16 @@ class OptimizationRequest(BaseModel):
     corporate_actions: list[CorporateActionRequest] = Field(default_factory=list)
     start_timestamp: datetime | None = None
     end_timestamp: datetime | None = None
+    adjustment_mode: Literal["DATASET_DEFAULT", "CA_ADJUSTED"] = "DATASET_DEFAULT"
+    ca_eligibility_policy: Literal["VERIFIED_ONLY", "INCLUDE_UNVERIFIED"] = "VERIFIED_ONLY"
+    include_unverified_ca: bool = False
+    include_dividend_adjustments: bool = False
+    ca_cutoff_mode: Literal["POINT_IN_TIME", "CURRENT_RETROSPECTIVE"] = "POINT_IN_TIME"
+    ca_cutoff_date: date | None = None
+    rights_entitlement_policy: (
+        Literal["SUBSCRIBE", "SELL_ENTITLEMENT", "EXPIRE", "IGNORE"] | None
+    ) = None
+    rights_entitlement_sale_price: StrictDecimal | None = None
     execution_mode: Literal["SYNC", "ASYNC"] = "SYNC"
     idempotency_key: str | None = Field(default=None, max_length=128)
 

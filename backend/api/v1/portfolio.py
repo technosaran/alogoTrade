@@ -224,7 +224,7 @@ def apply_account_corporate_action(
     settings: AppSettings,
     request_id: RequestId,
 ) -> ApiResponse[PortfolioCorporateActionResponse]:
-    """Apply a manual-provenance SPLIT or DIVIDEND corporate action to a portfolio position."""
+    """Apply a manual-provenance SPLIT, DIVIDEND, or RIGHTS action to a portfolio position."""
     ca = PortfolioAccountingService().apply_corporate_action(
         session,
         account_id=account_id,
@@ -235,6 +235,10 @@ def apply_account_corporate_action(
         idempotency_key=idempotency_key,
         effective_at=body.effective_at,
         rounding_mode=body.rounding_mode,
+        rights_policy=body.rights_policy,
+        subscription_price=body.subscription_price,
+        entitlement_sale_price=body.entitlement_sale_price,
+        allow_partial_subscription=body.allow_partial_subscription,
         source=body.source,
         note=body.note,
         is_manual_override=body.is_manual_override,
@@ -250,6 +254,9 @@ def apply_account_corporate_action(
             "instrument_id": str(body.instrument_id),
             "action_type": ca.action_type,
             "ratio": str(ca.ratio),
+            "rights_policy": ca.rights_policy,
+            "cash_delta_amount": str(ca.cash_delta_amount or "0"),
+            "subscribed_quantity": str(ca.subscribed_quantity or "0"),
             "source": ca.source,
         },
     )

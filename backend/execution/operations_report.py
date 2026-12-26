@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 import uuid
 
 from sqlalchemy import select
@@ -20,7 +20,7 @@ from backend.core.domain import (
     PaperSessionStatus,
 )
 from backend.core.exceptions import ResourceNotFoundError
-from backend.core.money import ZERO, round_money
+from backend.core.money import ZERO, quantize_to_step, round_money
 from backend.market_data.calendars import validate_timezone_name
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.portfolio.ledger import PortfolioAccountingService, compute_split_quantity
@@ -483,7 +483,11 @@ class PaperOperationsReportService:
         strat_buy_fees: dict[tuple[str, uuid.UUID], Decimal] = defaultdict(lambda: ZERO)
         inv_events: list[tuple[datetime, int, int, uuid.UUID, object]] = []
         for ca in corp_actions:
-            if ca.action_type == "SPLIT":
+            if ca.action_type == "SPLIT" or (
+                ca.action_type == "RIGHTS"
+                and ca.rights_policy == "SUBSCRIBE"
+                and (ca.subscribed_quantity or ZERO) > ZERO
+            ):
                 inv_events.append((_ensure_utc(ca.effective_at), 0, 0, ca.id, ca))
         for fill_row in fills:
             ord_side = order_by_id[fill_row.order_id].side
@@ -500,6 +504,32 @@ class PaperOperationsReportService:
                 inst_meta = instruments.get(ca_row.instrument_id)
                 lot_sz = inst_meta.lot_size if inst_meta is not None else Decimal("1")
                 old_acct_q = acct_pos_qty[ca_row.instrument_id]
+                if ca_row.action_type == "RIGHTS":
+                    sub_q = ca_row.subscribed_quantity or ZERO
+                    sub_px = ca_row.subscription_price or ZERO
+                    if sub_q > ZERO and sub_px > ZERO:
+                        old_acct_cost = round_money(old_acct_q * acct_pos_avg[ca_row.instrument_id])
+                        add_cost = round_money(sub_q * sub_px)
+                        new_acct_q = round_money(old_acct_q + sub_q)
+                        acct_pos_qty[ca_row.instrument_id] = new_acct_q
+                        acct_pos_avg[ca_row.instrument_id] = round_money(
+                            (old_acct_cost + add_cost) / new_acct_q
+                        )
+                        if old_acct_q > ZERO:
+                            for key, old_sq in list(strat_pos_qty.items()):
+                                if key[1] == ca_row.instrument_id and old_sq > ZERO:
+                                    s_share = old_sq / old_acct_q
+                                    add_sq = quantize_to_step(
+                                        sub_q * s_share, lot_sz, rounding=ROUND_DOWN
+                                    )
+                                    if add_sq > ZERO:
+                                        old_scost = round_money(old_sq * strat_pos_avg[key])
+                                        new_sq = round_money(old_sq + add_sq)
+                                        strat_pos_qty[key] = new_sq
+                                        strat_pos_avg[key] = round_money(
+                                            (old_scost + round_money(add_sq * sub_px)) / new_sq
+                                        )
+                    continue
                 if old_acct_q > ZERO:
                     old_acct_cost = round_money(old_acct_q * acct_pos_avg[ca_row.instrument_id])
                     new_acct_q = compute_split_quantity(
@@ -697,7 +727,11 @@ class PaperOperationsReportService:
         for je in journal_entries:
             timeline_events.append((_ensure_utc(je.occurred_at), 0, 0, str(je.id), je))
         for ca in corp_actions:
-            if ca.action_type == "SPLIT":
+            if ca.action_type == "SPLIT" or (
+                ca.action_type == "RIGHTS"
+                and ca.rights_policy == "SUBSCRIBE"
+                and (ca.subscribed_quantity or ZERO) > ZERO
+            ):
                 timeline_events.append((_ensure_utc(ca.effective_at), 1, 0, str(ca.id), ca))
         for fl in fills:
             side_rank = 0 if order_by_id[fl.order_id].side == OrderSide.BUY.value else 1
@@ -752,16 +786,22 @@ class PaperOperationsReportService:
                     ca_split: PortfolioCorporateActionModel = payload  # type: ignore[assignment]
                     inst_meta = instruments.get(ca_split.instrument_id)
                     lot_sz = inst_meta.lot_size if inst_meta is not None else Decimal("1")
-                    cur_qty[ca_split.instrument_id] = compute_split_quantity(
-                        cur_qty[ca_split.instrument_id],
-                        ca_split.ratio,
-                        lot_size=lot_sz,
-                        rounding_mode=ca_split.rounding_mode,
-                    )
-                    if ca_split.instrument_id in latest_close and ca_split.ratio > ZERO:
-                        latest_close[ca_split.instrument_id] = (
-                            latest_close[ca_split.instrument_id] / ca_split.ratio
+                    if ca_split.action_type == "RIGHTS":
+                        sub_q = ca_split.subscribed_quantity or ZERO
+                        cur_qty[ca_split.instrument_id] = round_money(
+                            cur_qty[ca_split.instrument_id] + sub_q
                         )
+                    else:
+                        cur_qty[ca_split.instrument_id] = compute_split_quantity(
+                            cur_qty[ca_split.instrument_id],
+                            ca_split.ratio,
+                            lot_size=lot_sz,
+                            rounding_mode=ca_split.rounding_mode,
+                        )
+                        if ca_split.instrument_id in latest_close and ca_split.ratio > ZERO:
+                            latest_close[ca_split.instrument_id] = (
+                                latest_close[ca_split.instrument_id] / ca_split.ratio
+                            )
                     had_account_change = True
                 elif kind == 2:
                     fill_ev: OrderFillModel = payload  # type: ignore[assignment]

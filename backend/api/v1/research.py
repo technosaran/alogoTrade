@@ -447,6 +447,8 @@ def run_backtest(
         include_dividend_adjustments=body.include_dividend_adjustments,
         ca_cutoff_mode=body.ca_cutoff_mode,
         ca_cutoff_date=body.ca_cutoff_date,
+        rights_entitlement_policy=body.rights_entitlement_policy,
+        rights_entitlement_sale_price=body.rights_entitlement_sale_price,
         request_id=request_id,
     )
     return build_success_response(

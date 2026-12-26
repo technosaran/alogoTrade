@@ -2237,6 +2237,18 @@ class RobustnessAnalysisService:
                                 if isinstance(opt_ca_prov, dict)
                                 else False
                             )
+                            opt_r_pol = (
+                                str(opt_ca_prov["rights_entitlement_policy"])
+                                if isinstance(opt_ca_prov, dict)
+                                and opt_ca_prov.get("rights_entitlement_policy")
+                                else None
+                            )
+                            opt_r_px = (
+                                Decimal(str(opt_ca_prov["rights_entitlement_sale_price"]))
+                                if isinstance(opt_ca_prov, dict)
+                                and opt_ca_prov.get("rights_entitlement_sale_price") is not None
+                                else None
+                            )
                             sim_ctx = load_simulation_context(
                                 session,
                                 dataset_id=src_exp.dataset_id,
@@ -2249,6 +2261,8 @@ class RobustnessAnalysisService:
                                 adjustment_mode=opt_adj_mode,
                                 ca_eligibility_policy=opt_ca_pol,
                                 include_dividend_adjustments=opt_inc_div,
+                                rights_entitlement_policy=opt_r_pol,
+                                rights_entitlement_sale_price=opt_r_px,
                             )
                             # Evaluate train & val separately across purge_bars (matches optimizer)
                             wu_b = int(str(cfg.get("warmup_bars", 0)))
@@ -2284,6 +2298,10 @@ class RobustnessAnalysisService:
                                         gap_policy=sim_ctx.gap_policy,
                                         corporate_actions=sim_ctx.corporate_actions,
                                         point_in_time_ca_events=sim_ctx.point_in_time_ca_events,
+                                        rights_entitlement_policy=sim_ctx.rights_entitlement_policy,
+                                        rights_entitlement_sale_price=(
+                                            sim_ctx.rights_entitlement_sale_price
+                                        ),
                                         eval_start_bar_index=0,
                                     )
                                     sim_val = self._engine.simulate_in_memory(
@@ -2304,6 +2322,10 @@ class RobustnessAnalysisService:
                                         gap_policy=sim_ctx.gap_policy,
                                         corporate_actions=sim_ctx.corporate_actions,
                                         point_in_time_ca_events=sim_ctx.point_in_time_ca_events,
+                                        rights_entitlement_policy=sim_ctx.rights_entitlement_policy,
+                                        rights_entitlement_sale_price=(
+                                            sim_ctx.rights_entitlement_sale_price
+                                        ),
                                         eval_start_bar_index=val_start_idx - val_ctx_start,
                                     )
                                     t_rets: list[float] = []

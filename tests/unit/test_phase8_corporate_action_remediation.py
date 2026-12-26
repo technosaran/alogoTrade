@@ -1148,3 +1148,501 @@ def test_backtest_intra_period_split_and_dividend_no_march_lookahead() -> None:
         assert Decimal(str(bt_pit.metrics["dividends_received"])) > Decimal("0")
     finally:
         session.close()
+
+
+def test_backtest_rights_entitlement_policies_and_no_phantom_cash() -> None:
+    """Verify explicit SUBSCRIBE / SELL_ENTITLEMENT / EXPIRE / IGNORE policies without TERP cash."""
+    session, _ = _make_session()
+    try:
+        from backend.portfolio.ledger import PortfolioAccountingService
+        from backend.storage.models.portfolio import JournalEntryModel
+        from backend.validation.reference_verifier import IndependentValidationService
+
+        inst_id, inst_svc = _seed_nse_instrument(session, "RGHTPOL")
+        ds_svc = HistoricalDatasetService(inst_svc)
+        spec = inst_svc.to_spec(inst_svc.get_instrument(session, inst_id))
+
+        pattern = (
+            [95, 94, 93, 92, 91]
+            + [95, 97, 99, 101]
+            + [95, 93, 91]
+            + [95, 97, 99, 100, 100, 100, 100, 100]
+            + [95, 95, 96, 97, 98, 99, 100, 90, 88, 86, 84, 82, 82, 82, 82]
+        )
+        assert len(pattern) == 35
+        csv_lines = ["timestamp,open,high,low,close,volume"]
+        cur = date(2026, 2, 2)
+        idx_w = 0
+        while idx_w < len(pattern):
+            if cur.weekday() < 5:
+                p = Decimal(str(pattern[idx_w]))
+                lo, hi = p - Decimal("1"), p + Decimal("1")
+                csv_lines.append(f"{cur.isoformat()},{p},{hi},{lo},{p},10000")
+                idx_w += 1
+            cur += timedelta(days=1)
+        csv_text = "\n".join(csv_lines) + "\n"
+
+        MarketDataIngestionService(inst_svc).ingest_batch(
+            session,
+            inst_id,
+            CsvMarketDataProvider().parse_csv_text(csv_text, spec, timeframe="1d"),
+        )
+        raw_ds = ds_svc.import_csv_dataset(
+            session, instrument_id=inst_id, timeframe="1d", csv_text=csv_text
+        ).dataset
+        _, _, raw_bars = ds_svc.load_market_bars(session, raw_ds.id)
+        ist = ZoneInfo("Asia/Kolkata")
+        rights_ex_date = raw_bars[20].timestamp.astimezone(ist).date()
+
+        engine = BacktestingEngine(
+            settings=Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False),
+            dataset_service=ds_svc,
+        )
+        bt_no_rights = engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+            initial_capital=Decimal("10000"),
+            slippage_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.0"),
+        )
+
+        # Record 1-for-4 rights (N=4, R=1) @ S=75 on bar 20 (prior close=100, TERP=95)
+        ca_svc = CorporateActionRegistryService(inst_svc)
+        ca_svc.record_action(
+            session,
+            instrument_id=inst_id,
+            action_type="RIGHTS",
+            ex_date=rights_ex_date,
+            subscription_price=Decimal("75"),
+            rights_existing_shares=Decimal("4"),
+            rights_new_shares=Decimal("1"),
+            verification_status="UNVERIFIED_MANUAL",
+        )
+        session.flush()
+
+        # 0. Retrospective chart adjustment NEVER creates portfolio ledger entries or cash
+        chart_retro = ca_svc.compute_adjusted_series(
+            session,
+            inst_id,
+            timeframe="1d",
+            cutoff_mode="CURRENT_RETROSPECTIVE",
+            include_unverified=True,
+        )
+        assert chart_retro.adjustment_available is True
+        assert session.execute(select(JournalEntryModel)).scalars().all() == []
+
+        # 1. Missing rights_entitlement_policy fails closed
+        with pytest.raises(DomainValidationError, match="rights_entitlement_policy"):
+            engine.run_backtest(
+                session,
+                dataset_id=raw_ds.id,
+                strategy_id="sma_crossover",
+                strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+                initial_capital=Decimal("10000"),
+                adjustment_mode="CA_ADJUSTED",
+                ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            )
+
+        # 2. SELL_ENTITLEMENT without explicit sale price fails closed
+        with pytest.raises(DomainValidationError, match="SELL_ENTITLEMENT"):
+            engine.run_backtest(
+                session,
+                dataset_id=raw_ds.id,
+                strategy_id="sma_crossover",
+                strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+                initial_capital=Decimal("10000"),
+                adjustment_mode="CA_ADJUSTED",
+                ca_eligibility_policy="INCLUDE_UNVERIFIED",
+                rights_entitlement_policy="SELL_ENTITLEMENT",
+            )
+
+        # 3. EXPIRE and IGNORE do not credit cash or add shares (no phantom TERP cash!)
+        bt_expire = engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+            initial_capital=Decimal("10000"),
+            slippage_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.0"),
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            rights_entitlement_policy="EXPIRE",
+        )
+        assert Decimal(str(bt_expire.metrics["dividends_received"])) == Decimal("0")
+        assert Decimal(str(bt_expire.metrics["rights_sale_proceeds"])) == Decimal("0")
+        assert Decimal(str(bt_expire.metrics["rights_subscribed_shares"])) == Decimal("0")
+        assert Decimal(str(bt_expire.metrics["reconciliation_diff"])) == Decimal("0")
+        exp_audit_raw = bt_expire.assumptions["rights_audit_events"]
+        assert isinstance(exp_audit_raw, list) and len(exp_audit_raw) == 1
+        assert isinstance(exp_audit_raw[0], dict)
+        assert exp_audit_raw[0]["status"] == "EXPIRED"
+
+        # Earlier bars strictly before bar 20 remain bit-identical to pre-CA baseline
+        eq_base_pre = list(
+            session.execute(
+                select(BacktestEquityPointModel)
+                .where(
+                    BacktestEquityPointModel.backtest_run_id == bt_no_rights.id,
+                    BacktestEquityPointModel.bar_index < 20,
+                )
+                .order_by(BacktestEquityPointModel.bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+        eq_exp_pre = list(
+            session.execute(
+                select(BacktestEquityPointModel)
+                .where(
+                    BacktestEquityPointModel.backtest_run_id == bt_expire.id,
+                    BacktestEquityPointModel.bar_index < 20,
+                )
+                .order_by(BacktestEquityPointModel.bar_index.asc())
+            )
+            .scalars()
+            .all()
+        )
+        assert [(p.cash_balance, p.position_quantity, p.equity) for p in eq_exp_pre] == [
+            (p.cash_balance, p.position_quantity, p.equity) for p in eq_base_pre
+        ]
+
+        # 4. SELL_ENTITLEMENT with explicit price=12 credits entitled_lots * 12 (NOT 100-95=5)
+        bt_sell = engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+            initial_capital=Decimal("10000"),
+            slippage_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.0"),
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            rights_entitlement_policy="SELL_ENTITLEMENT",
+            rights_entitlement_sale_price=Decimal("12"),
+        )
+        sell_audit_raw = bt_sell.assumptions["rights_audit_events"]
+        assert isinstance(sell_audit_raw, list) and isinstance(sell_audit_raw[0], dict)
+        expected_ent_lots = Decimal(str(sell_audit_raw[0]["entitled_lots"]))
+        assert expected_ent_lots > Decimal("0")
+        assert Decimal(str(bt_sell.metrics["dividends_received"])) == Decimal("0")
+        assert Decimal(str(bt_sell.metrics["rights_sale_proceeds"])) == expected_ent_lots * Decimal(
+            "12"
+        )
+        assert Decimal(str(bt_sell.metrics["reconciliation_diff"])) == Decimal("0")
+
+        # 5. SUBSCRIBE with sufficient cash debits subscribed*75 and adds shares
+        bt_sub = engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.50"},
+            initial_capital=Decimal("10000"),
+            slippage_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.0"),
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            rights_entitlement_policy="SUBSCRIBE",
+        )
+        assert Decimal(str(bt_sub.metrics["rights_subscribed_shares"])) == expected_ent_lots
+        assert Decimal(
+            str(bt_sub.metrics["rights_subscription_cost"])
+        ) == expected_ent_lots * Decimal("75")
+        assert Decimal(str(bt_sub.metrics["dividends_received"])) == Decimal("0")
+        assert Decimal(str(bt_sub.metrics["reconciliation_diff"])) == Decimal("0")
+
+        # Independent verifier reconciles both SELL_ENTITLEMENT and SUBSCRIBE runs cleanly
+        gov_settings = Settings(
+            _env_file=None,
+            TRADING_MODE="paper",
+            LIVE_TRADING_ENABLED=False,
+            PROMOTION_REVIEWER_TOKENS={"rev-1": "rev-secret-1"},
+            PROMOTION_REVIEWER_ROLES={"rev-1": ["RESEARCH_OWNER"]},
+        )
+        gov = PromotionGovernanceService(settings=gov_settings)
+        verifier = IndependentValidationService()
+        for tag, run_obj in (("sell", bt_sell), ("sub", bt_sub)):
+            session.commit()
+            sv, _ = gov.create_strategy_version(
+                session,
+                backtest_run_id=run_obj.id,
+                created_by="rev-1",
+                provided_token="rev-secret-1",
+                version_tag=f"1.0.0-rights-{tag}",
+            )
+            session.commit()
+            val_run = verifier.run_validation(
+                session,
+                sv.id,
+                authenticated_trigger="rev-1",
+            )
+            checks_list = val_run.results_summary_json.get("checks", [])
+            assert isinstance(checks_list, list)
+            recon_chk = next(
+                c
+                for c in checks_list
+                if isinstance(c, dict) and c.get("check") == "fees_cash_equity_reconciliation"
+            )
+            assert recon_chk["passed"] is True
+
+        # 6. SUBSCRIBE with 95% allocation (low remaining cash) caps subscription >= 0 cash
+        bt_low_cash = engine.run_backtest(
+            session,
+            dataset_id=raw_ds.id,
+            strategy_id="sma_crossover",
+            strategy_params={"fast_period": 3, "slow_period": 6, "allocation_pct": "0.95"},
+            initial_capital=Decimal("10000"),
+            slippage_bps=Decimal("0"),
+            max_participation_rate=Decimal("1.0"),
+            adjustment_mode="CA_ADJUSTED",
+            ca_eligibility_policy="INCLUDE_UNVERIFIED",
+            rights_entitlement_policy="SUBSCRIBE",
+        )
+        lc_audit_raw = bt_low_cash.assumptions["rights_audit_events"]
+        assert isinstance(lc_audit_raw, list) and isinstance(lc_audit_raw[0], dict)
+        lc_audit = lc_audit_raw[0]
+        assert Decimal(str(lc_audit["subscribed_shares"])) < Decimal(str(lc_audit["entitled_lots"]))
+        assert lc_audit["status"] in {"PARTIAL_INSUFFICIENT_CASH", "LAPSED_INSUFFICIENT_CASH"}
+        lc_eq_pts = list(
+            session.execute(
+                select(BacktestEquityPointModel).where(
+                    BacktestEquityPointModel.backtest_run_id == bt_low_cash.id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert all(p.cash_balance >= Decimal("0") for p in lc_eq_pts)
+        assert Decimal(str(bt_low_cash.metrics["reconciliation_diff"])) == Decimal("0")
+        _ = PortfolioAccountingService
+    finally:
+        session.close()
+
+
+def test_portfolio_ledger_rights_accounting_reconciliation_and_idempotency() -> None:
+    """Test PortfolioAccountingService & ExecutionReconciliationService across RIGHTS policies."""
+    session, _ = _make_session()
+    try:
+        from backend.core.domain import ExecutionEnvironment, FeeBreakdown, OrderSide
+        from backend.core.exceptions import ConflictError
+        from backend.execution.reconciliation import ExecutionReconciliationService
+        from backend.portfolio.ledger import PortfolioAccountingService
+        from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+
+        inst_id, inst_svc = _seed_nse_instrument(session, "PORTCA")
+        inst = inst_svc.get_instrument(session, inst_id)
+        ledger = PortfolioAccountingService(MarketDataIngestionService(inst_svc))
+        recon = ExecutionReconciliationService(
+            settings=Settings(_env_file=None, TRADING_MODE="paper", LIVE_TRADING_ENABLED=False)
+        )
+
+        acct = ledger.create_account(
+            session,
+            name="rights-paper-acct",
+            base_currency="INR",
+            initial_cash=Decimal("10000"),
+            reporting_timezone="Asia/Kolkata",
+            environment=ExecutionEnvironment.PAPER,
+        )
+        fill_time = datetime(2026, 2, 2, 10, 0, tzinfo=UTC)
+        ord_id = uuid.uuid4()
+        fill_id = uuid.uuid4()
+        session.add(
+            OrderModel(
+                id=ord_id,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                paper_session_id=None,
+                idempotency_key=f"ord-{ord_id}",
+                client_order_id=f"cli-{ord_id}",
+                request_hash="a" * 64,
+                environment="PAPER",
+                strategy_id="manual_test",
+                side="BUY",
+                order_type="MARKET",
+                time_in_force="DAY",
+                quantity=Decimal("80"),
+                filled_quantity=Decimal("80"),
+                status="FILLED",
+                fee_schedule_code="ZERO_FEE",
+                reserved_cash_amount=Decimal("0"),
+                created_at=fill_time,
+                updated_at=fill_time,
+            )
+        )
+        session.flush()
+        session.add(
+            OrderFillModel(
+                id=fill_id,
+                order_id=ord_id,
+                external_fill_id=f"ext-{fill_id}",
+                fill_quantity=Decimal("80"),
+                fill_price=Decimal("100"),
+                reference_price=Decimal("100"),
+                slippage_bps=Decimal("0"),
+                slippage_cost=Decimal("0"),
+                commission=Decimal("0"),
+                tax_cost=Decimal("0"),
+                exchange_fee=Decimal("0"),
+                other_charges=Decimal("0"),
+                fee_schedule_code="ZERO_FEE",
+                fees_are_estimate=False,
+                net_cash_delta=Decimal("-8000"),
+                filled_at=fill_time,
+            )
+        )
+        session.flush()
+        ledger.apply_fill_settlement(
+            session,
+            account_id=acct.id,
+            instrument=inst,
+            order_id=ord_id,
+            fill_id=fill_id,
+            side=OrderSide.BUY,
+            fill_quantity=Decimal("80"),
+            fill_price=Decimal("100"),
+            fees=FeeBreakdown(
+                commission=Decimal("0"),
+                slippage_cost=Decimal("0"),
+                tax_cost=Decimal("0"),
+                exchange_fee=Decimal("0"),
+                other_charges=Decimal("0"),
+                is_estimate=False,
+                schedule_id="ZERO_FEE",
+            ),
+            order_reserved_remaining=Decimal("0"),
+            occurred_at=fill_time,
+        )
+
+        # Missing rights_policy rejected
+        with pytest.raises(DomainValidationError, match="rights_entitlement_policy"):
+            ledger.apply_corporate_action(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 2, 10),
+                ratio=Decimal("0.25"),
+                idempotency_key="rights-missing-pol",
+            )
+
+        # 1-for-4 rights (ratio=0.25 -> entitled=20) @ S=150 -> cost=3000 > cash 2000!
+        with pytest.raises(DomainValidationError, match="Insufficient unreserved cash"):
+            ledger.apply_corporate_action(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 2, 10),
+                ratio=Decimal("0.25"),
+                rights_policy="SUBSCRIBE",
+                subscription_price=Decimal("150"),
+                idempotency_key="rights-sub-insuff",
+            )
+        assert acct.cash_balance == Decimal("2000.00")
+
+        # Partial subscription with allow_partial_subscription=True subscribes 13 @ 150 = 1950
+        ca_sub = ledger.apply_corporate_action(
+            session,
+            account_id=acct.id,
+            instrument_id=inst.id,
+            action_type="RIGHTS",
+            ex_date=date(2026, 2, 10),
+            ratio=Decimal("0.25"),
+            rights_policy="SUBSCRIBE",
+            subscription_price=Decimal("150"),
+            allow_partial_subscription=True,
+            idempotency_key="rights-sub-partial",
+            effective_at=datetime(2026, 2, 10, 4, 0, tzinfo=UTC),
+        )
+        assert ca_sub.entitled_quantity == Decimal("20")
+        assert ca_sub.subscribed_quantity == Decimal("13")
+        assert ca_sub.post_action_quantity == Decimal("93")
+        assert ca_sub.cash_delta_amount == Decimal("-1950.00")
+        assert acct.cash_balance == Decimal("50.00")
+
+        # Replay with identical Idempotency-Key returns existing row idempotently
+        ca_sub_replay = ledger.apply_corporate_action(
+            session,
+            account_id=acct.id,
+            instrument_id=inst.id,
+            action_type="RIGHTS",
+            ex_date=date(2026, 2, 10),
+            ratio=Decimal("0.25"),
+            rights_policy="SUBSCRIBE",
+            subscription_price=Decimal("150"),
+            allow_partial_subscription=True,
+            idempotency_key="rights-sub-partial",
+            effective_at=datetime(2026, 2, 10, 4, 0, tzinfo=UTC),
+        )
+        assert ca_sub_replay.id == ca_sub.id
+        assert acct.cash_balance == Decimal("50.00")
+
+        # Same key with different policy fails closed (IDEMPOTENCY_CONFLICT)
+        with pytest.raises(ConflictError, match="Idempotency-Key"):
+            ledger.apply_corporate_action(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 2, 10),
+                ratio=Decimal("0.25"),
+                rights_policy="IGNORE",
+                idempotency_key="rights-sub-partial",
+            )
+
+        # Duplicate natural ex_date RIGHTS fails closed
+        with pytest.raises(ConflictError, match="Duplicate RIGHTS"):
+            ledger.apply_corporate_action(
+                session,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                action_type="RIGHTS",
+                ex_date=date(2026, 2, 10),
+                ratio=Decimal("0.25"),
+                rights_policy="IGNORE",
+                idempotency_key="rights-sub-dup-date",
+            )
+
+        # SELL_ENTITLEMENT on subsequent ex_date (entitled=floor(93*0.25)=23 @ 10 = 230)
+        ca_sale = ledger.apply_corporate_action(
+            session,
+            account_id=acct.id,
+            instrument_id=inst.id,
+            action_type="RIGHTS",
+            ex_date=date(2026, 2, 20),
+            ratio=Decimal("0.25"),
+            rights_policy="SELL_ENTITLEMENT",
+            entitlement_sale_price=Decimal("10"),
+            idempotency_key="rights-sell-1",
+            effective_at=datetime(2026, 2, 20, 4, 0, tzinfo=UTC),
+        )
+        assert ca_sale.entitled_quantity == Decimal("23")
+        assert ca_sale.applied_cash_amount == Decimal("230.00")
+        assert acct.cash_balance == Decimal("280.00")
+
+        # EXPIRE on another ex_date -> zero cash/share impact
+        ca_exp = ledger.apply_corporate_action(
+            session,
+            account_id=acct.id,
+            instrument_id=inst.id,
+            action_type="RIGHTS",
+            ex_date=date(2026, 2, 25),
+            ratio=Decimal("0.25"),
+            rights_policy="EXPIRE",
+            idempotency_key="rights-exp-1",
+            effective_at=datetime(2026, 2, 25, 4, 0, tzinfo=UTC),
+        )
+        assert ca_exp.post_action_quantity == Decimal("93")
+        assert ca_exp.applied_cash_amount == Decimal("0")
+        assert acct.cash_balance == Decimal("280.00")
+
+        # Trial balance + full portfolio reconciliation report ZERO discrepancies
+        tb = ledger.verify_trial_balance(session, acct.id)
+        assert tb.is_balanced is True
+        rec_report = recon.reconcile_account(session, account_id=acct.id, persist=False)
+        assert rec_report.discrepancy_count == 0, rec_report.discrepancies
+    finally:
+        session.close()

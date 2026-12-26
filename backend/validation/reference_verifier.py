@@ -917,9 +917,12 @@ class IndependentValidationService:
             prod_real_net = _opt_dec(metrics.get("realized_net_pnl"))
             prod_tx_costs = _opt_dec(metrics.get("total_transaction_costs"))
             div_amt = _opt_dec(metrics.get("dividends_received")) or ZERO
+            rights_sale_amt = _opt_dec(metrics.get("rights_sale_proceeds")) or ZERO
             splits_cnt = int(str(metrics.get("splits_applied_count", 0) or 0))
-            ref_real_gross = sum((t.gross_pnl for t in trade_rows), ZERO) + div_amt
-            ref_real_net = sum((t.net_pnl for t in trade_rows), ZERO) + div_amt
+            ref_real_gross = (
+                sum((t.gross_pnl for t in trade_rows), ZERO) + div_amt + rights_sale_amt
+            )
+            ref_real_net = sum((t.net_pnl for t in trade_rows), ZERO) + div_amt + rights_sale_amt
             ref_trade_fees = sum((t.fees_and_taxes for t in trade_rows), ZERO)
 
             if backtest.finished_with_open_position:

@@ -382,17 +382,27 @@ class ExecutionReconciliationService:
             cas_by_instrument.setdefault(ca.instrument_id, []).append(ca)
 
         div_entries_by_ref: dict[str, list[JournalEntryModel]] = {}
+        rights_entries_by_ref: dict[str, list[JournalEntryModel]] = {}
         for je in (
             session.execute(
                 select(JournalEntryModel).where(
                     JournalEntryModel.account_id == account.id,
-                    JournalEntryModel.reference_type == "CORPORATE_ACTION_DIVIDEND",
+                    JournalEntryModel.reference_type.in_(
+                        [
+                            "CORPORATE_ACTION_DIVIDEND",
+                            "CORPORATE_ACTION_RIGHTS_SUBSCRIBE",
+                            "CORPORATE_ACTION_RIGHTS_SALE",
+                        ]
+                    ),
                 )
             )
             .scalars()
             .all()
         ):
-            div_entries_by_ref.setdefault(je.reference_id, []).append(je)
+            if je.reference_type == "CORPORATE_ACTION_DIVIDEND":
+                div_entries_by_ref.setdefault(je.reference_id, []).append(je)
+            else:
+                rights_entries_by_ref.setdefault(je.reference_id, []).append(je)
 
         positions = list(
             session.execute(
@@ -420,6 +430,20 @@ class ExecutionReconciliationService:
                         "entity_id": ref_id,
                         "detail": (
                             f"Dividend journal entry references missing corporate action {ref_id}."
+                        ),
+                    }
+                )
+
+        for ref_id in rights_entries_by_ref:
+            if ref_id not in ca_by_id:
+                discrepancies.append(
+                    {
+                        "code": "ORPHANED_RIGHTS_LEDGER_ENTRY",
+                        "severity": "HIGH",
+                        "entity_type": "journal_entry",
+                        "entity_id": ref_id,
+                        "detail": (
+                            f"Rights journal entry references missing corporate action {ref_id}."
                         ),
                     }
                 )
@@ -628,6 +652,132 @@ class ExecutionReconciliationService:
                                         ),
                                     }
                                 )
+                    elif ca.action_type == "RIGHTS":
+                        r_pol = (ca.rights_policy or "").upper()
+                        expected_entitled = compute_split_quantity(
+                            sim_qty,
+                            ca.ratio,
+                            lot_size=inst.lot_size,
+                            rounding_mode=ca.rounding_mode,
+                        )
+                        sub_q = ca.subscribed_quantity or ZERO
+                        r_entries = rights_entries_by_ref.get(str(ca.id), [])
+                        if r_pol == "SUBSCRIBE":
+                            sub_px = ca.subscription_price or ZERO
+                            if ca.pre_action_quantity != sim_qty or sub_q < ZERO or sub_px <= ZERO:
+                                discrepancies.append(
+                                    {
+                                        "code": "INCORRECT_RIGHTS_SUBSCRIPTION",
+                                        "severity": "CRITICAL",
+                                        "entity_type": "corporate_action",
+                                        "entity_id": str(ca.id),
+                                        "detail": (
+                                            f"Rights SUBSCRIBE {ca.id} has invalid qty/price."
+                                        ),
+                                    }
+                                )
+                            expected_sub_cost = round_money(sub_q * sub_px)
+                            expected_post = round_money(sim_qty + sub_q)
+                            if ca.post_action_quantity != expected_post:
+                                discrepancies.append(
+                                    {
+                                        "code": "INCORRECT_CORPORATE_ACTION_QUANTITY",
+                                        "severity": "CRITICAL",
+                                        "entity_type": "corporate_action",
+                                        "entity_id": str(ca.id),
+                                        "detail": (
+                                            f"Rights subscribe {ca.id} post_qty="
+                                            f"{ca.post_action_quantity} != "
+                                            f"expected {expected_post}."
+                                        ),
+                                    }
+                                )
+                            if expected_sub_cost > ZERO and len(r_entries) != 1:
+                                discrepancies.append(
+                                    {
+                                        "code": "MISSING_OR_DUPLICATE_RIGHTS_LEDGER",
+                                        "severity": "CRITICAL",
+                                        "entity_type": "corporate_action",
+                                        "entity_id": str(ca.id),
+                                        "detail": (
+                                            f"Rights subscribe {ca.id} has {len(r_entries)} "
+                                            "journal entries (expected 1)."
+                                        ),
+                                    }
+                                )
+                            sim_qty = expected_post
+                            sim_cost_basis = round_money(sim_cost_basis + expected_sub_cost)
+                            sim_avg_price = (
+                                round_money(sim_cost_basis / sim_qty) if sim_qty > ZERO else ZERO
+                            )
+                        elif r_pol == "SELL_ENTITLEMENT":
+                            sale_px = ca.entitlement_sale_price or ZERO
+                            expected_proceeds = (
+                                round_money(expected_entitled * sale_px)
+                                if expected_entitled > ZERO and sale_px > ZERO
+                                else ZERO
+                            )
+                            if (
+                                ca.post_action_quantity != sim_qty
+                                or ca.applied_cash_amount != expected_proceeds
+                                or sale_px <= ZERO
+                            ):
+                                discrepancies.append(
+                                    {
+                                        "code": "INCORRECT_RIGHTS_SALE_CASH",
+                                        "severity": "CRITICAL",
+                                        "entity_type": "corporate_action",
+                                        "entity_id": str(ca.id),
+                                        "detail": (
+                                            f"Rights SELL_ENTITLEMENT {ca.id} proceeds="
+                                            f"{ca.applied_cash_amount} != {expected_proceeds}."
+                                        ),
+                                    }
+                                )
+                            if expected_proceeds > ZERO and len(r_entries) != 1:
+                                discrepancies.append(
+                                    {
+                                        "code": "MISSING_OR_DUPLICATE_RIGHTS_LEDGER",
+                                        "severity": "CRITICAL",
+                                        "entity_type": "corporate_action",
+                                        "entity_id": str(ca.id),
+                                        "detail": (
+                                            f"Rights sale {ca.id} has {len(r_entries)} journal "
+                                            "entries (expected 1)."
+                                        ),
+                                    }
+                                )
+                        elif r_pol in {"EXPIRE", "IGNORE"}:
+                            if (
+                                ca.post_action_quantity != sim_qty
+                                or ca.applied_cash_amount != ZERO
+                                or sub_q != ZERO
+                                or r_entries
+                            ):
+                                discrepancies.append(
+                                    {
+                                        "code": "INVALID_IGNORED_RIGHTS_EFFECT",
+                                        "severity": "CRITICAL",
+                                        "entity_type": "corporate_action",
+                                        "entity_id": str(ca.id),
+                                        "detail": (
+                                            f"Ignored/expired rights {ca.id} mutated cash or qty."
+                                        ),
+                                    }
+                                )
+                        else:
+                            discrepancies.append(
+                                {
+                                    "code": "UNSUPPORTED_RIGHTS_POLICY",
+                                    "severity": "CRITICAL",
+                                    "entity_type": "corporate_action",
+                                    "entity_id": str(ca.id),
+                                    "detail": (
+                                        f"Rights {ca.id} invalid rights_policy="
+                                        f"{ca.rights_policy!r}."
+                                    ),
+                                }
+                            )
 
             pos = pos_pair[0] if pos_pair is not None else None
             if pos is None:

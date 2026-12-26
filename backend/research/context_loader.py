@@ -88,6 +88,8 @@ class ResolvedSimulationContext:
     gap_policy: str
     ca_adjustment_provenance: dict[str, object] | None = None
     point_in_time_ca_events: tuple[PointInTimeCaEvent, ...] = ()
+    rights_entitlement_policy: str | None = None
+    rights_entitlement_sale_price: Decimal | None = None
 
 
 def extract_ca_provenance_for_research(
@@ -167,6 +169,8 @@ def load_simulation_context(
     include_dividend_adjustments: bool = False,
     ca_cutoff_mode: str = "POINT_IN_TIME",
     ca_cutoff_date: date | None = None,
+    rights_entitlement_policy: str | None = None,
+    rights_entitlement_sale_price: Decimal | None = None,
 ) -> ResolvedSimulationContext:
     """Load and fail-closed validate historical bars, fees, and calendar session metadata."""
     clean_gap_policy = normalize_gap_policy(gap_policy)
@@ -187,6 +191,8 @@ def load_simulation_context(
         include_dividend_adjustments=include_dividend_adjustments,
         ca_cutoff_mode=ca_cutoff_mode,
         ca_cutoff_date=ca_cutoff_date,
+        rights_entitlement_policy=rights_entitlement_policy,
+        rights_entitlement_sale_price=rights_entitlement_sale_price,
     )
     if dataset.status in {"REJECTED", "PARTIAL_REJECTED", "INVALID_TIMESTAMPS"} or (
         dataset.rejected_count > 0
@@ -249,6 +255,8 @@ def load_simulation_context(
         gap_policy=clean_gap_policy,
         ca_adjustment_provenance=ca_provenance,
         point_in_time_ca_events=pit_events,
+        rights_entitlement_policy=rights_entitlement_policy,
+        rights_entitlement_sale_price=rights_entitlement_sale_price,
     )
 
 

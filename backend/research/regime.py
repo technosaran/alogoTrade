@@ -364,6 +364,8 @@ class MarketRegimeService:
         run_inc_div = False
         run_cutoff_mode = "POINT_IN_TIME"
         run_cutoff_date: date | None = None
+        run_rights_pol: str | None = None
+        run_rights_sale_px: Decimal | None = None
         if backtest_run_id is not None:
             loaded_run = session.get(BacktestRunModel, backtest_run_id)
             if loaded_run is None:
@@ -383,6 +385,12 @@ class MarketRegimeService:
                 raw_cd = raw_prov.get("ca_cutoff_date")
                 if raw_cd:
                     run_cutoff_date = date.fromisoformat(str(raw_cd))
+                raw_rp = raw_prov.get("rights_entitlement_policy")
+                if isinstance(raw_rp, str) and raw_rp:
+                    run_rights_pol = raw_rp
+                raw_sp = raw_prov.get("rights_entitlement_sale_price")
+                if raw_sp is not None:
+                    run_rights_sale_px = Decimal(str(raw_sp))
         elif dataset_id is not None and strategy_id is not None:
             target_dataset_id = dataset_id
             target_strategy_id = strategy_id
@@ -408,6 +416,8 @@ class MarketRegimeService:
             include_dividend_adjustments=run_inc_div,
             ca_cutoff_mode=run_cutoff_mode,
             ca_cutoff_date=run_cutoff_date,
+            rights_entitlement_policy=run_rights_pol,
+            rights_entitlement_sale_price=run_rights_sale_px,
         )
 
         with ResearchConcurrencyGuard(
@@ -477,6 +487,8 @@ class MarketRegimeService:
                     gap_policy=ctx.gap_policy,
                     corporate_actions=ctx.corporate_actions,
                     point_in_time_ca_events=ctx.point_in_time_ca_events,
+                    rights_entitlement_policy=ctx.rights_entitlement_policy,
+                    rights_entitlement_sale_price=ctx.rights_entitlement_sale_price,
                     dataset_checksum_sha256=ctx.dataset_checksum_sha256,
                     dataset_status=ctx.dataset_status,
                 )

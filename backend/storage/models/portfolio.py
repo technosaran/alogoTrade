@@ -162,7 +162,10 @@ class PortfolioCorporateActionModel(Base):
             "ex_date",
             name="uq_corporate_actions_account_inst_type_date",
         ),
-        CheckConstraint("action_type IN ('SPLIT', 'DIVIDEND')", name="ca_action_type_valid"),
+        CheckConstraint(
+            "action_type IN ('SPLIT', 'DIVIDEND', 'RIGHTS')",
+            name="ca_action_type_valid",
+        ),
         CheckConstraint("ratio > 0", name="ca_ratio_positive"),
         CheckConstraint(
             "rounding_mode IN ('ROUND_DOWN', 'ROUND_HALF_UP', 'EXACT')",
@@ -171,6 +174,27 @@ class PortfolioCorporateActionModel(Base):
         CheckConstraint("pre_action_quantity >= 0", name="ca_pre_qty_non_negative"),
         CheckConstraint("post_action_quantity >= 0", name="ca_post_qty_non_negative"),
         CheckConstraint("applied_cash_amount >= 0", name="ca_applied_cash_non_negative"),
+        CheckConstraint(
+            "rights_policy IS NULL OR "
+            "rights_policy IN ('SUBSCRIBE', 'SELL_ENTITLEMENT', 'EXPIRE', 'IGNORE')",
+            name="ca_rights_policy_valid",
+        ),
+        CheckConstraint(
+            "subscription_price IS NULL OR subscription_price > 0",
+            name="ca_subscription_price_positive",
+        ),
+        CheckConstraint(
+            "entitlement_sale_price IS NULL OR entitlement_sale_price > 0",
+            name="ca_entitlement_sale_price_positive",
+        ),
+        CheckConstraint(
+            "entitled_quantity IS NULL OR entitled_quantity >= 0",
+            name="ca_entitled_qty_non_negative",
+        ),
+        CheckConstraint(
+            "subscribed_quantity IS NULL OR subscribed_quantity >= 0",
+            name="ca_subscribed_qty_non_negative",
+        ),
         Index(
             "ix_corporate_actions_account_inst_ts", "account_id", "instrument_id", "effective_at"
         ),
@@ -198,6 +222,12 @@ class PortfolioCorporateActionModel(Base):
     applied_cash_amount: Mapped[Decimal] = mapped_column(
         MONEY_NUMERIC, nullable=False, default=Decimal("0")
     )
+    rights_policy: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    subscription_price: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
+    entitlement_sale_price: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
+    entitled_quantity: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
+    subscribed_quantity: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
+    cash_delta_amount: Mapped[Decimal | None] = mapped_column(MONEY_NUMERIC, nullable=True)
     applied_to_position: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
     source: Mapped[str] = mapped_column(String(128), nullable=False)
     note: Mapped[str] = mapped_column(String(500), nullable=False, default="")
