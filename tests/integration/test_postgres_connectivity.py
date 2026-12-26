@@ -2891,6 +2891,10 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
 
         admin_settings = Settings(_env_file=None, DATABASE_URL=safe_url, TRADING_MODE="paper")
         admin_mgr = DatabaseManager(admin_settings)
+        with admin_mgr.get_session_factory()() as seed_sess:
+            MarketCalendarService().seed_defaults(seed_sess)
+            FeeScheduleService().seed_defaults(seed_sess)
+            seed_sess.commit()
         lp_role = f"pqts_rights_{uuid.uuid4().hex[:10]}"
         lp_pwd = f"Lp!{uuid.uuid4().hex}"
         try:
