@@ -46,13 +46,23 @@ from tests.integration.db_safety import (
 
 
 def test_alembic_offline_sql_generation() -> None:
-    """Alembic offline upgrade & 0017->0016/0015 downgrade SQL runs without an active DB."""
+    """Alembic offline upgrade & 0018/0017/0016 downgrade SQL runs without an active DB."""
     alembic_cfg = Config("alembic.ini")
     alembic_cfg.set_main_option(
         "sqlalchemy.url",
         "postgresql+psycopg://quant_user:placeholder@127.0.0.1:5432/quant_trading",
     )
     command.heads(alembic_cfg)
+    command.upgrade(
+        alembic_cfg,
+        "0017_phase7_research_engine:0018_phase8_market_data_infra",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0018_phase8_market_data_infra:0017_phase7_research_engine",
+        sql=True,
+    )
     command.upgrade(
         alembic_cfg,
         "0016_phase55_5_complete_audit:0017_phase7_research_engine",
@@ -2095,6 +2105,12 @@ def _verify_least_privilege_runtime_role_postgres(
                 "DELETE FROM strategy_versions",
                 "DELETE FROM validation_runs",
                 "DELETE FROM paper_deployment_snapshots",
+                "DELETE FROM data_quality_events",
+                "UPDATE data_quality_events SET summary = 'tamper'",
+                "DELETE FROM instrument_symbol_history",
+                "UPDATE instrument_symbol_history SET change_reason = 'tamper'",
+                "DELETE FROM instrument_corporate_actions",
+                "DELETE FROM instrument_provider_mappings",
             ):
                 with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                     lp_conn.execute(text(privileged_sql))
@@ -2349,6 +2365,63 @@ def _verify_least_privilege_runtime_role_postgres(
                 lp_conn.commit()
             lp_conn.rollback()
 
+            # Phase 8 PostgreSQL runtime check: pg_insert OHLCV conflict, CAs, mappings & ACLs
+            from backend.market_data.corporate_actions import CorporateActionRegistryService
+            from backend.market_data.providers.csv_provider import NseBhavcopyCsvAdapter
+
+            with lp_mgr.get_session_factory()() as p8_sess:
+                p8_inst_svc = InstrumentService()
+                p8_inst = p8_inst_svc.register_instrument(
+                    p8_sess,
+                    symbol="PGP8INFY",
+                    exchange="NSE",
+                    region=MarketRegion.INDIA,
+                    asset_class=AssetClass.EQUITY,
+                    currency="INR",
+                    tick_size=Decimal("0.05"),
+                    lot_size=Decimal("1"),
+                    calendar_code="NSE_CASH",
+                )
+                p8_inst_svc.add_provider_mapping(
+                    p8_sess,
+                    instrument_id=p8_inst.id,
+                    provider="stooq_eod",
+                    provider_symbol="pg8infy.in",
+                )
+                p8_spec = p8_inst_svc.to_spec(p8_inst)
+                p8_ing_svc = MarketDataIngestionService(p8_inst_svc)
+                bhav1 = NseBhavcopyCsvAdapter().parse_bhavcopy_csv(
+                    "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+                    "PGP8INFY,EQ,1800,1820,1790,1800,5000,09-JAN-2026\n"
+                    "PGP8INFY,EQ,900,915,890,900,10000,12-JAN-2026\n",
+                    p8_spec,
+                )
+                sum_pg1 = p8_ing_svc.ingest_batch(p8_sess, p8_inst.id, bhav1, ingest_actor="pg16")
+                assert sum_pg1.bars_inserted == 2
+                bhav_conflict = NseBhavcopyCsvAdapter().parse_bhavcopy_csv(
+                    "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+                    "PGP8INFY,EQ,1800,1850,1790,1840,5000,09-JAN-2026\n",
+                    p8_spec,
+                )
+                sum_pg2 = p8_ing_svc.ingest_batch(
+                    p8_sess, p8_inst.id, bhav_conflict, ingest_actor="pg16"
+                )
+                assert sum_pg2.bars_conflicted == 1
+                assert p8_ing_svc.query_bars(p8_sess, p8_inst.id, timeframe="1d")[
+                    0
+                ].close == Decimal("1800")
+                ca_svc = CorporateActionRegistryService(p8_inst_svc)
+                ca_svc.record_action(
+                    p8_sess,
+                    instrument_id=p8_inst.id,
+                    action_type="SPLIT",
+                    ex_date=date(2026, 1, 12),
+                    ratio=Decimal("2"),
+                )
+                adj_pts, _ = ca_svc.compute_adjusted_series(p8_sess, p8_inst.id, timeframe="1d")
+                assert adj_pts[0].adjusted_close == Decimal("900.00000000")
+                p8_sess.commit()
+
             # Real PostgreSQL ACL, sequence, function, default-ACL & future-object restore parity
             pg_container = os.environ.get("PQTS_PG_CONTAINER", "").strip()
             bash_exe_acl = shutil.which("bash")
@@ -2598,13 +2671,21 @@ def _verify_least_privilege_runtime_role_postgres(
 
                     assert rest_cat == src_cat
                     rest_tables = rest_cat["tables"]
-                    assert isinstance(rest_tables, list) and len(rest_tables) >= 40
-                    # Least-privilege runtime role cannot delete Phase 7 evaluation reports
+                    assert isinstance(rest_tables, list) and len(rest_tables) >= 44
+                    # Least-privilege runtime role cannot delete Phase 7/8 protected tables
                     with rest_lp_mgr.get_engine().connect() as p7_lp_conn:
-                        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
-                            p7_lp_conn.execute(text("DELETE FROM strategy_evaluation_reports"))
-                            p7_lp_conn.commit()
-                        p7_lp_conn.rollback()
+                        for p78_blocked_sql in (
+                            "DELETE FROM strategy_evaluation_reports",
+                            "DELETE FROM data_quality_events",
+                            "UPDATE data_quality_events SET summary = 'tamper'",
+                            "DELETE FROM instrument_symbol_history",
+                            "DELETE FROM instrument_corporate_actions",
+                            "DELETE FROM instrument_provider_mappings",
+                        ):
+                            with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                                p7_lp_conn.execute(text(p78_blocked_sql))
+                                p7_lp_conn.commit()
+                            p7_lp_conn.rollback()
                     rest_sec = rest_cat["schema_sec"]
                     assert isinstance(rest_sec, dict)
                     assert rest_sec["tz"] == "UTC"

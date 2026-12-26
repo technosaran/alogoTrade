@@ -1,6 +1,6 @@
 """Exchange trading calendar, verification provenance, and override API endpoints."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Query
@@ -10,6 +10,7 @@ from backend.api.v1.schemas import (
     CalendarImportRequest,
     CalendarImportResponse,
     CalendarOverrideRequest,
+    CalendarOverrideResponse,
     CalendarStatusResponse,
     CalendarSummaryResponse,
     CalendarVerificationHistoryResponse,
@@ -217,6 +218,33 @@ def get_calendar_status(
             verification_expires_at=status_obj.verification_expires_at,
             verified_for_market_hours=verified_ok and status_obj.coverage_known,
         ),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.get("/{code}/overrides", response_model=ApiResponse[list[CalendarOverrideResponse]])
+def list_calendar_overrides(
+    code: str,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> ApiResponse[list[CalendarOverrideResponse]]:
+    """List persisted calendar holiday, early close, and special session overrides."""
+    svc = MarketCalendarService()
+    svc.seed_defaults(session)
+    rows = svc.list_overrides(
+        session,
+        code,
+        start_date=start_date,
+        end_date=end_date,
+        limit=limit,
+    )
+    return build_success_response(
+        data=[CalendarOverrideResponse.model_validate(r, from_attributes=True) for r in rows],
         request_id=request_id,
         version=settings.APP_VERSION,
     )

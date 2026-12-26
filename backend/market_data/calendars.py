@@ -103,6 +103,30 @@ DEFAULT_CALENDARS: tuple[TradingCalendarSpec, ...] = (
         coverage_end_date=date(2026, 12, 31),
         verification_status="SAMPLE_DEFAULT",
     ),
+    TradingCalendarSpec(
+        code="LSE_CASH",
+        exchange="LSE",
+        timezone="Europe/London",
+        session_open_local=time(8, 0),
+        session_close_local=time(16, 30),
+        trading_weekdays=(0, 1, 2, 3, 4),
+        version=DEFAULT_CALENDAR_VERSION,
+        coverage_start_date=date(2026, 1, 1),
+        coverage_end_date=date(2026, 12, 31),
+        verification_status="SAMPLE_DEFAULT",
+    ),
+    TradingCalendarSpec(
+        code="FX_24X5",
+        exchange="FX",
+        timezone="UTC",
+        session_open_local=time(0, 0),
+        session_close_local=time(23, 59),
+        trading_weekdays=(0, 1, 2, 3, 4),
+        version=DEFAULT_CALENDAR_VERSION,
+        coverage_start_date=date(2026, 1, 1),
+        coverage_end_date=date(2026, 12, 31),
+        verification_status="SAMPLE_DEFAULT",
+    ),
 )
 
 # Maintainable baseline holiday seed (2026 sample fixed-date statutory holidays).
@@ -113,6 +137,7 @@ DEFAULT_CALENDAR_OVERRIDES: tuple[MarketCalendarOverride, ...] = (
         name="Republic Day",
         is_closed=True,
         version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
     ),
     MarketCalendarOverride(
         calendar_code="NSE_CASH",
@@ -120,6 +145,7 @@ DEFAULT_CALENDAR_OVERRIDES: tuple[MarketCalendarOverride, ...] = (
         name="Independence Day",
         is_closed=True,
         version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
     ),
     MarketCalendarOverride(
         calendar_code="NSE_CASH",
@@ -127,6 +153,17 @@ DEFAULT_CALENDAR_OVERRIDES: tuple[MarketCalendarOverride, ...] = (
         name="Mahatma Gandhi Jayanti",
         is_closed=True,
         version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
+    ),
+    MarketCalendarOverride(
+        calendar_code="NSE_CASH",
+        session_date=date(2026, 11, 8),
+        name="Diwali Muhurat Special Session (Sample)",
+        is_closed=False,
+        open_local=time(18, 0),
+        close_local=time(19, 0),
+        version=DEFAULT_CALENDAR_VERSION,
+        override_type="SPECIAL_SESSION",
     ),
     MarketCalendarOverride(
         calendar_code="NSE_CASH",
@@ -134,6 +171,7 @@ DEFAULT_CALENDAR_OVERRIDES: tuple[MarketCalendarOverride, ...] = (
         name="Christmas",
         is_closed=True,
         version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
     ),
     MarketCalendarOverride(
         calendar_code="BSE_CASH",
@@ -141,6 +179,57 @@ DEFAULT_CALENDAR_OVERRIDES: tuple[MarketCalendarOverride, ...] = (
         name="Republic Day",
         is_closed=True,
         version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
+    ),
+    MarketCalendarOverride(
+        calendar_code="BSE_CASH",
+        session_date=date(2026, 8, 15),
+        name="Independence Day",
+        is_closed=True,
+        version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
+    ),
+    MarketCalendarOverride(
+        calendar_code="BSE_CASH",
+        session_date=date(2026, 10, 2),
+        name="Mahatma Gandhi Jayanti",
+        is_closed=True,
+        version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
+    ),
+    MarketCalendarOverride(
+        calendar_code="BSE_CASH",
+        session_date=date(2026, 11, 8),
+        name="Diwali Muhurat Special Session (Sample)",
+        is_closed=False,
+        open_local=time(18, 0),
+        close_local=time(19, 0),
+        version=DEFAULT_CALENDAR_VERSION,
+        override_type="SPECIAL_SESSION",
+    ),
+    MarketCalendarOverride(
+        calendar_code="BSE_CASH",
+        session_date=date(2026, 12, 25),
+        name="Christmas",
+        is_closed=True,
+        version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
+    ),
+    MarketCalendarOverride(
+        calendar_code="LSE_CASH",
+        session_date=date(2026, 1, 1),
+        name="New Year's Day",
+        is_closed=True,
+        version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
+    ),
+    MarketCalendarOverride(
+        calendar_code="LSE_CASH",
+        session_date=date(2026, 12, 25),
+        name="Christmas Day",
+        is_closed=True,
+        version=DEFAULT_CALENDAR_VERSION,
+        override_type="HOLIDAY",
     ),
     MarketCalendarOverride(
         calendar_code="NYSE_CASH",
@@ -417,6 +506,25 @@ class MarketCalendarService:
             .order_by(CalendarVerificationHistoryModel.recorded_at.desc())
             .limit(limit)
         )
+        return list(session.execute(stmt).scalars().all())
+
+    def list_overrides(
+        self,
+        session: Session,
+        calendar_code: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        limit: int = 200,
+    ) -> list[CalendarOverrideModel]:
+        """Return persisted calendar holiday/early-close/special-session overrides."""
+        cal = self.get_calendar(session, calendar_code)
+        stmt = select(CalendarOverrideModel).where(CalendarOverrideModel.calendar_code == cal.code)
+        if start_date is not None:
+            stmt = stmt.where(CalendarOverrideModel.session_date >= start_date)
+        if end_date is not None:
+            stmt = stmt.where(CalendarOverrideModel.session_date <= end_date)
+        stmt = stmt.order_by(CalendarOverrideModel.session_date.asc()).limit(limit)
         return list(session.execute(stmt).scalars().all())
 
     def upsert_override(
@@ -754,6 +862,8 @@ class MarketCalendarService:
         verification_source: str | None = None,
     ) -> CalendarImportSummary:
         """Parse maintainable CSV or JSON holiday/override payload and import as USER_ATTESTED."""
+        if len(payload_text.encode("utf-8")) > 5_000_000:
+            raise DomainValidationError("Calendar override payload exceeds 5,000,000 byte limit.")
         norm_fmt = fmt.strip().lower()
         overrides: list[MarketCalendarOverride] = []
 

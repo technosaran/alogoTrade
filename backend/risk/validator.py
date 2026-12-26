@@ -174,11 +174,15 @@ class PreTradeRiskValidator:
             "Emergency risk policy kill switch is enabled; all new orders blocked.",
         )
 
-        # 2. Instrument tradability & currency alignment
+        # 2. Instrument tradability, lifecycle status & currency alignment
+        inst_lifecycle = getattr(instrument, "lifecycle_status", "ACTIVE")
         record_check(
             "instrument_active",
-            instrument.is_active,
-            f"Instrument {instrument.exchange}:{instrument.symbol} is inactive.",
+            bool(instrument.is_active) and inst_lifecycle == "ACTIVE",
+            (
+                f"Instrument {instrument.exchange}:{instrument.symbol} is non-tradable "
+                f"(is_active={instrument.is_active}, lifecycle_status={inst_lifecycle})."
+            ),
         )
         record_check(
             "currency_match",
@@ -519,10 +523,14 @@ class PreTradeRiskValidator:
             not bool(getattr(policy, "kill_switch_enabled", False)),
             "Emergency risk policy kill switch is enabled; resting execution blocked.",
         )
+        inst_lifecycle = getattr(instrument, "lifecycle_status", "ACTIVE")
         record_check(
             "instrument_active",
-            instrument.is_active,
-            f"Instrument {instrument.exchange}:{instrument.symbol} is inactive.",
+            bool(instrument.is_active) and inst_lifecycle == "ACTIVE",
+            (
+                f"Instrument {instrument.exchange}:{instrument.symbol} is non-tradable "
+                f"(is_active={instrument.is_active}, lifecycle_status={inst_lifecycle})."
+            ),
         )
         record_check(
             "currency_match",

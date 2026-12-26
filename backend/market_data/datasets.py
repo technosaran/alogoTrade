@@ -17,6 +17,7 @@ from backend.core.money import ZERO, MonetaryError, format_decimal, to_decimal
 from backend.market_data.calendars import MarketCalendarService
 from backend.market_data.ingestion import SUPPORTED_BAR_TIMEFRAMES
 from backend.market_data.instruments import InstrumentService
+from backend.market_data.providers import enforce_csv_limits
 from backend.market_data.providers.csv_provider import parse_csv_timestamp, validate_ohlcv_bar
 from backend.storage.models.calendars import CalendarOverrideModel, TradingCalendarModel
 from backend.storage.models.instruments import InstrumentModel
@@ -101,9 +102,7 @@ class HistoricalDatasetService:
         cal = self._calendars.get_calendar(session, instrument.calendar_code)
         tz = ZoneInfo(spec.timezone)
 
-        stripped_csv = csv_text.strip()
-        if not stripped_csv:
-            raise DomainValidationError("CSV payload is empty or missing header row.")
+        stripped_csv = enforce_csv_limits(csv_text).strip()
 
         reader = csv.DictReader(io.StringIO(stripped_csv))
         if reader.fieldnames is None:

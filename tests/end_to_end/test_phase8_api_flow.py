@@ -1,0 +1,184 @@
+"""End-to-end API workflow tests for Phase 8 market data & exchange infrastructure."""
+
+from collections.abc import Callable
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
+
+from backend.api.main import create_app
+from backend.core.config import Settings
+from backend.storage.base import Base
+import backend.storage.models  # noqa: F401
+
+
+def _run_with_client(tmp_path: Path, fn: Callable[[TestClient], None]) -> None:
+    db_file = tmp_path / "phase8_e2e.sqlite"
+    engine = create_engine(
+        f"sqlite+pysqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_fk(dbapi_conn: Any, _conn_record: Any) -> None:
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    test_settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        TRADING_MODE="paper",
+        LIVE_TRADING_ENABLED=False,
+        DATABASE_URL="postgresql+psycopg://quant_user:secret@127.0.0.1:5432/quant_trading",
+    )
+    app = create_app(test_settings)
+    with TestClient(app) as client:
+        app.state.db_manager.get_engine = lambda: engine
+        app.state.db_manager.get_session_factory = lambda: session_factory
+        fn(client)
+    engine.dispose()
+
+
+def test_phase8_market_data_api_end_to_end(tmp_path: Path) -> None:
+    def _verify(client: TestClient) -> None:
+        # 1. Provider catalog & passive health check
+        prov_resp = client.get("/api/v1/market-data/providers")
+        assert prov_resp.status_code == 200
+        prov_names = {p["provider_name"] for p in prov_resp.json()["data"]}
+        assert {"local_csv", "nse_bhavcopy_csv", "stooq_eod"} <= prov_names
+
+        health_resp = client.get("/api/v1/market-data/providers/health")
+        assert health_resp.status_code == 200
+        assert all(h["is_available"] for h in health_resp.json()["data"])
+
+        # 2. Register NSE instrument + search + provider mapping
+        inst_resp = client.post(
+            "/api/v1/instruments",
+            json={
+                "symbol": "INFY",
+                "exchange": "NSE",
+                "region": "INDIA",
+                "asset_class": "EQUITY",
+                "currency": "INR",
+                "tick_size": "0.05",
+                "lot_size": "1",
+                "calendar_code": "NSE_CASH",
+                "isin": "INE009A01021",
+            },
+        )
+        assert inst_resp.status_code == 201
+        inst_id = inst_resp.json()["data"]["id"]
+
+        search_resp = client.get("/api/v1/instruments?query=INFY&active_only=false")
+        assert search_resp.status_code == 200
+        assert len(search_resp.json()["data"]) == 1
+
+        map_resp = client.post(
+            f"/api/v1/instruments/{inst_id}/provider-mappings",
+            json={"provider": "stooq_eod", "provider_symbol": "infy.in"},
+        )
+        assert map_resp.status_code == 201
+
+        res_resp = client.get(
+            "/api/v1/instruments/provider-mappings/resolve"
+            "?provider=stooq_eod&provider_symbol=infy.in"
+        )
+        assert res_resp.status_code == 200
+        assert res_resp.json()["data"]["instrument"]["symbol"] == "INFY"
+
+        # 3. Calendar overrides endpoint (Diwali Muhurat sample)
+        ov_resp = client.get("/api/v1/calendars/NSE_CASH/overrides")
+        assert ov_resp.status_code == 200
+        assert any(o["override_type"] == "SPECIAL_SESSION" for o in ov_resp.json()["data"])
+
+        # 4. Ingest NSE Bhavcopy CSV + trigger bar conflict detection
+        bhav_csv = (
+            "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+            "INFY,EQ,1800,1820,1790,1800,5000,08-JAN-2026\n"
+            "INFY,EQ,1800,1810,1780,1800,5100,09-JAN-2026\n"
+            "INFY,EQ,900,915,890,900,10200,12-JAN-2026\n"
+        )
+        ing_resp = client.post(
+            "/api/v1/market-data/ingest",
+            json={"instrument_id": inst_id, "provider": "nse_bhavcopy_csv", "csv_text": bhav_csv},
+        )
+        assert ing_resp.status_code == 200
+        assert ing_resp.json()["data"]["bars_inserted"] == 3
+        assert ing_resp.json()["data"]["raw_payload_checksum_sha256"]
+
+        conflict_csv = (
+            "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+            "INFY,EQ,1800,1850,1790,1844,5000,08-JAN-2026\n"
+        )
+        ing_conflict = client.post(
+            "/api/v1/market-data/ingest",
+            json={
+                "instrument_id": inst_id,
+                "provider": "nse_bhavcopy_csv",
+                "csv_text": conflict_csv,
+            },
+        )
+        assert ing_conflict.status_code == 200
+        assert ing_conflict.json()["data"]["bars_conflicted"] == 1
+
+        # 5. Corporate action reconcile + record SPLIT + adjusted-bars view
+        rec_resp = client.post(
+            f"/api/v1/market-data/corporate-actions/reconcile?instrument_id={inst_id}&timeframe=1d"
+        )
+        assert rec_resp.status_code == 200
+        assert any(
+            d["discrepancy_type"] == "MISSING_CORPORATE_ACTION" for d in rec_resp.json()["data"]
+        )
+
+        ca_resp = client.post(
+            "/api/v1/market-data/corporate-actions",
+            json={
+                "instrument_id": inst_id,
+                "action_type": "SPLIT",
+                "ex_date": "2026-01-12",
+                "ratio": "2",
+                "cash_amount": "0",
+                "note": "2:1 split",
+            },
+        )
+        assert ca_resp.status_code == 201
+        assert ca_resp.json()["data"]["verification_status"] == "UNVERIFIED_MANUAL"
+
+        adj_resp = client.get(
+            f"/api/v1/market-data/adjusted-bars?instrument_id={inst_id}&timeframe=1d"
+        )
+        assert adj_resp.status_code == 200
+        bars_adj = adj_resp.json()["data"]["bars"]
+        assert Decimal(bars_adj[0]["raw_close"]) == Decimal("1800")
+        assert Decimal(bars_adj[0]["adjusted_close"]) == Decimal("900")
+
+        # 6. Snapshot, runs, events, dashboard
+        snap_resp = client.post(
+            f"/api/v1/market-data/quality/snapshot?instrument_id={inst_id}&timeframe=1d"
+        )
+        assert snap_resp.status_code == 200
+        assert snap_resp.json()["data"]["conflicted_event_count"] == 1
+
+        dash_resp = client.get("/api/v1/market-data/dashboard?timeframe=1d")
+        assert dash_resp.status_code == 200
+        assert dash_resp.json()["data"]["instrument_count"] == 1
+        assert len(dash_resp.json()["data"]["recent_runs"]) >= 2
+        assert len(dash_resp.json()["data"]["recent_quality_events"]) >= 2
+
+        # 7. Lifecycle update (SUSPENDED) updates instrument cleanly
+        lc_resp = client.post(
+            f"/api/v1/instruments/{inst_id}/lifecycle",
+            json={"lifecycle_status": "SUSPENDED", "reason": "Trading halt test"},
+        )
+        assert lc_resp.status_code == 200
+        assert lc_resp.json()["data"]["lifecycle_status"] == "SUSPENDED"
+        assert lc_resp.json()["data"]["is_active"] is False
+
+    _run_with_client(tmp_path, _verify)

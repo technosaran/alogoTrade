@@ -138,6 +138,12 @@ class InstrumentSpec:
     is_active: bool = True
     base_currency: str | None = None
     quote_currency: str | None = None
+    lifecycle_status: str = "ACTIVE"
+    underlying_symbol: str | None = None
+    expiry_date: date | None = None
+    strike_price: Decimal | None = None
+    option_type: str | None = None
+    delisted_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

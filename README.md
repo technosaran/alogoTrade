@@ -1,6 +1,6 @@
 # Personal Quantitative Algorithmic Trading System
 
-**Phase 0–6: Foundation, Core Engine, Strategy Research, Paper Trading Operations, Operational Readiness, Quantitative Optimization & Promotion Governance** — Local-first, zero-cost, modular algorithmic trading platform targeting Indian (NSE/BSE) and global financial markets.
+**Phase 0–8: Foundation, Core Engine, Strategy Research, Paper Trading Operations, Operational Readiness, Quantitative Optimization, Promotion Governance & Market Data Infrastructure** — Local-first, zero-cost, modular algorithmic trading platform targeting Indian (NSE/BSE) and global financial markets.
 
 > **Safety Notice:** Live broker connectivity and real-money execution remain **strictly disabled** (`LIVE_TRADING_ENABLED=false`). Paper execution is isolated from both live trading and historical backtesting, operating deterministically on persisted OHLCV market data.
 
@@ -8,11 +8,11 @@
 
 ```text
 personal-quant-trading-system/
-├── apps/web/                 # Next.js + TypeScript + Tailwind UI (/, /research, /paper, /governance)
+├── apps/web/                 # Next.js + TypeScript + Tailwind UI (/, /research, /market-data, /paper, /governance)
 ├── backend/
-│   ├── api/v1/               # FastAPI versioned endpoints (orders, paper-trading, research, governance)
+│   ├── api/v1/               # FastAPI versioned endpoints (orders, paper-trading, research, market-data, governance)
 │   ├── core/                 # Settings validation, Decimal money, domain models, Protocol ports
-│   ├── storage/              # SQLAlchemy 2.x models, UTC sessions, Alembic migrations (0001–0016)
+│   ├── storage/              # SQLAlchemy 2.x models, UTC sessions, Alembic migrations (0001–0018)
 │   ├── monitoring/           # Structured JSON logging with redaction, audit log, health/readiness
 │   ├── market_data/          # Offline CSV + Stooq adapters, versioned historical datasets, calendars
 │   ├── research/             # Zero-lookahead indicators, walk-forward, optimizer, robustness, portfolio
@@ -37,11 +37,11 @@ See [Local Development Guide](docs/operations/local-development.md) for full Pyt
 - `GET /api/v1/health` & `GET /api/v1/ready` — Liveness & PostgreSQL readiness checks
 - `POST /api/v1/orders`, `POST /api/v1/orders/{id}/cancel`, `POST /api/v1/orders/{id}/expire` — Idempotent Paper OMS
 - `POST /api/v1/paper-trading/sessions` (+ `/start`, `/pause`, `/resume`, `/stop`, `/process-bar`, `/process-pending`) & `GET /api/v1/paper-trading/accounts/{id}/operations-report` — Persistent Paper Trading Sessions, Equity/Drawdown Monitoring & Phase 6 Operational Reports
-- `GET /api/v1/market-data/quality`, `POST /api/v1/market-data/ingest` — Market Data Ingestion & Gap/Delay/Staleness Diagnostics
+- `GET /api/v1/market-data/providers`, `GET /api/v1/market-data/dashboard`, `POST /api/v1/market-data/ingest`, `POST /api/v1/market-data/corporate-actions` — Phase 8 Providers, Quality Monitoring, Lineage, Calendars & Corporate Actions
 - `POST /api/v1/paper-trading/reconciliation/{account_id}` (+ `/recover`) — Accounting & Execution Recovery
-- `POST /api/v1/research/walk-forward`, `/optimize`, `/robustness/*`, `/portfolio-analysis`, `/execution-analysis`, `/compare-multi` — Phase 5 Quant Research & Optimization
+- `POST /api/v1/research/walk-forward`, `/optimize`, `/robustness/*`, `/portfolio-analysis`, `/execution-analysis`, `/compare-multi` — Phase 5/7 Quant Research & Optimization
 - `POST /api/v1/governance/versions`, `/promotions/{id}/review`, `/deployments/{id}/activate` — Phase 5.5 Promotion Governance
-- Frontend UI: `/` (Foundation Status), `/research` (Backtesting, Datasets & Phase 5 Quant Lab), `/paper` (Paper Trading & Reconciliation Workspace), `/governance` (Strategy Promotion Governance)
+- Frontend UI: `/` (Foundation Status), `/research` (Backtesting, Datasets & Phase 5/7 Quant Lab), `/market-data` (Phase 8 Providers, Coverage, Calendars & Corporate Actions), `/paper` (Paper Trading & Reconciliation Workspace), `/governance` (Strategy Promotion Governance)
 
 ### Documentation
 - [System Overview](docs/architecture/system-overview.md)

@@ -49,3 +49,24 @@
 - **Gap Policies at Backtesting Boundary:** `BacktestingEngine` strictly rejects `REJECTED`, `PARTIAL_REJECTED`, and `INVALID_TIMESTAMPS` datasets unconditionally. Under default `gap_policy="REJECT_INCOMPLETE"`, `INCOMPLETE_GAPS` and `INSUFFICIENT_COVERAGE` are also blocked. Gaps/coverage warnings may run only when `gap_policy="ALLOW_GAPS_EXPLICIT"` is explicitly configured and recorded on the `BacktestRunModel`. Missing candles are **never** fabricated or interpolated.
 - **Row-Level Validation Report:** All duplicate timestamps, negative/zero OHLC prices, negative volumes, invalid `high`/`low` relationships, closed-session dates, coverage issues, and missing gaps are persisted in `validation_report` for auditability.
 
+## Phase 8 Institutional-Grade Market Data & Exchange Infrastructure
+
+### 1. Standardized Provider Architecture (`backend/market_data/providers/`)
+- **`MarketDataProviderContract` & `ProviderRegistry`:** Every registered zero-cost provider exposes `get_capabilities()` (regions, exchanges, asset classes, timeframes, delay classification, network/API-key requirements, licensing terms, and explicit limitations) and passive/active `check_health(probe_network=False)`.
+- **NSE Bhavcopy CSV Adapter (`nse_bhavcopy_csv`):** Supports offline ingestion of classic (`SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP`) and modern UDiFF (`TckrSymb,SctySrs,OpnPric,HghPric,LwPric,ClsPric,TtlTradgVol,TradDt`) Equity Bhavcopy CSV files for `1d` bars (`Asia/Kolkata` -> UTC, `is_delayed=True`, `delay_minutes=1440`) without web scraping or CAPTCHA/bot-gate bypasses.
+- **Bounded Network & Upload Security:** CSV uploads and external Stooq HTTPS fetches enforce a strict 5 MB payload cap (`MAX_CSV_BYTES` / `MAX_EXTERNAL_BYTES`) and 100,000-row cap (`MAX_CSV_ROWS`). `StooqEodProvider` retries only transient failures with bounded exponential backoff, never retries schema/size validation errors, and uses HTTPS only. Metadata strings (`ingest_actor`, `source_symbol`) pass CSV formula-injection neutralization (`sanitize_csv_cell`).
+
+### 2. Lineage, Immutability & Conflict Auditing (`ohlcv_bars`, `ingestion_runs`, `data_quality_events`)
+- **Raw Payload Lineage:** Ingestion runs capture `instrument_id`, `timeframe`, `source_symbol`, `source_url`, `raw_payload_checksum_sha256`, `data_format`, `verification_status`, `ingest_actor`, and `bars_conflicted`. Persisted `ohlcv_bars` retain `source_symbol`, `raw_timestamp_str`, `adjustment_factor`, and `verification_status`.
+- **Conflict Detection Without Overwrite:** Re-ingesting identical OHLCV rows at an existing timestamp skips idempotently (`bars_skipped`). Re-ingesting differing OHLCV values at an existing timestamp **never overwrites** historical bars: `bars_conflicted` increments and an append-only `CONFLICT_BAR` entry is written to `data_quality_events`.
+- **Quality Snapshots & Multi-Instrument Dashboard:** `POST /api/v1/market-data/quality/snapshot` appends trendable `QUALITY_SNAPSHOT` records; `GET /api/v1/market-data/dashboard` aggregates coverage, delay badges, missing intervals, unexplained close discontinuities (`>= 25%`), and conflict counts across instruments (UI mounted at `/market-data`).
+
+### 3. Exchange Calendars & Statutory Overrides
+- Built-in sample calendars cover `NSE_CASH`, `BSE_CASH`, `NYSE_CASH`, `NASDAQ_CASH`, `LSE_CASH`, and `FX_24X5`.
+- `NSE_CASH` and `BSE_CASH` include 2026 baseline fixed-date holidays (`Republic Day`, `Independence Day`, `Mahatma Gandhi Jayanti`, `Christmas`) plus a `2026-11-08` Diwali Muhurat `SPECIAL_SESSION` (`18:00–19:00` local, explicitly tagged `SAMPLE_DEFAULT`). `SUPPORTED_VERIFICATION_METHODS` stays empty so self-declared `VERIFIED` calendars always fail closed.
+
+### 4. Instrument Master Lifecycle, Provider Mappings & Corporate Actions
+- **F&O, Lifecycle & Symbol History (`instruments`, `instrument_provider_mappings`, `instrument_symbol_history`):** Supports `underlying_symbol`, `expiry_date`, `strike_price`, `option_type` (`CE`/`PE`/`CALL`/`PUT`), lifecycle states (`ACTIVE`, `SUSPENDED`, `DELISTED`, `MERGED`, `RENAMED`), append-only rename/status audit history, and conflict-free provider symbol mapping (`GET /api/v1/instruments/provider-mappings/resolve`). Non-`ACTIVE` instruments are blocked at `PreTradeRiskValidator`.
+- **Canonical Corporate Actions (`instrument_corporate_actions`):** Tracks `SPLIT`, `BONUS`, `DIVIDEND`, `RIGHTS`, `SYMBOL_CHANGE`, `MERGER`, and `DELISTING` with duplicate/conflict prevention and `UNVERIFIED_MANUAL` / `USER_ATTESTED` provenance. Raw OHLCV bars stay untouched while `GET /api/v1/market-data/adjusted-bars` computes backward split/bonus/dividend-adjusted series dynamically and `POST /api/v1/market-data/corporate-actions/reconcile` detects unadjusted price discontinuities (`CA_PRICE_DISCONTINUITY`) and ratio mismatches.
+
+

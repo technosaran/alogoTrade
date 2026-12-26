@@ -2,7 +2,7 @@
 
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 import uuid
 
 from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer
@@ -38,6 +38,11 @@ class RegisterInstrumentRequest(BaseModel):
     segment: str = Field(default="CASH", max_length=32)
     base_currency: str | None = Field(default=None, min_length=3, max_length=3)
     quote_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    lifecycle_status: str = Field(default="ACTIVE", max_length=24)
+    underlying_symbol: str | None = Field(default=None, max_length=64)
+    expiry_date: date | None = None
+    strike_price: StrictDecimal | None = None
+    option_type: str | None = Field(default=None, max_length=8)
 
 
 class InstrumentResponse(BaseModel):
@@ -56,6 +61,12 @@ class InstrumentResponse(BaseModel):
     isin: str | None
     segment: str
     is_active: bool
+    lifecycle_status: str = "ACTIVE"
+    underlying_symbol: str | None = None
+    expiry_date: date | None = None
+    strike_price: StrictDecimal | None = None
+    option_type: str | None = None
+    delisted_at: datetime | None = None
     created_at: datetime
 
 
@@ -178,13 +189,16 @@ class CalendarImportResponse(BaseModel):
 
 class IngestMarketDataRequest(BaseModel):
     instrument_id: uuid.UUID
-    provider: Literal["csv", "stooq_eod"] = "csv"
+    provider: Literal["csv", "nse_bhavcopy_csv", "stooq_eod"] = "csv"
     timeframe: str = Field(default="1d", min_length=1, max_length=16)
-    csv_text: str | None = None
+    csv_text: str | None = Field(default=None, max_length=5_000_000)
     stooq_symbol: str | None = None
+    source_symbol: str | None = Field(default=None, max_length=128)
     start_date: date | None = None
     end_date: date | None = None
     is_adjusted: bool = False
+    is_delayed: bool | None = None
+    delay_minutes: int | None = Field(default=None, ge=0)
 
 
 class IngestionSummaryResponse(BaseModel):
@@ -192,9 +206,12 @@ class IngestionSummaryResponse(BaseModel):
     provider: str
     bars_inserted: int
     bars_skipped: int
+    bars_conflicted: int = 0
     is_delayed: bool
     delay_minutes: int
     license_note: str
+    raw_payload_checksum_sha256: str | None = None
+    data_quality_event_count: int = 0
 
 
 class OhlcvBarResponse(BaseModel):
@@ -208,10 +225,14 @@ class OhlcvBarResponse(BaseModel):
     close: StrictDecimal
     volume: StrictDecimal
     source: str
+    source_symbol: str | None = None
+    raw_timestamp_str: str | None = None
     is_delayed: bool
     delay_minutes: int
     license_note: str
     is_adjusted: bool
+    adjustment_factor: StrictDecimal = Decimal("1")
+    verification_status: str = "UNVERIFIED"
 
 
 class RiskPolicyResponse(BaseModel):
@@ -853,6 +874,7 @@ class MarketDataQualityResponse(BaseModel):
     symbol: str
     exchange: str
     timeframe: str
+    lifecycle_status: str = "ACTIVE"
     calendar_code: str
     calendar_verification_status: str
     calendar_coverage_start: date | None = None
@@ -868,6 +890,9 @@ class MarketDataQualityResponse(BaseModel):
     max_delay_minutes: int
     is_adjusted_any: bool
     missing_interval_count: int
+    outlier_gap_count: int = 0
+    conflicted_event_count: int = 0
+    ca_warnings: list[str] = Field(default_factory=list)
     execution_ready: bool
     execution_status: str
     execution_detail: str
@@ -1021,3 +1046,226 @@ class PaperOperationsReportResponse(BaseModel):
     risk_breaches: list[PaperRiskBreachResponse]
     data_quality_warnings: list[PaperDataQualityWarningResponse]
     latest_reconciliation: PaperLatestReconciliationSummaryResponse
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: Market Data Infrastructure, Providers, Mappings & Corporate Actions
+# ---------------------------------------------------------------------------
+
+
+class InstrumentLifecycleUpdateRequest(BaseModel):
+    lifecycle_status: Literal["ACTIVE", "SUSPENDED", "DELISTED", "MERGED", "RENAMED"]
+    reason: str = Field(min_length=2, max_length=256)
+    source: str = Field(default="manual-operator", min_length=2, max_length=128)
+    effective_date: date | None = None
+
+
+class InstrumentRenameRequest(BaseModel):
+    new_symbol: str = Field(min_length=1, max_length=64)
+    effective_date: date
+    reason: str = Field(min_length=2, max_length=256)
+    source: str = Field(default="manual-operator", min_length=2, max_length=128)
+
+
+class InstrumentSymbolHistoryResponse(BaseModel):
+    id: uuid.UUID
+    instrument_id: uuid.UUID
+    exchange: str
+    old_symbol: str
+    new_symbol: str
+    effective_date: date
+    change_reason: str
+    source: str
+    recorded_at: datetime
+
+
+class InstrumentProviderMappingRequest(BaseModel):
+    provider: str = Field(min_length=2, max_length=64)
+    provider_symbol: str = Field(min_length=1, max_length=128)
+    provider_exchange: str | None = Field(default=None, max_length=64)
+    effective_from: date | None = None
+    effective_to: date | None = None
+    is_primary: bool = True
+    notes: str = Field(default="", max_length=255)
+
+
+class InstrumentProviderMappingResponse(BaseModel):
+    id: uuid.UUID
+    instrument_id: uuid.UUID
+    provider: str
+    provider_symbol: str
+    provider_exchange: str | None
+    effective_from: date
+    effective_to: date | None
+    is_active: bool
+    is_primary: bool
+    notes: str
+    created_at: datetime
+
+
+class CalendarOverrideResponse(BaseModel):
+    id: uuid.UUID
+    calendar_code: str
+    session_date: date
+    name: str
+    override_type: str
+    is_closed: bool
+    open_local: time | None
+    close_local: time | None
+    version: str
+    created_at: datetime
+
+
+class ProviderCapabilitiesResponse(BaseModel):
+    provider_name: str
+    display_name: str
+    provider_type: str
+    supported_regions: list[str]
+    supported_exchanges: list[str]
+    supported_asset_classes: list[str]
+    supported_timeframes: list[str]
+    supported_formats: list[str]
+    is_delayed: bool
+    default_delay_minutes: int
+    requires_network: bool
+    requires_api_key: bool
+    license_summary: str
+    limitations: list[str]
+
+
+class ProviderHealthResponse(BaseModel):
+    provider_name: str
+    status: str
+    is_available: bool
+    checked_at: datetime
+    latency_ms: int | None
+    message: str
+    details: dict[str, Any]
+
+
+class IngestionRunResponse(BaseModel):
+    id: uuid.UUID
+    provider: str
+    status: str
+    instrument_id: uuid.UUID | None
+    timeframe: str | None
+    source_symbol: str | None
+    source_url: str | None
+    raw_payload_checksum_sha256: str | None
+    data_format: str
+    verification_status: str
+    ingest_actor: str | None
+    is_delayed: bool
+    delay_minutes: int
+    license_note: str
+    bars_inserted: int
+    bars_skipped: int
+    bars_conflicted: int
+    error_detail: str | None
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class DataQualityEventResponse(BaseModel):
+    id: uuid.UUID
+    instrument_id: uuid.UUID
+    timeframe: str
+    provider: str
+    ingestion_run_id: uuid.UUID | None
+    event_type: str
+    severity: str
+    bar_timestamp: datetime | None
+    summary: str
+    details_json: dict[str, Any]
+    recorded_at: datetime
+
+
+class MarketDataDashboardResponse(BaseModel):
+    timeframe: str
+    instrument_count: int
+    instruments: list[MarketDataQualityResponse]
+    providers: list[ProviderCapabilitiesResponse]
+    recent_runs: list[IngestionRunResponse]
+    recent_quality_events: list[DataQualityEventResponse]
+
+
+class CorporateActionCreateRequest(BaseModel):
+    instrument_id: uuid.UUID
+    action_type: Literal[
+        "SPLIT", "BONUS", "DIVIDEND", "RIGHTS", "SYMBOL_CHANGE", "MERGER", "DELISTING"
+    ]
+    ex_date: date
+    ratio: StrictDecimal = Decimal("1")
+    cash_amount: StrictDecimal = Decimal("0")
+    record_date: date | None = None
+    effective_date: date | None = None
+    new_symbol: str | None = Field(default=None, max_length=64)
+    target_instrument_id: uuid.UUID | None = None
+    source: str = Field(default="manual_operator", min_length=2, max_length=128)
+    source_url: str | None = Field(default=None, max_length=512)
+    source_document_checksum: str | None = Field(default=None, max_length=64)
+    verification_status: Literal["UNVERIFIED_MANUAL", "USER_ATTESTED"] = "UNVERIFIED_MANUAL"
+    is_manual_override: bool = True
+    note: str = Field(default="", max_length=500)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    apply_instrument_lifecycle: bool = False
+
+
+class CorporateActionAttestRequest(BaseModel):
+    verification_status: Literal["UNVERIFIED_MANUAL", "USER_ATTESTED"]
+    note: str | None = Field(default=None, max_length=500)
+    source_document_checksum: str | None = Field(default=None, max_length=64)
+
+
+class CorporateActionResponse(BaseModel):
+    id: uuid.UUID
+    instrument_id: uuid.UUID
+    action_type: str
+    ex_date: date
+    record_date: date | None
+    effective_date: date | None
+    ratio: StrictDecimal
+    cash_amount: StrictDecimal
+    new_symbol: str | None
+    target_instrument_id: uuid.UUID | None
+    source: str
+    source_url: str | None
+    source_document_checksum: str | None
+    verification_status: str
+    is_manual_override: bool
+    note: str
+    idempotency_key: str
+    created_at: datetime
+
+
+class AdjustedBarPointResponse(BaseModel):
+    bar_timestamp: datetime
+    local_date: date
+    raw_open: StrictDecimal
+    raw_high: StrictDecimal
+    raw_low: StrictDecimal
+    raw_close: StrictDecimal
+    raw_volume: StrictDecimal
+    adjusted_open: StrictDecimal
+    adjusted_high: StrictDecimal
+    adjusted_low: StrictDecimal
+    adjusted_close: StrictDecimal
+    adjusted_volume: StrictDecimal
+    adjustment_factor: StrictDecimal
+
+
+class AdjustedSeriesResponse(BaseModel):
+    instrument_id: uuid.UUID
+    timeframe: str
+    include_dividends: bool
+    applied_actions: list[CorporateActionResponse]
+    bars: list[AdjustedBarPointResponse]
+
+
+class CorporateActionDiscrepancyResponse(BaseModel):
+    discrepancy_type: str
+    severity: str
+    bar_timestamp: datetime | None
+    local_date: date
+    summary: str
+    details: dict[str, Any]

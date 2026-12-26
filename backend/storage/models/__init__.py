@@ -12,8 +12,17 @@ from backend.storage.models.governance import (
     StrategyVersionModel,
     ValidationRunModel,
 )
-from backend.storage.models.instruments import InstrumentModel
-from backend.storage.models.market_data import IngestionRunModel, OhlcvBarModel
+from backend.storage.models.instruments import (
+    InstrumentModel,
+    InstrumentProviderMappingModel,
+    InstrumentSymbolHistoryModel,
+)
+from backend.storage.models.market_data import (
+    DataQualityEventModel,
+    IngestionRunModel,
+    InstrumentCorporateActionModel,
+    OhlcvBarModel,
+)
 from backend.storage.models.orders_and_audit import (
     AuditEventModel,
     FeeScheduleModel,
@@ -61,12 +70,16 @@ __all__ = [
     "BacktestTradeModel",
     "CalendarOverrideModel",
     "CalendarVerificationHistoryModel",
+    "DataQualityEventModel",
     "ExecutionReconciliationRunModel",
     "FeeScheduleModel",
     "HistoricalDatasetBarModel",
     "HistoricalDatasetModel",
     "IngestionRunModel",
+    "InstrumentCorporateActionModel",
     "InstrumentModel",
+    "InstrumentProviderMappingModel",
+    "InstrumentSymbolHistoryModel",
     "JournalEntryModel",
     "LedgerPostingModel",
     "OhlcvBarModel",
