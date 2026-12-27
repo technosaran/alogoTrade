@@ -65,6 +65,8 @@ class InstrumentModel(Base):
     timezone: Mapped[str] = mapped_column(String(64), nullable=False)
     isin: Mapped[str | None] = mapped_column(String(32), nullable=True)
     segment: Mapped[str] = mapped_column(String(32), nullable=False, default="CASH")
+    sector: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    industry: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
     lifecycle_status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
     underlying_symbol: Mapped[str | None] = mapped_column(String(64), nullable=True)

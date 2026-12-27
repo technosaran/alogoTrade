@@ -8,6 +8,7 @@ from fastapi import APIRouter, Query, status
 
 from backend.api.deps import AppSettings, DbSession, RequestId
 from backend.api.v1.schemas import (
+    InstrumentClassificationUpdateRequest,
     InstrumentLifecycleUpdateRequest,
     InstrumentProviderMappingRequest,
     InstrumentProviderMappingResponse,
@@ -51,6 +52,8 @@ def register_instrument(
         timezone=body.timezone,
         isin=body.isin,
         segment=body.segment,
+        sector=body.sector,
+        industry=body.industry,
         base_currency=body.base_currency,
         quote_currency=body.quote_currency,
         lifecycle_status=body.lifecycle_status,
@@ -362,6 +365,40 @@ def create_instrument_provider_mapping(
     )
     return build_success_response(
         data=InstrumentProviderMappingResponse.model_validate(mapping, from_attributes=True),
+        request_id=request_id,
+        version=settings.APP_VERSION,
+    )
+
+
+@router.patch(
+    "/{instrument_id}/classification",
+    response_model=ApiResponse[InstrumentResponse],
+)
+def update_instrument_classification(
+    instrument_id: uuid.UUID,
+    body: InstrumentClassificationUpdateRequest,
+    session: DbSession,
+    settings: AppSettings,
+    request_id: RequestId,
+) -> ApiResponse[InstrumentResponse]:
+    """Set explicit sector/industry metadata for portfolio risk attribution."""
+    inst = InstrumentService().update_sector_classification(
+        session,
+        instrument_id,
+        sector=body.sector,
+        industry=body.industry,
+    )
+    AuditService().record(
+        session,
+        request_id=request_id,
+        event_type="INSTRUMENT_CLASSIFICATION_UPDATED",
+        entity_type="instrument",
+        entity_id=str(inst.id),
+        actor=body.source,
+        payload={"sector": inst.sector, "industry": inst.industry},
+    )
+    return build_success_response(
+        data=InstrumentResponse.model_validate(inst, from_attributes=True),
         request_id=request_id,
         version=settings.APP_VERSION,
     )

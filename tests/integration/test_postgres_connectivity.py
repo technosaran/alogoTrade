@@ -59,6 +59,16 @@ def test_alembic_offline_sql_generation() -> None:
     assert not oversized, f"Alembic revision IDs exceed varchar(32): {oversized}"
     command.upgrade(
         alembic_cfg,
+        "0020_phase8_rights_accounting:0021_phase9_portfolio_risk",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0021_phase9_portfolio_risk:0020_phase8_rights_accounting",
+        sql=True,
+    )
+    command.upgrade(
+        alembic_cfg,
         "0019_phase8_ca_remediation:0020_phase8_rights_accounting",
         sql=True,
     )
@@ -2906,7 +2916,7 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                 ver = str(
                     adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
                 )
-                assert ver == "0020_phase8_rights_accounting"
+                assert ver == "0021_phase9_portfolio_risk"
                 adm.execute(
                     text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
                 )
@@ -3215,6 +3225,281 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
             # Downgrading past 0020 while immutable RIGHTS rows exist must fail closed
             with pytest.raises(IntegrityError):
                 command.downgrade(alembic_cfg, "0019_phase8_ca_remediation")
+        finally:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm_clean
+            ):
+                adm_clean.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                try:
+                    adm_clean.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON TABLES FROM %I', r); "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON SEQUENCES FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA public FROM %I', "
+                            "r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA "
+                            "governance_internal FROM %I', r); "
+                            "  EXECUTE format('DROP ROLE %I', r); "
+                            "END IF; END $$;"
+                        )
+                    )
+                finally:
+                    adm_clean.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+            admin_mgr.dispose()
+
+
+def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
+    """Verify Phase 9 migration 0021, analytics, limits, scenarios, & immutable ACLs on PG16."""
+    explicit_test_url = resolve_safe_test_database_url()
+    if explicit_test_url is None:
+        if os.environ.get("REQUIRE_POSTGRES_TESTS") == "1":
+            pytest.fail("TEST_DATABASE_URL is not configured but REQUIRE_POSTGRES_TESTS=1")
+        pytest.skip("Set explicit TEST_DATABASE_URL to run PostgreSQL Phase 9 risk tests.")
+
+    from urllib.parse import urlsplit, urlunsplit
+
+    from pydantic import SecretStr
+
+    from backend.core.domain import ExecutionEnvironment, FeeBreakdown
+    from backend.risk.integrations import PortfolioRiskIntegrationService
+    from backend.risk.limits import PortfolioRiskLimitService
+    from backend.risk.scenarios import StressScenarioService
+    from backend.storage.database import check_database_privileges
+    from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+
+    alembic_cfg = Config("alembic.ini")
+    with isolated_test_database(explicit_test_url) as iso_db:
+        safe_url = iso_db.url
+        alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
+        command.upgrade(alembic_cfg, "head")
+
+        admin_settings = Settings(_env_file=None, DATABASE_URL=safe_url, TRADING_MODE="paper")
+        admin_mgr = DatabaseManager(admin_settings)
+        with admin_mgr.get_session_factory()() as seed_sess:
+            MarketCalendarService().seed_defaults(seed_sess)
+            FeeScheduleService().seed_defaults(seed_sess)
+            seed_sess.commit()
+
+        lp_role = f"pqts_p9_{uuid.uuid4().hex[:10]}"
+        lp_pwd = f"Lp!{uuid.uuid4().hex}"
+        try:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm
+            ):
+                ver = str(
+                    adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
+                )
+                assert ver == "0021_phase9_portfolio_risk"
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_pwd', :p, false)"), {"p": lp_pwd}
+                )
+                try:
+                    adm.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "p text := current_setting('alogotrade.lp_pwd'); "
+                            "BEGIN EXECUTE format("
+                            "'CREATE ROLE %I WITH LOGIN PASSWORD %L "
+                            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT "
+                            "NOREPLICATION NOBYPASSRLS', r, p); END $$;"
+                        )
+                    )
+                finally:
+                    adm.execute(text("SELECT set_config('alogotrade.lp_pwd', '', false)"))
+                    adm.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+                adm.execute(
+                    text("SELECT public.grant_quant_runtime_privileges(:r)"), {"r": lp_role}
+                )
+
+            parsed = urlsplit(safe_url)
+            host_part = parsed.hostname or "127.0.0.1"
+            port_part = f":{parsed.port}" if parsed.port else ""
+            lp_url = urlunsplit(
+                (
+                    parsed.scheme,
+                    f"{lp_role}:{lp_pwd}@{host_part}{port_part}",
+                    parsed.path,
+                    parsed.query,
+                    "",
+                )
+            )
+            lp_settings = admin_settings.model_copy(update={"DATABASE_URL": SecretStr(lp_url)})
+            lp_priv = check_database_privileges(lp_settings)
+            assert lp_priv is not None and lp_priv.least_privilege_compliant is True
+            lp_mgr = DatabaseManager(lp_settings)
+            try:
+                with lp_mgr.get_session_factory()() as sess:
+                    inst_svc = InstrumentService()
+                    inst = inst_svc.register_instrument(
+                        sess,
+                        symbol="PG9TCS",
+                        exchange="NSE",
+                        region=MarketRegion.INDIA,
+                        asset_class=AssetClass.EQUITY,
+                        currency="INR",
+                        tick_size=Decimal("0.05"),
+                        lot_size=Decimal("1"),
+                        calendar_code="NSE_CASH",
+                        sector="IT",
+                    )
+                    ing_svc = MarketDataIngestionService(inst_svc)
+                    lines = ["timestamp,open,high,low,close,volume"]
+                    start_dt = datetime(2026, 1, 2, 10, 0, tzinfo=UTC)
+                    for i in range(25):
+                        px = 100.0 + i * 2.0 - (i % 3) * 3.0
+                        dt = start_dt + timedelta(days=i)
+                        lines.append(f"{dt.isoformat()},{px},{px + 2},{px - 2},{px},10000")
+                    batch = CsvMarketDataProvider().parse_csv_text(
+                        "\n".join(lines), inst_svc.to_spec(inst), timeframe="1d"
+                    )
+                    ing_svc.ingest_batch(sess, inst.id, batch, ingest_actor="pg9")
+
+                    ledger = PortfolioAccountingService(ing_svc)
+                    acct = ledger.create_account(
+                        sess,
+                        name="pg9-risk-acct",
+                        base_currency="INR",
+                        initial_cash=Decimal("10000"),
+                        environment=ExecutionEnvironment.PAPER,
+                        created_at=start_dt,
+                    )
+                    ord_id, fill_id = uuid.uuid4(), uuid.uuid4()
+                    sess.add(
+                        OrderModel(
+                            id=ord_id,
+                            account_id=acct.id,
+                            instrument_id=inst.id,
+                            idempotency_key=f"ord-{ord_id}",
+                            client_order_id=f"cli-{ord_id}",
+                            request_hash="a" * 64,
+                            environment="PAPER",
+                            strategy_id="pg9_strat",
+                            side="BUY",
+                            order_type="MARKET",
+                            time_in_force="DAY",
+                            quantity=Decimal("50"),
+                            filled_quantity=Decimal("50"),
+                            status="FILLED",
+                            fee_schedule_code="ZERO_FEE",
+                            reserved_cash_amount=Decimal("0"),
+                            created_at=start_dt,
+                            updated_at=start_dt,
+                        )
+                    )
+                    sess.flush()
+                    sess.add(
+                        OrderFillModel(
+                            id=fill_id,
+                            order_id=ord_id,
+                            external_fill_id=f"ext-{fill_id}",
+                            fill_quantity=Decimal("50"),
+                            fill_price=Decimal("100"),
+                            reference_price=Decimal("100"),
+                            fee_schedule_code="ZERO_FEE",
+                            fees_are_estimate=False,
+                            net_cash_delta=Decimal("-5000"),
+                            filled_at=start_dt,
+                        )
+                    )
+                    sess.flush()
+                    ledger.apply_fill_settlement(
+                        sess,
+                        account_id=acct.id,
+                        instrument=inst,
+                        order_id=ord_id,
+                        fill_id=fill_id,
+                        side=OrderSide.BUY,
+                        fill_quantity=Decimal("50"),
+                        fill_price=Decimal("100"),
+                        fees=FeeBreakdown(
+                            Decimal("0"),
+                            Decimal("0"),
+                            Decimal("0"),
+                            Decimal("0"),
+                            Decimal("0"),
+                            False,
+                            "ZERO_FEE",
+                        ),
+                        order_reserved_remaining=Decimal("0"),
+                        occurred_at=start_dt,
+                    )
+
+                    eval_ts = start_dt + timedelta(days=24, hours=1)
+                    lim_svc = PortfolioRiskLimitService(settings=lp_settings)
+                    lim_svc.update_limits(
+                        sess,
+                        acct.id,
+                        max_single_instrument_pct=Decimal("0.40"),
+                        warn_single_instrument_pct=Decimal("0.30"),
+                        max_sector_pct=Decimal("0.50"),
+                        warn_sector_pct=Decimal("0.40"),
+                        max_portfolio_drawdown_pct=Decimal("0.20"),
+                        warn_portfolio_drawdown_pct=Decimal("0.15"),
+                        max_gross_exposure_pct=Decimal("1.00"),
+                        warn_gross_exposure_pct=Decimal("0.90"),
+                        min_cash_reserve_pct=Decimal("0.05"),
+                        warn_cash_reserve_pct=Decimal("0.10"),
+                        max_correlated_exposure_pct=Decimal("0.50"),
+                        warn_correlated_exposure_pct=Decimal("0.40"),
+                        max_portfolio_volatility_pct=Decimal("0.45"),
+                        warn_portfolio_volatility_pct=Decimal("0.35"),
+                        correlation_threshold=Decimal("0.70"),
+                        lookback_days=60,
+                        confidence_level=Decimal("0.95"),
+                        updated_by=lp_role,
+                    )
+                    snap = lim_svc.capture_risk_snapshot(sess, acct.id, as_of_utc=eval_ts)
+                    assert snap["overall_risk_status"] == "BREACH"
+                    scen = StressScenarioService(settings=lp_settings).run_hypothetical_scenario(
+                        sess,
+                        acct.id,
+                        scenario_name="PG9 Shock",
+                        as_of_utc=eval_ts,
+                        market_shock_pct=Decimal("-10"),
+                    )
+                    assert scen["is_simulation"] is True
+                    ov = PortfolioRiskIntegrationService(
+                        settings=lp_settings
+                    ).build_integrated_overview(sess, acct.id, as_of_utc=eval_ts)
+                    ov_rm = ov["risk_metrics"]
+                    assert isinstance(ov_rm, dict)
+                    assert ov_rm["observations_count"] == 24
+                    sess.commit()
+
+                # Append-only Phase 9 tables must block UPDATE/DELETE/TRUNCATE for quant_app
+                with lp_mgr.get_engine().connect() as lp_conn:
+                    for blocked in (
+                        "UPDATE portfolio_risk_breaches SET status = 'WARNING'",
+                        "DELETE FROM portfolio_risk_breaches",
+                        "TRUNCATE TABLE portfolio_risk_breaches",
+                        "UPDATE portfolio_risk_snapshots SET overall_risk_status = 'OK'",
+                        "DELETE FROM portfolio_risk_snapshots",
+                        "UPDATE stress_scenario_runs SET scenario_name = 'tamper'",
+                        "DELETE FROM stress_scenario_runs",
+                    ):
+                        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                            lp_conn.execute(text(blocked))
+                            lp_conn.commit()
+                        lp_conn.rollback()
+            finally:
+                lp_mgr.dispose()
         finally:
             with (
                 admin_mgr.get_engine()

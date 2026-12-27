@@ -36,6 +36,8 @@ class RegisterInstrumentRequest(BaseModel):
     timezone: str | None = None
     isin: str | None = Field(default=None, max_length=32)
     segment: str = Field(default="CASH", max_length=32)
+    sector: str | None = Field(default=None, max_length=64)
+    industry: str | None = Field(default=None, max_length=64)
     base_currency: str | None = Field(default=None, min_length=3, max_length=3)
     quote_currency: str | None = Field(default=None, min_length=3, max_length=3)
     lifecycle_status: str = Field(default="ACTIVE", max_length=24)
@@ -60,6 +62,8 @@ class InstrumentResponse(BaseModel):
     timezone: str
     isin: str | None
     segment: str
+    sector: str | None = None
+    industry: str | None = None
     is_active: bool
     lifecycle_status: str = "ACTIVE"
     underlying_symbol: str | None = None
@@ -68,6 +72,12 @@ class InstrumentResponse(BaseModel):
     option_type: str | None = None
     delisted_at: datetime | None = None
     created_at: datetime
+
+
+class InstrumentClassificationUpdateRequest(BaseModel):
+    sector: str | None = Field(default=None, max_length=64)
+    industry: str | None = Field(default=None, max_length=64)
+    source: str = Field(default="manual-operator", min_length=2, max_length=128)
 
 
 class CalendarSummaryResponse(BaseModel):

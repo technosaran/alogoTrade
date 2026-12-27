@@ -53,6 +53,12 @@ from backend.storage.models.portfolio import (
     PortfolioCorporateActionModel,
     PositionModel,
 )
+from backend.storage.models.portfolio_risk import (
+    PortfolioRiskBreachModel,
+    PortfolioRiskLimitModel,
+    PortfolioRiskSnapshotModel,
+    StressScenarioRunModel,
+)
 from backend.storage.models.research import (
     BacktestEquityPointModel,
     BacktestOrderModel,
@@ -93,6 +99,9 @@ __all__ = [
     "PortfolioAccountModel",
     "PortfolioCorporateActionModel",
     "PortfolioResearchRunModel",
+    "PortfolioRiskBreachModel",
+    "PortfolioRiskLimitModel",
+    "PortfolioRiskSnapshotModel",
     "PositionModel",
     "PromotionAuditEventModel",
     "ResearchExperimentModel",
@@ -103,6 +112,7 @@ __all__ = [
     "StrategyEvaluationReportModel",
     "StrategyPromotionModel",
     "StrategyVersionModel",
+    "StressScenarioRunModel",
     "TradingCalendarModel",
     "ValidationRunModel",
     "WalkForwardWindowModel",

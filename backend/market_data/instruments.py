@@ -46,6 +46,8 @@ class InstrumentService:
         timezone: str | None = None,
         isin: str | None = None,
         segment: str = "CASH",
+        sector: str | None = None,
+        industry: str | None = None,
         base_currency: str | None = None,
         quote_currency: str | None = None,
         lifecycle_status: str = "ACTIVE",
@@ -149,6 +151,8 @@ class InstrumentService:
             timezone=resolved_tz,
             isin=isin.strip().upper() if isin else None,
             segment=segment.strip().upper() or "CASH",
+            sector=sector.strip().upper() if sector and sector.strip() else None,
+            industry=industry.strip().upper() if industry and industry.strip() else None,
             is_active=is_active,
             lifecycle_status=clean_lifecycle,
             underlying_symbol=underlying_symbol.strip().upper() if underlying_symbol else None,
@@ -527,6 +531,21 @@ class InstrumentService:
             mapping.effective_to = effective_to
         session.flush()
         return mapping
+
+    def update_sector_classification(
+        self,
+        session: Session,
+        instrument_id: uuid.UUID,
+        *,
+        sector: str | None = None,
+        industry: str | None = None,
+    ) -> InstrumentModel:
+        """Explicitly set or clear instrument sector and industry metadata."""
+        inst = self.get_instrument(session, instrument_id)
+        inst.sector = sector.strip().upper() if sector and sector.strip() else None
+        inst.industry = industry.strip().upper() if industry and industry.strip() else None
+        session.flush()
+        return inst
 
     @staticmethod
     def to_spec(model: InstrumentModel) -> InstrumentSpec:

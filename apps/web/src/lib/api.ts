@@ -46,6 +46,9 @@ export interface InstrumentItem {
   tick_size: string;
   lot_size: string;
   calendar_code: string;
+  segment?: string;
+  sector?: string | null;
+  industry?: string | null;
   is_active: boolean;
 }
 

@@ -197,6 +197,7 @@ class PortfolioAccountingService:
         initial_cash: Decimal,
         reporting_timezone: str = "UTC",
         environment: ExecutionEnvironment = ExecutionEnvironment.PAPER,
+        created_at: datetime | None = None,
     ) -> PortfolioAccountModel:
         """Create a paper trading account and post balanced initial capital journal entry."""
         if environment == ExecutionEnvironment.LIVE:
@@ -218,7 +219,12 @@ class PortfolioAccountingService:
         if existing is not None:
             raise ConflictError(f"Portfolio account '{clean_name}' already exists.")
 
-        now = datetime.now(UTC)
+        if created_at is None:
+            now = datetime.now(UTC)
+        elif created_at.tzinfo is None:
+            now = created_at.replace(tzinfo=UTC)
+        else:
+            now = created_at.astimezone(UTC)
         account = PortfolioAccountModel(
             name=clean_name,
             environment=environment.value,
