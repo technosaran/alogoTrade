@@ -3580,7 +3580,9 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                     ov_mid_rm = ov_mid["risk_metrics"]
                     assert isinstance(ov_mid_rm, dict)
                     assert ov_mid_rm["observations_count"] == 24
-                    ov_mid_curve = ov_mid["daily_equity_curve"]
+                    ov_mid_intel = ov_mid["intelligence"]
+                    assert isinstance(ov_mid_intel, dict)
+                    ov_mid_curve = ov_mid_intel["daily_equity_curve"]
                     assert isinstance(ov_mid_curve, list)
                     assert ov_mid_curve[-1]["status"] == "INCOMPLETE_SESSION"
 
@@ -4104,9 +4106,12 @@ def test_postgres_live_phase11_portfolio_lifecycle_and_acls() -> None:
                     assert int(oms_orders[0][0]) == 2  # 1 strict RISK_REJECTED + 1 FILLED
 
                     # 11 & 12. Exposure, attribution & reconciliation
-                    exp = lc_svc.get_exposure_overview(sess, acct.id, as_of_utc=now_utc)
+                    after_fill_ts = datetime.now(UTC)
+                    exp = lc_svc.get_exposure_overview(sess, acct.id, as_of_utc=after_fill_ts)
                     assert Decimal(str(exp["gross_exposure_pct"])) > Decimal("0")
-                    attr = orch.compute_portfolio_attribution(sess, acct.id, as_of_utc=now_utc)
+                    attr = orch.compute_portfolio_attribution(
+                        sess, acct.id, as_of_utc=after_fill_ts
+                    )
                     assert attr["ledger_reconciled"] is True
                     recon = orch.run_lifecycle_reconciliation(
                         sess, acct.id, provided_token=pg_rev_token
@@ -4490,7 +4495,7 @@ def test_postgres_live_phase12_global_markets_and_acls() -> None:
                     for blocked in (
                         "UPDATE fx_rates SET rate = 90.0",
                         "DELETE FROM fx_rates",
-                        "UPDATE fx_conversion_audit_events SET status = 'MISSING'",
+                        "UPDATE fx_conversion_audit_events SET fx_status = 'MISSING'",
                         "DELETE FROM fx_conversion_audit_events",
                     ):
                         with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
