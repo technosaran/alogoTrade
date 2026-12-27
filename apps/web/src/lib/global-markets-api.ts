@@ -67,7 +67,10 @@ export interface GlobalValuationPayload {
   base_currency: string;
   as_of_utc: string;
   valuation_timestamp_policy: string;
+  fx_complete: boolean;
+  price_complete: boolean;
   valuation_complete: boolean;
+  fx_status_counts?: Record<string, number>;
   cash_balance_base: string;
   invested_market_value_base: string | null;
   total_equity_base: string | null;
@@ -83,6 +86,7 @@ export interface GlobalValuationPayload {
     exchange: string;
     instrument_currency: string;
     quantity: string;
+    price_status?: string;
     latest_close_native: string | null;
     market_value_native: string | null;
     fx_status: string;

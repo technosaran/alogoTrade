@@ -373,9 +373,11 @@ def test_pit_fx_conversion_staleness_and_multicurrency_valuation() -> None:
             filled_at=datetime(2026, 1, 15, 21, 0, tzinfo=UTC),
         )
 
-        # Without FX rate -> valuation_complete MUST be False
+        # Without FX rate -> price_complete=True, fx_complete=False, valuation_complete=False
         eval_t2 = datetime(2026, 1, 16, 21, 5, tzinfo=UTC)
         val_missing = gm.evaluate_global_portfolio_valuation(session, acct.id, as_of_utc=eval_t2)
+        assert val_missing["price_complete"] is True
+        assert val_missing["fx_complete"] is False
         assert val_missing["valuation_complete"] is False
         assert val_missing["total_equity_base"] is None
 
@@ -418,19 +420,82 @@ def test_pit_fx_conversion_staleness_and_multicurrency_valuation() -> None:
         val_ok = gm.evaluate_global_portfolio_valuation(
             session, acct.id, as_of_utc=eval_t2, record_fx_audit=True
         )
+        assert val_ok["fx_complete"] is True
+        assert val_ok["price_complete"] is True
         assert val_ok["valuation_complete"] is True
         # Local gain = 10*(110-100)*85 = +8500 INR; FX translation = 10*100*(85-80) = +5000 INR
         assert Decimal(str(val_ok["total_local_price_pnl_base"])) == Decimal("8500")
         assert Decimal(str(val_ok["total_fx_translation_pnl_base"])) == Decimal("5000")
 
-        # Stale FX fails closed when max_fx_age_hours is exceeded
-        val_stale = gm.evaluate_global_portfolio_valuation(
+        # At +100h (Jan 21 01:05Z), future t3 (Jan 20 20:00Z) FX is fresh (5h),
+        # while Jan 16 price bar is stale (>72h) -> fx_complete=True, price_complete=False!
+        val_stale_px = gm.evaluate_global_portfolio_valuation(
             session,
             acct.id,
             as_of_utc=eval_t2 + timedelta(hours=100),
             max_fx_age_hours=48,
         )
-        assert val_stale["valuation_complete"] is False
+        assert val_stale_px["fx_complete"] is True
+        assert val_stale_px["price_complete"] is False
+        assert val_stale_px["valuation_complete"] is False
+
+        # At +200h both price & t3 FX exceed max age -> both False
+        val_both_stale = gm.evaluate_global_portfolio_valuation(
+            session,
+            acct.id,
+            as_of_utc=eval_t2 + timedelta(hours=200),
+            max_fx_age_hours=48,
+        )
+        assert val_both_stale["fx_complete"] is False
+        assert val_both_stale["price_complete"] is False
+        assert val_both_stale["valuation_complete"] is False
+
+        # Stale FX ONLY (bar age limit relaxed, FX age limit tight) isolates fx_complete=False
+        val_fx_only = gm.evaluate_global_portfolio_valuation(
+            session,
+            acct.id,
+            as_of_utc=eval_t2 + timedelta(hours=6),
+            max_bar_age_hours=24,
+            max_fx_age_hours=5,
+        )
+        assert val_fx_only["price_complete"] is True
+        assert val_fx_only["fx_complete"] is False
+        assert val_fx_only["valuation_complete"] is False
+
+        # Same-currency position needs zero FX rows (missing price -> price_complete=False)
+        nse_tcs = inst_svc.register_instrument(
+            session,
+            symbol="TCS_SC",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            sector="IT",
+        )
+        acct_inr = ledger.create_account(
+            session,
+            name="P12-SameCcy",
+            base_currency="INR",
+            initial_cash=Decimal("50000"),
+            environment=ExecutionEnvironment.PAPER,
+            created_at=datetime(2026, 1, 15, 20, 0, tzinfo=UTC),
+        )
+        _record_fill(
+            session,
+            ledger,
+            acct_inr,
+            nse_tcs,
+            qty=Decimal("5"),
+            price=Decimal("100"),
+            filled_at=datetime(2026, 1, 15, 21, 0, tzinfo=UTC),
+        )
+        val_no_px = gm.evaluate_global_portfolio_valuation(session, acct_inr.id, as_of_utc=eval_t2)
+        assert val_no_px["fx_complete"] is True
+        assert val_no_px["price_complete"] is False
+        assert val_no_px["valuation_complete"] is False
     finally:
         session.close()
 

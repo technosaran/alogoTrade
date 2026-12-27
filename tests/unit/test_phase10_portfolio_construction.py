@@ -604,3 +604,58 @@ def test_phase10_risk_budget_gates_incomplete_phase9_data_and_rejects_short_hist
         assert rb_inc["risk_data_status"] == "UNAVAILABLE"
     finally:
         session.close()
+
+
+def test_phase10_risk_budget_preserves_instruments_key_and_zero_weight_constituents() -> None:
+    """Valid constituents stay in risk_budget['instruments'] even at zero weight or zero var."""
+    from backend.portfolio_construction.models_and_math import (
+        ConstituentSpec,
+        compute_risk_budget_decomposition,
+    )
+
+    c1 = ConstituentSpec(
+        key="s1:a",
+        label="NSE:AAA",
+        instrument_id=uuid.uuid4(),
+        symbol="AAA",
+        exchange="NSE",
+        sector="IT",
+        strategy_id="S1",
+    )
+    c2 = ConstituentSpec(
+        key="s2:b",
+        label="NSE:BBB",
+        instrument_id=uuid.uuid4(),
+        symbol="BBB",
+        exchange="NSE",
+        sector="IT",
+        strategy_id="S2",
+    )
+    cov = np.array([[0.04, 0.01], [0.01, 0.09]], dtype=float)
+    # 1. Corner allocation with 0% weight on BBB
+    rb_zero_w = compute_risk_budget_decomposition(
+        weights=np.array([0.90, 0.0]), cov_ann=cov, constituents=[c1, c2]
+    )
+    assert rb_zero_w["instruments"] == rb_zero_w["instrument_risk_contributions"]
+    insts = rb_zero_w["instruments"]
+    assert isinstance(insts, list) and len(insts) == 2
+    by_sym = {str(r["symbol"]): r for r in insts if isinstance(r, dict)}
+    assert Decimal(str(by_sym["NSE:BBB"]["weight_pct"])) == Decimal("0")
+    assert Decimal(str(by_sym["NSE:BBB"]["actual_risk_share_pct"])) == Decimal("0")
+
+    # 2. Zero-variance covariance matrix still preserves valid constituents without faking risk
+    rb_zv = compute_risk_budget_decomposition(
+        weights=np.array([0.45, 0.45]),
+        cov_ann=np.zeros((2, 2)),
+        constituents=[c1, c2],
+    )
+    assert rb_zv["status"] == "ZERO_VARIANCE"
+    assert isinstance(rb_zv["instruments"], list) and len(rb_zv["instruments"]) == 2
+    assert rb_zv["instruments"][0]["actual_risk_share_pct"] is None
+
+    # 3. 100% cash allocation still lists constituents honestly with zero weights
+    rb_cash = compute_risk_budget_decomposition(
+        weights=np.zeros(2), cov_ann=cov, constituents=[c1, c2]
+    )
+    assert rb_cash["status"] == "EMPTY_OR_ALL_CASH"
+    assert isinstance(rb_cash["instruments"], list) and len(rb_cash["instruments"]) == 2

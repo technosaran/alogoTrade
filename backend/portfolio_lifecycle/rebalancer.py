@@ -642,7 +642,12 @@ class PortfolioOrchestrationService:
         actor, actor_role = self._gov.validate_reviewer_authorization(
             required_action="REVIEW_APPROVE", provided_token=provided_token
         )
-        prop = session.get(PortfolioRebalanceProposalModel, proposal_id)
+        prop = session.execute(
+            select(PortfolioRebalanceProposalModel)
+            .where(PortfolioRebalanceProposalModel.id == proposal_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if prop is None:
             raise ResourceNotFoundError(f"Rebalance proposal '{proposal_id}' not found.")
 
@@ -706,7 +711,12 @@ class PortfolioOrchestrationService:
         actor, actor_role = self._gov.validate_reviewer_authorization(
             required_action="REVIEW_REJECT", provided_token=provided_token
         )
-        prop = session.get(PortfolioRebalanceProposalModel, proposal_id)
+        prop = session.execute(
+            select(PortfolioRebalanceProposalModel)
+            .where(PortfolioRebalanceProposalModel.id == proposal_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if prop is None:
             raise ResourceNotFoundError(f"Rebalance proposal '{proposal_id}' not found.")
         if prop.status not in {"PROPOSED", "APPROVED"}:
@@ -753,7 +763,12 @@ class PortfolioOrchestrationService:
                 "Paper order submission requires TRADING_MODE='paper' "
                 "and LIVE_TRADING_ENABLED=false."
             )
-        prop = session.get(PortfolioRebalanceProposalModel, proposal_id)
+        prop = session.execute(
+            select(PortfolioRebalanceProposalModel)
+            .where(PortfolioRebalanceProposalModel.id == proposal_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if prop is None:
             raise ResourceNotFoundError(f"Rebalance proposal '{proposal_id}' not found.")
         account = session.get(PortfolioAccountModel, prop.account_id)

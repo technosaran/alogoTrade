@@ -801,44 +801,115 @@ def compute_risk_budget_decomposition(
 ) -> dict[str, object]:
     """Compute Euler instrument & strategy risk contributions vs target risk budgets."""
     n = len(constituents)
-    w_sum = float(np.sum(weights))
-    if w_sum <= 1e-12:
+    if target_risk_budgets is not None and len(target_risk_budgets) == n:
+        b_arr = np.asarray([float(b) for b in target_risk_budgets], dtype=float)
+        b_norm = (
+            b_arr / float(np.sum(b_arr))
+            if float(np.sum(b_arr)) > 0
+            else (np.full(n, 1.0 / n) if n > 0 else np.zeros(0))
+        )
+    else:
+        b_norm = np.full(n, 1.0 / float(n), dtype=float) if n > 0 else np.zeros(0)
+
+    def _zero_vol_payload(
+        *,
+        status: str,
+        weight_hhi: str | None,
+        warning_msg: str,
+    ) -> dict[str, object]:
+        const_rows: list[dict[str, object]] = []
+        inst_agg_zv: dict[str, dict[str, float | str]] = {}
+        strat_agg_zv: dict[str, dict[str, float]] = {}
+        for i, c in enumerate(constituents):
+            w_i = float(weights[i]) if i < len(weights) else 0.0
+            t_i = float(b_norm[i]) if i < len(b_norm) else 0.0
+            const_rows.append(
+                {
+                    "key": c.key,
+                    "label": c.label,
+                    "instrument_id": str(c.instrument_id),
+                    "symbol": f"{c.exchange}:{c.symbol}",
+                    "strategy_id": c.strategy_id,
+                    "sector": c.sector,
+                    "weight_pct": _safe_dec(w_i * 100.0),
+                    "marginal_risk_contribution_pct": "0.00000000"
+                    if status == "ZERO_VARIANCE"
+                    else None,
+                    "component_risk_contribution_pct": "0.00000000",
+                    "actual_risk_share_pct": None,
+                    "target_risk_budget_pct": _safe_dec(t_i * 100.0),
+                    "risk_budget_deviation_pct": None,
+                }
+            )
+            iid_s = str(c.instrument_id)
+            ib_z = inst_agg_zv.setdefault(
+                iid_s,
+                {"symbol": f"{c.exchange}:{c.symbol}", "weight": 0.0, "target": 0.0},
+            )
+            ib_z["weight"] = float(ib_z["weight"]) + w_i
+            ib_z["target"] = float(ib_z["target"]) + t_i
+            s_key = c.strategy_id or "UNASSIGNED_INSTRUMENT"
+            sb_z = strat_agg_zv.setdefault(s_key, {"weight": 0.0, "target": 0.0})
+            sb_z["weight"] += w_i
+            sb_z["target"] += t_i
+
+        inst_out = [
+            {
+                "instrument_id": iid_s,
+                "symbol": d["symbol"],
+                "weight_pct": _safe_dec(float(d["weight"]) * 100.0),
+                "component_risk_contribution_pct": "0.00000000",
+                "actual_risk_share_pct": None,
+                "target_risk_budget_pct": _safe_dec(float(d["target"]) * 100.0),
+                "risk_budget_deviation_pct": None,
+            }
+            for iid_s, d in sorted(inst_agg_zv.items())
+        ]
+        strat_out = [
+            {
+                "strategy_id": s_key,
+                "weight_pct": _safe_dec(vals["weight"] * 100.0),
+                "component_risk_contribution_pct": "0.00000000",
+                "actual_risk_share_pct": None,
+                "target_risk_budget_pct": _safe_dec(vals["target"] * 100.0),
+                "risk_budget_deviation_pct": None,
+            }
+            for s_key, vals in sorted(strat_agg_zv.items())
+        ]
         return {
-            "status": "EMPTY_OR_ALL_CASH",
+            "status": status,
             "portfolio_volatility_ann_pct": "0.00000000",
-            "instrument_risk_contributions": [],
-            "strategy_risk_contributions": [],
+            "constituent_risk_contributions": const_rows,
+            "instrument_risk_contributions": inst_out,
+            "instruments": inst_out,
+            "strategy_risk_contributions": strat_out,
             "max_abs_risk_budget_deviation_pct": None,
             "concentration": {
-                "weight_hhi": "0.00000000",
+                "weight_hhi": weight_hhi,
                 "risk_hhi": None,
                 "effective_bets": None,
             },
-            "concentration_warnings": ["100% cash portfolio has zero asset risk."],
+            "concentration_warnings": [warning_msg],
         }
+
+    w_sum = float(np.sum(weights))
+    if w_sum <= 1e-12:
+        return _zero_vol_payload(
+            status="EMPTY_OR_ALL_CASH",
+            weight_hhi="0.00000000",
+            warning_msg="100% cash portfolio has zero asset risk.",
+        )
 
     port_var = max(0.0, float(weights @ cov_ann @ weights))
     port_vol = math.sqrt(port_var)
     if port_vol <= 1e-12:
-        return {
-            "status": "ZERO_VARIANCE",
-            "portfolio_volatility_ann_pct": "0.00000000",
-            "instrument_risk_contributions": [],
-            "strategy_risk_contributions": [],
-            "max_abs_risk_budget_deviation_pct": None,
-            "concentration": {
-                "weight_hhi": _safe_dec(float(np.sum((weights / w_sum) ** 2))),
-                "risk_hhi": None,
-                "effective_bets": None,
-            },
-            "concentration_warnings": ["Zero covariance variance; risk contributions unavailable."],
-        }
-
-    if target_risk_budgets is not None and len(target_risk_budgets) == n:
-        b_arr = np.asarray([float(b) for b in target_risk_budgets], dtype=float)
-        b_norm = b_arr / float(np.sum(b_arr)) if float(np.sum(b_arr)) > 0 else np.full(n, 1.0 / n)
-    else:
-        b_norm = np.full(n, 1.0 / float(n), dtype=float)
+        return _zero_vol_payload(
+            status="ZERO_VARIANCE",
+            weight_hhi=_safe_dec(float(np.sum((weights / w_sum) ** 2))),
+            warning_msg=(
+                "Zero covariance variance; risk shares unavailable without fabricating risk."
+            ),
+        )
 
     mrc = (cov_ann @ weights) / port_vol
     cc = weights * mrc
@@ -923,24 +994,24 @@ def compute_risk_budget_decomposition(
             "constituents)."
         )
 
+    inst_agg_rows = [
+        {
+            "instrument_id": iid_s,
+            "symbol": d["symbol"],
+            "weight_pct": _safe_dec(float(d["weight"]) * 100.0),
+            "component_risk_contribution_pct": _safe_dec(float(d["cc"]) * 100.0),
+            "actual_risk_share_pct": _safe_dec(float(d["rc"]) * 100.0),
+            "target_risk_budget_pct": _safe_dec(float(d["target"]) * 100.0),
+            "risk_budget_deviation_pct": _safe_dec((float(d["rc"]) - float(d["target"])) * 100.0),
+        }
+        for iid_s, d in sorted(inst_agg.items())
+    ]
     return {
         "status": "AVAILABLE",
         "portfolio_volatility_ann_pct": _safe_dec(port_vol * 100.0),
         "constituent_risk_contributions": inst_rows,
-        "instrument_risk_contributions": [
-            {
-                "instrument_id": iid_s,
-                "symbol": d["symbol"],
-                "weight_pct": _safe_dec(float(d["weight"]) * 100.0),
-                "component_risk_contribution_pct": _safe_dec(float(d["cc"]) * 100.0),
-                "actual_risk_share_pct": _safe_dec(float(d["rc"]) * 100.0),
-                "target_risk_budget_pct": _safe_dec(float(d["target"]) * 100.0),
-                "risk_budget_deviation_pct": _safe_dec(
-                    (float(d["rc"]) - float(d["target"])) * 100.0
-                ),
-            }
-            for iid_s, d in sorted(inst_agg.items())
-        ],
+        "instrument_risk_contributions": inst_agg_rows,
+        "instruments": inst_agg_rows,
         "strategy_risk_contributions": strat_rows,
         "max_abs_risk_budget_deviation_pct": _safe_dec(max_dev * 100.0),
         "concentration": {

@@ -3558,6 +3558,31 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                     ov_rm = ov["risk_metrics"]
                     assert isinstance(ov_rm, dict)
                     assert ov_rm["observations_count"] == 24
+                    # Mid-session before next trading day's close is excluded as INCOMPLETE_SESSION
+                    next_td = trading_dts[-1].date() + timedelta(days=1)
+                    while not cal_svc.evaluate_session(
+                        sess,
+                        "NSE_CASH",
+                        datetime(next_td.year, next_td.month, next_td.day, 5, 0, tzinfo=UTC),
+                    ).is_open:
+                        next_td += timedelta(days=1)
+                    mid_day_utc = datetime(
+                        next_td.year,
+                        next_td.month,
+                        next_td.day,
+                        11,
+                        0,
+                        tzinfo=ZoneInfo("Asia/Kolkata"),
+                    ).astimezone(UTC)
+                    ov_mid = PortfolioRiskIntegrationService(
+                        settings=lp_settings
+                    ).build_integrated_overview(sess, acct.id, as_of_utc=mid_day_utc)
+                    ov_mid_rm = ov_mid["risk_metrics"]
+                    assert isinstance(ov_mid_rm, dict)
+                    assert ov_mid_rm["observations_count"] == 24
+                    ov_mid_curve = ov_mid["daily_equity_curve"]
+                    assert isinstance(ov_mid_curve, list)
+                    assert ov_mid_curve[-1]["status"] == "INCOMPLETE_SESSION"
 
                     # Phase 10 PostgreSQL runtime check: construction config, run, & rebalance sim
                     from backend.portfolio_construction.rebalancer import (
@@ -3634,6 +3659,7 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         insts_rb = rb_m.get("instruments", [])
                         assert isinstance(insts_rb, list)
                         assert len(insts_rb) == 2
+                        assert insts_rb == rb_m.get("instrument_risk_contributions")
 
                     reb_p10 = RebalancingSimulationService(settings=lp_settings).preview_rebalance(
                         sess,
@@ -3790,6 +3816,7 @@ def test_postgres_live_phase11_portfolio_lifecycle_and_acls() -> None:
     from backend.core.exceptions import AuthorizationError, ConflictError, DomainValidationError
     from backend.portfolio_lifecycle.rebalancer import PortfolioOrchestrationService
     from backend.portfolio_lifecycle.service import PortfolioLifecycleService
+    from backend.risk.limits import PortfolioRiskLimitService
     from backend.storage.models.orders_and_audit import OrderModel
 
     alembic_cfg = Config("alembic.ini")
@@ -3903,6 +3930,28 @@ def test_postgres_live_phase11_portfolio_lifecycle_and_acls() -> None:
                         environment=ExecutionEnvironment.PAPER,
                         created_at=bar_ts - timedelta(minutes=5),
                     )
+                    PortfolioRiskLimitService(settings=lp_settings).update_limits(
+                        sess,
+                        acct.id,
+                        max_single_instrument_pct=Decimal("0.60"),
+                        warn_single_instrument_pct=Decimal("0.50"),
+                        max_sector_pct=Decimal("0.80"),
+                        warn_sector_pct=Decimal("0.70"),
+                        max_portfolio_drawdown_pct=Decimal("0.30"),
+                        warn_portfolio_drawdown_pct=Decimal("0.20"),
+                        max_gross_exposure_pct=Decimal("1.00"),
+                        warn_gross_exposure_pct=Decimal("0.95"),
+                        min_cash_reserve_pct=Decimal("0.05"),
+                        warn_cash_reserve_pct=Decimal("0.08"),
+                        max_correlated_exposure_pct=Decimal("0.95"),
+                        warn_correlated_exposure_pct=Decimal("0.85"),
+                        max_portfolio_volatility_pct=Decimal("0.60"),
+                        warn_portfolio_volatility_pct=Decimal("0.45"),
+                        correlation_threshold=Decimal("0.90"),
+                        lookback_days=60,
+                        confidence_level=Decimal("0.95"),
+                        updated_by=lp_role,
+                    )
                     lc_svc = PortfolioLifecycleService(settings=lp_settings)
                     orch = PortfolioOrchestrationService(settings=lp_settings)
 
@@ -3976,6 +4025,46 @@ def test_postgres_live_phase11_portfolio_lifecycle_and_acls() -> None:
                         sess, prop_bad_id, reason="Reject test", provided_token=pg_rev_token
                     )
 
+                    prop_strict = orch.create_rebalance_proposal(
+                        sess,
+                        acct.id,
+                        allocation_version_id=v1_id,
+                        proposal_name="PG11-Strict-Policy-Reject",
+                        max_position_pct=Decimal("0.50"),
+                        max_sector_pct=Decimal("0.80"),
+                        as_of_utc=now_utc,
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-prop-strict-{acct.id}",
+                    )
+                    prop_strict_id = uuid.UUID(str(prop_strict["id"]))
+                    orch.approve_rebalance_proposal(
+                        sess,
+                        prop_strict_id,
+                        reason="Verify OMS fail-closed under SAMPLE_DEFAULT + enforce_market_hours",
+                        provided_token=pg_rev_token,
+                    )
+                    strict_res = orch.execute_rebalance_proposal(
+                        sess,
+                        prop_strict_id,
+                        reference_timeframe="15m",
+                        provided_token=pg_rev_token,
+                    )
+                    assert strict_res["status"] == "FAILED"
+                    strict_sum = strict_res["execution_summary"]
+                    assert isinstance(strict_sum, dict)
+                    assert strict_sum["risk_rejected_orders"] == 1
+
+                    # Configure 24/7 research paper policy (matching E2E test) for fill verification
+                    RiskPolicyService().update_active_policy(
+                        sess,
+                        max_order_notional=Decimal("100000"),
+                        max_position_pct=Decimal("0.60"),
+                        max_daily_loss=Decimal("10000"),
+                        max_open_orders=20,
+                        enforce_market_hours=False,
+                        kill_switch_enabled=False,
+                    )
+
                     prop_ok = orch.create_rebalance_proposal(
                         sess,
                         acct.id,
@@ -4008,16 +4097,13 @@ def test_postgres_live_phase11_portfolio_lifecycle_and_acls() -> None:
                     assert exec_2["status"] == "EXECUTED"
                     oms_orders = list(
                         sess.execute(
-                            select_from := text(
-                                "SELECT count(*) FROM orders WHERE account_id = :aid"
-                            ),
+                            text("SELECT count(*) FROM orders WHERE account_id = :aid"),
                             {"aid": acct.id},
                         )
                     )
-                    assert int(oms_orders[0][0]) == 1
+                    assert int(oms_orders[0][0]) == 2  # 1 strict RISK_REJECTED + 1 FILLED
 
                     # 11 & 12. Exposure, attribution & reconciliation
-                    _ = select_from  # silence lint
                     exp = lc_svc.get_exposure_overview(sess, acct.id, as_of_utc=now_utc)
                     assert Decimal(str(exp["gross_exposure_pct"])) > Decimal("0")
                     attr = orch.compute_portfolio_attribution(sess, acct.id, as_of_utc=now_utc)
@@ -4027,23 +4113,127 @@ def test_postgres_live_phase11_portfolio_lifecycle_and_acls() -> None:
                     )
                     assert recon["status"] == "BALANCED"
 
+                    # Multi-leg SELL-before-BUY rebalance cycle (PG11INFY 35% -> 10% + PG11TCS 30%)
+                    inst_tcs = inst_svc.register_instrument(
+                        sess,
+                        symbol="PG11TCS",
+                        exchange="NSE",
+                        region=MarketRegion.INDIA,
+                        asset_class=AssetClass.EQUITY,
+                        currency="INR",
+                        tick_size=Decimal("0.05"),
+                        lot_size=Decimal("1"),
+                        calendar_code="NSE_CASH",
+                        sector="FINANCE",
+                    )
+                    b15_tcs = CsvMarketDataProvider().parse_csv_text(
+                        "timestamp,open,high,low,close,volume\n"
+                        f"{bar_ts.isoformat()},200,202,198,200,50000\n",
+                        inst_svc.to_spec(inst_tcs),
+                        timeframe="15m",
+                    )
+                    ing_svc.ingest_batch(sess, inst_tcs.id, b15_tcs, ingest_actor="pg11")
+                    d2 = lc_svc.create_allocation_draft(
+                        sess,
+                        acct.id,
+                        version_label="PG11-v2",
+                        target_allocations=[
+                            {
+                                "instrument_id": str(inst.id),
+                                "strategy_id": "MOM_PG11",
+                                "target_weight": "0.10",
+                            },
+                            {
+                                "instrument_id": str(inst_tcs.id),
+                                "strategy_id": "VAL_PG11",
+                                "target_weight": "0.30",
+                            },
+                        ],
+                        cash_reserve_pct=Decimal("0.05"),
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-v2-{acct.id}",
+                    )
+                    v2_id = uuid.UUID(str(d2["id"]))
+                    lc_svc.submit_for_review(sess, v2_id, provided_token=pg_rev_token)
+                    lc_svc.approve_allocation(
+                        sess, v2_id, reason="Approve v2 rebalance", provided_token=pg_rev_token
+                    )
+                    lc_svc.pause_allocation(
+                        sess, v1_id, reason="Swap to v2", provided_token=pg_rev_token
+                    )
+                    lc_svc.activate_allocation(
+                        sess, v2_id, reason="Activate v2", provided_token=pg_rev_token
+                    )
+                    prop_v2 = orch.create_rebalance_proposal(
+                        sess,
+                        acct.id,
+                        allocation_version_id=v2_id,
+                        proposal_name="PG11-SellBeforeBuy",
+                        max_position_pct=Decimal("0.50"),
+                        max_sector_pct=Decimal("0.80"),
+                        as_of_utc=datetime.now(UTC),
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-prop-v2-{acct.id}",
+                    )
+                    prop_v2_orders = prop_v2["proposed_orders"]
+                    assert isinstance(prop_v2_orders, list) and len(prop_v2_orders) == 2
+                    assert prop_v2_orders[0]["side"] == "SELL"
+                    assert prop_v2_orders[1]["side"] == "BUY"
+                    prop_v2_id = uuid.UUID(str(prop_v2["id"]))
+                    orch.approve_rebalance_proposal(
+                        sess, prop_v2_id, reason="Approve SELL+BUY", provided_token=pg_rev_token
+                    )
+                    sess.commit()
+
+                    # Concurrent approval & execution idempotency on PostgreSQL 16
+                    def _exec_worker() -> str:
+                        with lp_mgr.get_session_factory()() as w_sess:
+                            res_w = PortfolioOrchestrationService(
+                                settings=lp_settings
+                            ).execute_rebalance_proposal(
+                                w_sess,
+                                prop_v2_id,
+                                reference_timeframe="15m",
+                                provided_token=pg_rev_token,
+                            )
+                            w_sess.commit()
+                            return str(res_w["status"])
+
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fut_a = pool.submit(_exec_worker)
+                        fut_b = pool.submit(_exec_worker)
+                        statuses = {fut_a.result(), fut_b.result()}
+                    assert statuses == {"EXECUTED"}
+                    oms_orders_v2 = list(
+                        sess.execute(
+                            text("SELECT count(*) FROM orders WHERE account_id = :aid"),
+                            {"aid": acct.id},
+                        )
+                    )
+                    assert int(oms_orders_v2[0][0]) == 4  # 2 prior + 1 SELL + 1 BUY (no dupes)
+
+                    recon2 = orch.run_lifecycle_reconciliation(
+                        sess, acct.id, provided_token=pg_rev_token
+                    )
+                    assert recon2["status"] == "BALANCED"
+
                     # 13. Critical health breach blocks new orders
                     hc_crit = orch.evaluate_portfolio_health(
                         sess,
                         acct.id,
-                        allocation_version_id=v1_id,
+                        allocation_version_id=v2_id,
                         concentration_breach_pct=Decimal("10.0"),
-                        as_of_utc=now_utc,
+                        as_of_utc=datetime.now(UTC),
                     )
                     assert hc_crit["blocks_new_orders"] is True
 
                     # 5. Pause -> Retire lifecycle transition
                     paused = lc_svc.pause_allocation(
-                        sess, v1_id, reason="Pause check", provided_token=pg_rev_token
+                        sess, v2_id, reason="Pause check", provided_token=pg_rev_token
                     )
                     assert paused["lifecycle_status"] == "PAUSED"
                     retired = lc_svc.retire_allocation(
-                        sess, v1_id, reason="Retire check", provided_token=pg_rev_token
+                        sess, v2_id, reason="Retire check", provided_token=pg_rev_token
                     )
                     assert retired["lifecycle_status"] == "RETIRED"
                     sess.commit()
@@ -4269,6 +4459,14 @@ def test_postgres_live_phase12_global_markets_and_acls() -> None:
                         )
                     )
                     sess.flush()
+                    # Without FX -> price_complete=True, fx_complete=False, valuation_complete=False
+                    val_missing = gm.evaluate_global_portfolio_valuation(
+                        sess, acct.id, as_of_utc=eval_ts
+                    )
+                    assert val_missing["price_complete"] is True
+                    assert val_missing["fx_complete"] is False
+                    assert val_missing["valuation_complete"] is False
+
                     # Cross-currency position/fill tracked without automatic cash-ledger FX swap
                     gm.record_fx_rate(
                         sess,
@@ -4283,6 +4481,8 @@ def test_postgres_live_phase12_global_markets_and_acls() -> None:
                         sess, acct.id, as_of_utc=eval_ts, record_fx_audit=True
                     )
                     assert val["fx_complete"] is True
+                    assert val["price_complete"] is True
+                    assert val["valuation_complete"] is True
                     _ = nse_tcs
                     sess.commit()
 

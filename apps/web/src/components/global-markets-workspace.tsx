@@ -431,40 +431,53 @@ export function GlobalMarketsWorkspace() {
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
             {valuation ? (
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                <div>
-                  <div className="text-muted-foreground">Base Equity</div>
-                  <div className="font-mono font-semibold">{fmt(valuation.total_equity_base)}</div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">FX Translation P&amp;L</div>
-                  <div className="font-mono font-semibold">
-                    {fmt(valuation.total_fx_translation_pnl_base)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Currency HHI</div>
-                  <div className="font-mono font-semibold">
-                    {fmt(valuation.currency_hhi_concentration)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Cross-Market Vol</div>
-                  <div className="font-mono font-semibold">
-                    {fmt(crossRisk?.annualized_volatility_pct, "%")}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Close Spread</div>
-                  <div className="font-mono font-semibold">
-                    {fmt(crossRisk?.max_close_spread_hours, "h")}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Risk Status</div>
-                  <Badge variant={crossRisk?.status === "VERIFIED" ? "success" : "warning"}>
-                    {crossRisk?.status ?? "UNAVAILABLE"}
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-2">
+                  <Badge variant={valuation.fx_complete ? "success" : "warning"}>
+                    FX: {valuation.fx_complete ? "COMPLETE" : "UNAVAILABLE"}
                   </Badge>
+                  <Badge variant={valuation.price_complete ? "success" : "warning"}>
+                    Prices: {valuation.price_complete ? "COMPLETE" : "UNAVAILABLE"}
+                  </Badge>
+                  <Badge variant={valuation.valuation_complete ? "success" : "warning"}>
+                    Valuation: {valuation.valuation_complete ? "COMPLETE" : "INCOMPLETE"}
+                  </Badge>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <div>
+                    <div className="text-muted-foreground">Base Equity</div>
+                    <div className="font-mono font-semibold">{fmt(valuation.total_equity_base)}</div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">FX Translation P&amp;L</div>
+                    <div className="font-mono font-semibold">
+                      {fmt(valuation.total_fx_translation_pnl_base)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Currency HHI</div>
+                    <div className="font-mono font-semibold">
+                      {fmt(valuation.currency_hhi_concentration)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Cross-Market Vol</div>
+                    <div className="font-mono font-semibold">
+                      {fmt(crossRisk?.annualized_volatility_pct, "%")}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Close Spread</div>
+                    <div className="font-mono font-semibold">
+                      {fmt(crossRisk?.max_close_spread_hours, "h")}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Risk Status</div>
+                    <Badge variant={crossRisk?.status === "VERIFIED" ? "success" : "warning"}>
+                      {crossRisk?.status ?? "UNAVAILABLE"}
+                    </Badge>
+                  </div>
                 </div>
               </div>
             ) : (

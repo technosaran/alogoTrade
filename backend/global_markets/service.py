@@ -974,7 +974,9 @@ class GlobalMarketService:
                 fl_iid = ord_by_id[fl.order_id].instrument_id
                 first_fill_ts.setdefault(fl_iid, _ensure_utc(fl.filled_at))
 
-        valuation_complete = True
+        fx_complete = True
+        price_complete = True
+        fx_status_counts: dict[str, int] = defaultdict(int)
         warnings: list[str] = []
         held_positions_out: list[dict[str, object]] = []
         total_mtm_base = ZERO
@@ -989,7 +991,8 @@ class GlobalMarketService:
         for iid in sorted((k for k, q in qty_map.items() if q > ZERO), key=str):
             inst = instruments.get(iid)
             if inst is None:
-                valuation_complete = False
+                price_complete = False
+                fx_complete = False
                 warnings.append(f"Missing instrument metadata for '{iid}'.")
                 continue
             qty = qty_map[iid]
@@ -1009,15 +1012,19 @@ class GlobalMarketService:
                 .first()
             )
             bar_ok = bar is not None and bar.close > ZERO
-            if bar is not None:
+            price_status = "OK" if bar_ok else "MISSING"
+            if bar is not None and bar.close > ZERO:
                 bar_age = (eval_now - _ensure_utc(bar.bar_timestamp)).total_seconds() / 3600.0
                 if bar_age > float(max_bar_age_hours):
                     bar_ok = False
+                    price_status = "STALE"
                     warnings.append(
                         f"Stale price bar for {inst.exchange}:{inst.symbol} ({bar_age:.1f}h old)."
                     )
             else:
                 warnings.append(f"Missing market bar <= as_of for {inst.exchange}:{inst.symbol}.")
+            if not bar_ok:
+                price_complete = False
 
             fx_cur = self.resolve_fx_rate(
                 session,
@@ -1029,6 +1036,12 @@ class GlobalMarketService:
                 context=f"global_valuation:{inst.exchange}:{inst.symbol}",
                 record_audit=record_fx_audit,
             )
+            fx_status_counts[fx_cur.status] += 1
+            fx_pos_ok = fx_cur.status in {"SAME_CURRENCY", "OK"} and fx_cur.rate is not None
+            if not fx_pos_ok:
+                fx_complete = False
+                warnings.append(fx_cur.reason)
+
             entry_ts = first_fill_ts.get(iid, eval_now)
             fx_entry = self.resolve_fx_rate(
                 session,
@@ -1047,16 +1060,7 @@ class GlobalMarketService:
             fx_pnl_base: Decimal | None = None
             if bar_ok and bar is not None:
                 mv_native = round_money(qty * bar.close)
-            if (
-                not bar_ok
-                or mv_native is None
-                or fx_cur.status not in {"SAME_CURRENCY", "OK"}
-                or fx_cur.rate is None
-            ):
-                valuation_complete = False
-                if fx_cur.status not in {"SAME_CURRENCY", "OK"}:
-                    warnings.append(fx_cur.reason)
-            else:
+            if bar_ok and mv_native is not None and fx_pos_ok and fx_cur.rate is not None:
                 mv_base = round_money(mv_native * fx_cur.rate)
                 total_mtm_base = round_money(total_mtm_base + mv_base)
                 cost_native = round_money(qty * avg_px)
@@ -1092,6 +1096,7 @@ class GlobalMarketService:
                     "exchange": inst.exchange,
                     "instrument_currency": inst.currency,
                     "quantity": format_decimal(qty),
+                    "price_status": price_status,
                     "latest_close_native": _dec_str(bar.close) if bar_ok and bar else None,
                     "market_value_native": _dec_str(mv_native),
                     "fx_status": fx_cur.status,
@@ -1105,6 +1110,7 @@ class GlobalMarketService:
                 }
             )
 
+        valuation_complete = bool(fx_complete and price_complete)
         total_equity_base = round_money(cash_bal + total_mtm_base) if valuation_complete else None
 
         def _pct_map(raw: dict[str, Decimal]) -> dict[str, str]:
@@ -1135,7 +1141,10 @@ class GlobalMarketService:
             "base_currency": account.base_currency,
             "as_of_utc": eval_now.isoformat(),
             "valuation_timestamp_policy": _VALUATION_TIMESTAMP_POLICY,
+            "fx_complete": fx_complete,
+            "price_complete": price_complete,
             "valuation_complete": valuation_complete,
+            "fx_status_counts": dict(sorted(fx_status_counts.items())),
             "cash_balance_base": format_decimal(cash_bal),
             "invested_market_value_base": _dec_str(total_mtm_base) if valuation_complete else None,
             "total_equity_base": _dec_str(total_equity_base),

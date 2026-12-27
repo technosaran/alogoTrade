@@ -156,6 +156,15 @@ def test_phase12_global_markets_api_end_to_end(tmp_path: Path) -> None:
         assert r_col.status_code == 200
         assert r_col.json()["data"]["collision_detected"] is True
 
+        r_val_missing = client.get(
+            f"/api/v1/global-markets/accounts/{acct_id}/valuation",
+            params={"as_of_utc": t_eval.isoformat()},
+        )
+        assert r_val_missing.status_code == 200
+        assert r_val_missing.json()["data"]["price_complete"] is True
+        assert r_val_missing.json()["data"]["fx_complete"] is False
+        assert r_val_missing.json()["data"]["valuation_complete"] is False
+
         r_fx_post = client.post(
             "/api/v1/global-markets/fx/rates",
             json={
@@ -174,6 +183,8 @@ def test_phase12_global_markets_api_end_to_end(tmp_path: Path) -> None:
             params={"as_of_utc": t_eval.isoformat(), "record_fx_audit": "true"},
         )
         assert r_val.status_code == 200
+        assert r_val.json()["data"]["fx_complete"] is True
+        assert r_val.json()["data"]["price_complete"] is True
         assert r_val.json()["data"]["valuation_complete"] is True
 
         r_mat = client.get("/api/v1/global-markets/providers/matrix")

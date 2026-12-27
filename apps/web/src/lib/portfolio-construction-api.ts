@@ -57,6 +57,7 @@ export interface RiskBudgetDecomposition {
   portfolio_volatility_ann_pct: string | null;
   constituent_risk_contributions?: RiskContributionRow[];
   instrument_risk_contributions: RiskContributionRow[];
+  instruments?: RiskContributionRow[];
   strategy_risk_contributions: RiskContributionRow[];
   max_abs_risk_budget_deviation_pct: string | null;
   concentration: {
