@@ -58,6 +58,13 @@ from backend.storage.models.portfolio_construction import (
     PortfolioConstructionRunModel,
     PortfolioRebalanceSimulationModel,
 )
+from backend.storage.models.portfolio_lifecycle import (
+    PortfolioAllocationAuditEventModel,
+    PortfolioAllocationVersionModel,
+    PortfolioHealthCheckModel,
+    PortfolioRebalanceOrderLinkModel,
+    PortfolioRebalanceProposalModel,
+)
 from backend.storage.models.portfolio_risk import (
     PortfolioRiskBreachModel,
     PortfolioRiskLimitModel,
@@ -102,9 +109,14 @@ __all__ = [
     "PaperSessionEventModel",
     "PaperTradingSessionModel",
     "PortfolioAccountModel",
+    "PortfolioAllocationAuditEventModel",
+    "PortfolioAllocationVersionModel",
     "PortfolioConstructionConfigModel",
     "PortfolioConstructionRunModel",
     "PortfolioCorporateActionModel",
+    "PortfolioHealthCheckModel",
+    "PortfolioRebalanceOrderLinkModel",
+    "PortfolioRebalanceProposalModel",
     "PortfolioRebalanceSimulationModel",
     "PortfolioResearchRunModel",
     "PortfolioRiskBreachModel",

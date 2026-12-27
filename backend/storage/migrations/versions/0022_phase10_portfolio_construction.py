@@ -1,6 +1,6 @@
 """Phase 10 portfolio construction configs, optimization runs, and rebalancing simulations.
 
-Revision ID: 0022_phase10_portfolio_construction
+Revision ID: 0022_phase10_portfolio
 Revises: 0021_phase9_portfolio_risk
 Create Date: 2026-12-27 20:00:00+00:00
 """
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0022_phase10_portfolio_construction"
+revision: str = "0022_phase10_portfolio"
 down_revision: str | Sequence[str] | None = "0021_phase9_portfolio_risk"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

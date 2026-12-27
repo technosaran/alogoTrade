@@ -1432,3 +1432,144 @@ def test_eod_multi_exchange_calendars_and_incomplete_followed_by_complete() -> N
         assert metrics["recovery_status"] == "UNAVAILABLE"
     finally:
         session.close()
+
+
+def test_eod_special_session_missing_coverage_invalid_ohlcv_and_missing_data() -> None:
+    """Cover SPECIAL_SESSION, out-of-coverage calendar, invalid OHLCV, & missing first day."""
+    from sqlalchemy import select
+
+    from backend.storage.models.calendars import CalendarOverrideModel, TradingCalendarModel
+    from backend.storage.models.market_data import OhlcvBarModel
+
+    session, _ = _make_session()
+    try:
+        settings = Settings(_env_file=None, TRADING_MODE="paper")
+        MarketCalendarService().seed_defaults(session)
+        inst_svc = InstrumentService()
+        ing_svc = MarketDataIngestionService(inst_svc)
+        ledger = PortfolioAccountingService(ing_svc)
+        ist = ZoneInfo("Asia/Kolkata")
+
+        # Register custom calendar covering only Jan 2..Jan 7, with Saturday Jan 3 SPECIAL_SESSION
+        cal = TradingCalendarModel(
+            code="NSE_SPEC_TEST",
+            exchange="NSE",
+            timezone="Asia/Kolkata",
+            session_open_local=time(9, 15),
+            session_close_local=time(15, 30),
+            trading_weekdays=[0, 1, 2, 3, 4],
+            version="2026.1",
+            coverage_start_date=date(2026, 1, 2),
+            coverage_end_date=date(2026, 1, 7),
+            verification_status="USER_ATTESTED",
+        )
+        session.add(cal)
+        session.flush()
+        session.add(
+            CalendarOverrideModel(
+                calendar_code=cal.code,
+                session_date=date(2026, 1, 3),
+                override_type="SPECIAL_SESSION",
+                is_closed=False,
+                open_local=time(18, 15),
+                close_local=time(19, 15),
+                name="Special Weekend Test Session",
+                version="2026.1",
+            )
+        )
+        session.flush()
+
+        inst = inst_svc.register_instrument(
+            session,
+            symbol="SPEC",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_SPEC_TEST",
+            sector="IT",
+        )
+
+        # Jan 2 (Fri): NO bars -> MISSING_MARKET_DATA (first day held, no prior bars)
+        # Jan 3 (Sat): complete SPECIAL_SESSION 18:15..19:15 IST -> VERIFIED_EOD
+        _ingest_15m_session(
+            session,
+            inst_svc,
+            ing_svc,
+            inst,
+            date(2026, 1, 3),
+            time(18, 15),
+            time(19, 15),
+            base_px=105.0,
+        )
+        # Jan 5 (Mon): complete regular session -> VERIFIED_EOD
+        _ingest_15m_session(
+            session,
+            inst_svc,
+            ing_svc,
+            inst,
+            date(2026, 1, 5),
+            time(9, 15),
+            time(15, 30),
+            base_px=108.0,
+        )
+        # Jan 6 (Tue): complete timestamps, corrupted intermediate bar -> UNAVAILABLE
+        jan6_ts = _ingest_15m_session(
+            session,
+            inst_svc,
+            ing_svc,
+            inst,
+            date(2026, 1, 6),
+            time(9, 15),
+            time(15, 30),
+            base_px=110.0,
+        )
+        bad_bar = session.execute(
+            select(OhlcvBarModel).where(
+                OhlcvBarModel.instrument_id == inst.id,
+                OhlcvBarModel.bar_timestamp == jan6_ts[4],
+                OhlcvBarModel.timeframe == "15m",
+            )
+        ).scalar_one()
+        bad_bar.open = bad_bar.high + Decimal("10.00")  # open > high -> invalid OHLCV envelope!
+        session.flush()
+        # Jan 8 (Thu): outside calendar coverage_end_date (Jan 7) -> INVALID_SESSION
+        _ingest_15m_session(
+            session,
+            inst_svc,
+            ing_svc,
+            inst,
+            date(2026, 1, 8),
+            time(9, 15),
+            time(15, 30),
+            base_px=112.0,
+        )
+
+        t_buy = datetime(2026, 1, 2, 9, 15, tzinfo=ist).astimezone(UTC)
+        acct = ledger.create_account(
+            session,
+            name="EOD-Special-Cov",
+            base_currency="INR",
+            initial_cash=Decimal("10000"),
+            reporting_timezone="Asia/Kolkata",
+            environment=ExecutionEnvironment.PAPER,
+            created_at=t_buy,
+        )
+        _record_buy_fill(session, ledger, acct.id, inst, Decimal("10"), Decimal("100"), t_buy)
+
+        eval_utc = datetime(2026, 1, 8, 16, 0, tzinfo=ist).astimezone(UTC)
+        rep = PaperOperationsReportService(settings=settings).build_account_report(
+            session, acct.id, as_of_utc=eval_utc
+        )
+        by_d = {row["trading_date"]: row for row in rep.daily_equity_curve}
+        assert by_d[date(2026, 1, 2)]["status"] == "MISSING_MARKET_DATA"
+        assert by_d[date(2026, 1, 3)]["status"] == "VERIFIED_EOD"
+        assert date(2026, 1, 4) not in by_d  # Quiet Sunday holiday generates zero observations!
+        assert by_d[date(2026, 1, 5)]["status"] == "VERIFIED_EOD"
+        assert by_d[date(2026, 1, 6)]["status"] == "UNAVAILABLE"  # Corrupted intermediate bar
+        assert by_d[date(2026, 1, 8)]["status"] == "INVALID_SESSION"  # Out of calendar coverage
+        assert by_d[date(2026, 1, 8)]["breaks_continuity"] is True
+    finally:
+        session.close()

@@ -273,10 +273,14 @@ def _validate_instrument_session_close(
         sorted_bars = sorted(tf_bars, key=lambda b: (_ensure_utc(b.bar_timestamp), b.id))
         dedup_intra: dict[datetime, OhlcvBarModel] = {}
         has_conflict = False
+        has_invalid_ohlcv = False
         for br in sorted_bars:
             b_ts = _ensure_utc(br.bar_timestamp)
             if b_ts < open_utc or b_ts > close_utc:
                 continue
+            if not _is_valid_ohlcv_bar(br):
+                has_invalid_ohlcv = True
+                break
             if b_ts in dedup_intra and dedup_intra[b_ts].close != br.close:
                 has_conflict = True
                 break
@@ -285,7 +289,7 @@ def _validate_instrument_session_close(
                 break
             dedup_intra[b_ts] = br
 
-        if has_conflict:
+        if has_conflict or has_invalid_ohlcv:
             return _InstrumentSessionClose(
                 status=EOD_STATUS_UNAVAILABLE,
                 close_price=None,
@@ -294,7 +298,11 @@ def _validate_instrument_session_close(
                 session_close_utc=close_utc,
                 is_trading_session=True,
                 coverage_known=True,
-                reason=f"{inst.exchange}:{inst.symbol} {tf} bars contain conflicting records.",
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} {tf} bars contain conflicting records."
+                    if has_conflict
+                    else f"{inst.exchange}:{inst.symbol} {tf} bars contain invalid OHLCV values."
+                ),
             )
 
         if not dedup_intra:

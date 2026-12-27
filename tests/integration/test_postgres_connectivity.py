@@ -2897,9 +2897,24 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
     with isolated_test_database(explicit_test_url) as iso_db:
         safe_url = iso_db.url
         alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
+        command.upgrade(alembic_cfg, "0021_phase9_portfolio_risk")
+        command.upgrade(alembic_cfg, "0022_phase10_portfolio")
+        command.upgrade(alembic_cfg, "head")
+        # Exercise safe Phase 11 downgrade & re-upgrade on PostgreSQL
+        command.downgrade(alembic_cfg, "0022_phase10_portfolio")
         command.upgrade(alembic_cfg, "head")
 
-        admin_settings = Settings(_env_file=None, DATABASE_URL=safe_url, TRADING_MODE="paper")
+        pg_rev_token = f"Pg11Rev-{uuid.uuid4().hex}"
+        admin_settings = Settings(
+            _env_file=None,
+            DATABASE_URL=safe_url,
+            TRADING_MODE="paper",
+            PROMOTION_AUTHORIZED_REVIEWERS=["operator_pg"],
+            PROMOTION_REVIEWER_TOKEN=SecretStr(pg_rev_token),
+            PROMOTION_REVIEWER_ROLES={
+                "operator_pg": ["PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"]
+            },
+        )
         admin_mgr = DatabaseManager(admin_settings)
         with admin_mgr.get_session_factory()() as seed_sess:
             MarketCalendarService().seed_defaults(seed_sess)
@@ -2916,7 +2931,7 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                 ver = str(
                     adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
                 )
-                assert ver == "0021_phase9_portfolio_risk"
+                assert ver == "0023_phase11_paper_lifecycle"
                 adm.execute(
                     text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
                 )
@@ -3283,9 +3298,24 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
     with isolated_test_database(explicit_test_url) as iso_db:
         safe_url = iso_db.url
         alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
+        command.upgrade(alembic_cfg, "0021_phase9_portfolio_risk")
+        command.upgrade(alembic_cfg, "0022_phase10_portfolio")
+        command.upgrade(alembic_cfg, "head")
+        # Exercise safe Phase 11 downgrade & re-upgrade on PostgreSQL
+        command.downgrade(alembic_cfg, "0022_phase10_portfolio")
         command.upgrade(alembic_cfg, "head")
 
-        admin_settings = Settings(_env_file=None, DATABASE_URL=safe_url, TRADING_MODE="paper")
+        pg_rev_token = f"Pg11Rev-{uuid.uuid4().hex}"
+        admin_settings = Settings(
+            _env_file=None,
+            DATABASE_URL=safe_url,
+            TRADING_MODE="paper",
+            PROMOTION_AUTHORIZED_REVIEWERS=["operator_pg"],
+            PROMOTION_REVIEWER_TOKEN=SecretStr(pg_rev_token),
+            PROMOTION_REVIEWER_ROLES={
+                "operator_pg": ["PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"]
+            },
+        )
         admin_mgr = DatabaseManager(admin_settings)
         with admin_mgr.get_session_factory()() as seed_sess:
             MarketCalendarService().seed_defaults(seed_sess)
@@ -3303,7 +3333,7 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                 ver = str(
                     adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
                 )
-                assert ver == "0021_phase9_portfolio_risk"
+                assert ver == "0023_phase11_paper_lifecycle"
                 adm.execute(
                     text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
                 )
@@ -3516,9 +3546,50 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         as_of_utc=eval_ts,
                     )
                     assert reb_p10["orders_submitted"] == 0
+
+                    # Phase 11 PostgreSQL runtime check: lifecycle, rebalance, health & recon
+                    from backend.portfolio_lifecycle.rebalancer import (
+                        PortfolioOrchestrationService,
+                    )
+                    from backend.portfolio_lifecycle.service import PortfolioLifecycleService
+
+                    p11_lc = PortfolioLifecycleService(settings=lp_settings)
+                    p11_orch = PortfolioOrchestrationService(settings=lp_settings)
+                    draft11 = p11_lc.create_allocation_draft(
+                        sess,
+                        acct.id,
+                        version_label="PG11-Alloc",
+                        construction_run_id=uuid.UUID(str(run_p10["id"])),
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-draft-{acct.id}",
+                    )
+                    v11_id = uuid.UUID(str(draft11["id"]))
+                    p11_lc.submit_for_review(sess, v11_id, provided_token=pg_rev_token)
+                    p11_lc.approve_allocation(
+                        sess,
+                        v11_id,
+                        reason="PG11 ACL verify",
+                        provided_token=pg_rev_token,
+                    )
+                    prop11 = p11_orch.create_rebalance_proposal(
+                        sess,
+                        acct.id,
+                        allocation_version_id=v11_id,
+                        proposal_name="PG11-Prop",
+                        max_position_pct=Decimal("0.95"),
+                        max_sector_pct=Decimal("0.95"),
+                        as_of_utc=eval_ts,
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-prop-{acct.id}",
+                    )
+                    assert prop11["status"] == "PROPOSED"
+                    recon11 = p11_orch.run_lifecycle_reconciliation(
+                        sess, acct.id, provided_token=pg_rev_token
+                    )
+                    assert recon11["status"] == "BALANCED"
                     sess.commit()
 
-                # Append-only Phase 9 & Phase 10 tables must block mutation for quant_app
+                # Append-only Phase 9, Phase 10, & Phase 11 tables must block mutation for quant_app
                 with lp_mgr.get_engine().connect() as lp_conn:
                     for blocked in (
                         "UPDATE portfolio_risk_breaches SET status = 'WARNING'",
@@ -3535,6 +3606,19 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         "DELETE FROM portfolio_rebalance_simulations",
                         "TRUNCATE TABLE portfolio_rebalance_simulations",
                         "DELETE FROM portfolio_construction_configs",
+                        "UPDATE portfolio_allocation_versions SET cash_reserve_pct = 0.5",
+                        "DELETE FROM portfolio_allocation_versions",
+                        "TRUNCATE TABLE portfolio_allocation_versions",
+                        "UPDATE portfolio_allocation_audit_events SET reason = 'tamper'",
+                        "DELETE FROM portfolio_allocation_audit_events",
+                        "TRUNCATE TABLE portfolio_allocation_audit_events",
+                        "UPDATE portfolio_health_checks SET blocks_new_orders = false",
+                        "DELETE FROM portfolio_health_checks",
+                        "TRUNCATE TABLE portfolio_health_checks",
+                        "DELETE FROM portfolio_rebalance_proposals",
+                        "TRUNCATE TABLE portfolio_rebalance_proposals",
+                        "UPDATE portfolio_rebalance_order_links SET side = 'SELL'",
+                        "DELETE FROM portfolio_rebalance_order_links",
                     ):
                         with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                             lp_conn.execute(text(blocked))

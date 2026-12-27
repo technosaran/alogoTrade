@@ -91,10 +91,16 @@ def test_sqlalchemy_base_uses_postgresql_naming_conventions() -> None:
 
 
 def test_alembic_script_directory_loads_cleanly() -> None:
-    """Alembic configuration resolves the migration script directory."""
+    """Alembic resolves migrations and enforces <= 32-char PostgreSQL version_num length."""
     alembic_cfg = Config("alembic.ini")
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     assert script_dir.dir.endswith("migrations")
+    revisions = list(script_dir.walk_revisions())
+    assert revisions
+    for rev in revisions:
+        assert len(rev.revision) <= 32, (
+            f"Revision '{rev.revision}' exceeds Alembic varchar(32) limit ({len(rev.revision)})."
+        )
 
 
 def test_database_manager_enforces_utc_and_parameter_hiding() -> None:
