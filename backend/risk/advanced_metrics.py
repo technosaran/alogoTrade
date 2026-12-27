@@ -42,6 +42,9 @@ def _dec_str(val: float | None) -> str | None:
 def _drawdown_duration_and_recovery(
     timestamps: Sequence[datetime],
     equities: Sequence[float],
+    *,
+    has_internal_gap: bool = False,
+    latest_is_verified: bool = True,
 ) -> dict[str, object]:
     """Compute exact peak-to-trough max drawdown, duration, and recovery status."""
     if len(equities) < 2:
@@ -81,12 +84,12 @@ def _drawdown_duration_and_recovery(
     if best_dd == 0.0:
         return {
             "max_drawdown_pct": "0.00000000",
-            "current_drawdown_pct": "0.00000000",
+            "current_drawdown_pct": "0.00000000" if latest_is_verified else None,
             "max_drawdown_duration_bars": 0,
             "max_drawdown_duration_days": "0.00000000",
-            "recovery_period_bars": 0,
-            "recovery_period_days": "0.00000000",
-            "recovery_status": "NO_DRAWDOWN",
+            "recovery_period_bars": 0 if not has_internal_gap else None,
+            "recovery_period_days": "0.00000000" if not has_internal_gap else None,
+            "recovery_status": "UNAVAILABLE" if has_internal_gap else "NO_DRAWDOWN",
             "peak_timestamp": None,
             "trough_timestamp": None,
             "recovery_timestamp": None,
@@ -109,26 +112,33 @@ def _drawdown_duration_and_recovery(
         else None
     )
 
+    if has_internal_gap:
+        rec_status = "UNAVAILABLE"
+        rec_bars = None
+        rec_days = None
+        rec_ts_out = None
+    else:
+        rec_status = "RECOVERED" if recovery_idx is not None else "UNRECOVERED"
+        rec_ts_out = timestamps[recovery_idx].isoformat() if recovery_idx is not None else None
+
     return {
         "max_drawdown_pct": _dec_str(best_dd * 100.0),
-        "current_drawdown_pct": _dec_str(cur_dd * 100.0),
-        "max_drawdown_duration_bars": dd_duration_bars,
-        "max_drawdown_duration_days": _dec_str(dd_duration_days),
+        "current_drawdown_pct": _dec_str(cur_dd * 100.0) if latest_is_verified else None,
+        "max_drawdown_duration_bars": dd_duration_bars if not has_internal_gap else None,
+        "max_drawdown_duration_days": _dec_str(dd_duration_days) if not has_internal_gap else None,
         "recovery_period_bars": rec_bars,
         "recovery_period_days": _dec_str(rec_days),
-        "recovery_status": "RECOVERED" if recovery_idx is not None else "UNRECOVERED",
+        "recovery_status": rec_status,
         "peak_timestamp": timestamps[best_peak_idx].isoformat(),
         "trough_timestamp": timestamps[best_trough_idx].isoformat(),
-        "recovery_timestamp": timestamps[recovery_idx].isoformat()
-        if recovery_idx is not None
-        else None,
+        "recovery_timestamp": rec_ts_out,
     }
 
 
 def compute_risk_metrics_from_equity_series(
     *,
     timestamps: Sequence[datetime],
-    equities: Sequence[float],
+    equities: Sequence[float | None],
     timeframe: str = "1d",
     session_minutes_per_day: int = 390,
     confidence_level: Decimal = Decimal("0.95"),
@@ -139,6 +149,9 @@ def compute_risk_metrics_from_equity_series(
     benchmark_returns_by_ts: dict[datetime, float] | None = None,
     benchmark_symbol: str | None = None,
     benchmark_incompatible_reason: str | None = None,
+    observation_statuses: Sequence[str] | None = None,
+    breaks_return_continuity: Sequence[bool] | None = None,
+    observation_dates: Sequence[date] | None = None,
 ) -> dict[str, object]:
     """Compute validated empirical & parametric risk metrics on equity timestamps."""
     if not confidence_level.is_finite() or not (Decimal("0.5") < confidence_level < Decimal("1")):
@@ -150,30 +163,114 @@ def compute_risk_metrics_from_equity_series(
     if min_observations < 5:
         raise DomainValidationError("min_observations must be >= 5.")
 
-    clean_pts: list[tuple[datetime, float]] = []
-    for ts_raw, eq in zip(timestamps, equities, strict=True):
-        if math.isfinite(eq) and eq > 0.0:
-            clean_pts.append((_ensure_utc(ts_raw), float(eq)))
+    n_in = len(timestamps)
+    if len(equities) != n_in:
+        raise DomainValidationError("timestamps and equities must have identical length.")
+    if observation_statuses is not None and len(observation_statuses) != n_in:
+        raise DomainValidationError("observation_statuses must match timestamps length.")
+    if breaks_return_continuity is not None and len(breaks_return_continuity) != n_in:
+        raise DomainValidationError("breaks_return_continuity must match timestamps length.")
+    if observation_dates is not None and len(observation_dates) != n_in:
+        raise DomainValidationError("observation_dates must match timestamps length.")
+
+    raw_obs: list[tuple[datetime, float | None, str, bool, date]] = []
+    for i in range(n_in):
+        ts_val = _ensure_utc(timestamps[i])
+        eq_raw = equities[i]
+        eq_val = (
+            float(eq_raw)
+            if (eq_raw is not None and math.isfinite(eq_raw) and eq_raw > 0.0)
+            else None
+        )
+        st_val = (
+            observation_statuses[i]
+            if observation_statuses is not None
+            else ("VERIFIED_EOD" if eq_val is not None else "UNAVAILABLE")
+        )
+        brk_val = (
+            bool(breaks_return_continuity[i])
+            if breaks_return_continuity is not None
+            else (st_val != "VERIFIED_EOD")
+        )
+        d_val = observation_dates[i] if observation_dates is not None else ts_val.date()
+        raw_obs.append((ts_val, eq_val, st_val, brk_val, d_val))
 
     if lookback_bars is not None:
         if lookback_bars < 2:
             raise DomainValidationError("lookback_bars must be >= 2 when specified.")
-        clean_pts = clean_pts[-(lookback_bars + 1) :]
+        raw_obs = raw_obs[-(lookback_bars + 1) :]
 
-    norm_ts = [p[0] for p in clean_pts]
-    norm_eq = [p[1] for p in clean_pts]
+    status_counts: dict[str, int] = {}
+    for _, _, st_val, _, _ in raw_obs:
+        status_counts[st_val] = status_counts.get(st_val, 0) + 1
 
+    # Compute returns strictly across consecutive VERIFIED_EOD points without bridging gaps.
     returns_list: list[float] = []
     ret_timestamps: list[datetime] = []
-    for idx in range(1, len(norm_eq)):
-        r = (norm_eq[idx] - norm_eq[idx - 1]) / norm_eq[idx - 1]
-        if math.isfinite(r):
-            returns_list.append(r)
-            ret_timestamps.append(norm_ts[idx])
+    verified_segments: list[list[tuple[datetime, float]]] = []
+    current_segment: list[tuple[datetime, float]] = []
+    prev_verified: tuple[datetime, float] | None = None
+    verified_eod_count = 0
+    skipped_non_verified = 0
+
+    for ts_val, eq_val, st_val, brk_val, _ in raw_obs:
+        if st_val == "VERIFIED_EOD" and eq_val is not None:
+            verified_eod_count += 1
+            if prev_verified is not None:
+                r = (eq_val - prev_verified[1]) / prev_verified[1]
+                if math.isfinite(r):
+                    returns_list.append(r)
+                    ret_timestamps.append(ts_val)
+            prev_verified = (ts_val, eq_val)
+            current_segment.append((ts_val, eq_val))
+        else:
+            skipped_non_verified += 1
+            if brk_val:
+                prev_verified = None
+                if current_segment:
+                    verified_segments.append(current_segment)
+                    current_segment = []
+
+    if current_segment:
+        verified_segments.append(current_segment)
+
+    # An internal gap exists if there are >= 2 separate verified segments (i.e. a continuity
+    # break occurred between verified observations, not solely at the trailing edge).
+    has_internal_gap = len(verified_segments) > 1
+    latest_is_verified = bool(
+        raw_obs and raw_obs[-1][2] == "VERIFIED_EOD" and raw_obs[-1][1] is not None
+    )
+    norm_eq = [p[1] for seg in verified_segments for p in seg]
+
+    # When internal missing-session gaps exist, drawdown must never bridge missing sessions;
+    # evaluate drawdown on the latest contiguous verified segment (or worst contiguous segment)
+    # and mark cross-gap recovery/duration UNAVAILABLE.
+    dd_ts = verified_segments[-1] if verified_segments else []
+    dd_info = _drawdown_duration_and_recovery(
+        [p[0] for p in dd_ts],
+        [p[1] for p in dd_ts],
+        has_internal_gap=has_internal_gap,
+        latest_is_verified=latest_is_verified,
+    )
+    if has_internal_gap and len(verified_segments) > 1:
+        # Take max observed drawdown across any contiguous verified segment without bridging gaps.
+        seg_max_dds = []
+        for seg in verified_segments:
+            seg_dd = _drawdown_duration_and_recovery(
+                [p[0] for p in seg],
+                [p[1] for p in seg],
+                has_internal_gap=True,
+                latest_is_verified=latest_is_verified,
+            )
+            if isinstance(seg_dd["max_drawdown_pct"], str):
+                seg_max_dds.append(float(seg_dd["max_drawdown_pct"]))
+        if seg_max_dds:
+            dd_info["max_drawdown_pct"] = _dec_str(max(seg_max_dds))
 
     ret_arr = np.asarray(returns_list, dtype=float)
     n_obs = int(len(ret_arr))
-    current_equity = norm_eq[-1] if norm_eq else None
+    current_equity = norm_eq[-1] if (norm_eq and latest_is_verified) else None
+    calendar_days_span = (raw_obs[-1][4] - raw_obs[0][4]).days if len(raw_obs) >= 2 else 0
 
     ppy_pair = compute_periods_per_year(
         timeframe.strip(), session_minutes_per_day=session_minutes_per_day
@@ -181,8 +278,17 @@ def compute_risk_metrics_from_equity_series(
     ppy: float | None = float(ppy_pair[0]) if ppy_pair is not None else None
     annualization_note = ppy_pair[1] if ppy_pair is not None else "UNAVAILABLE"
 
-    dd_info = _drawdown_duration_and_recovery(norm_ts, norm_eq)
     warnings: list[str] = []
+    if skipped_non_verified > 0:
+        warnings.append(
+            f"Excluded {skipped_non_verified} non-VERIFIED_EOD session(s) ({status_counts}) "
+            "from daily returns without zero-filling or bridging missing sessions."
+        )
+    if has_internal_gap:
+        warnings.append(
+            "Missing or incomplete trading session(s) divide the evaluation window; "
+            "drawdown duration/recovery marked UNAVAILABLE across missing-data boundaries."
+        )
     if ppy is None:
         warnings.append(
             f"Timeframe '{timeframe}' cannot be annualized; annualized metrics marked Unavailable."
@@ -358,6 +464,12 @@ def compute_risk_metrics_from_equity_series(
         "estimate_classification": "HISTORICAL_EMPIRICAL_ESTIMATE",
         "is_forecast": False,
         "observations_count": n_obs,
+        "verified_eod_observations_count": verified_eod_count,
+        "trading_sessions_evaluated": len(raw_obs),
+        "skipped_non_verified_sessions": skipped_non_verified,
+        "calendar_days_span": calendar_days_span,
+        "lookback_bars_requested": lookback_bars,
+        "daily_status_counts": status_counts,
         "min_observations_required": min_observations,
         "confidence_level": format_decimal(confidence_level),
         "risk_free_rate": format_decimal(risk_free_rate),
@@ -435,20 +547,36 @@ class AdvancedRiskMetricsService:
         eq_curve = raw_curve if isinstance(raw_curve, list) else []
 
         timestamps: list[datetime] = []
-        equities: list[float] = []
+        equities: list[float | None] = []
+        statuses: list[str] = []
+        breaks_cont: list[bool] = []
+        obs_dates: list[date] = []
         ts_by_local_date: dict[date, datetime] = {}
         for pt in eq_curve:
             if not isinstance(pt, dict):
                 continue
-            eq_str = pt.get("equity")
-            ts_str = pt.get("timestamp")
+            st_val = str(pt.get("status") or "UNAVAILABLE")
             d_str = pt.get("date")
-            if isinstance(eq_str, str) and isinstance(ts_str, str):
-                ts_val = _ensure_utc(datetime.fromisoformat(ts_str))
-                timestamps.append(ts_val)
-                equities.append(float(eq_str))
-                if isinstance(d_str, str):
-                    ts_by_local_date[date.fromisoformat(d_str)] = ts_val
+            d_val = date.fromisoformat(d_str) if isinstance(d_str, str) else eval_now.date()
+            ts_str = pt.get("timestamp")
+            ts_val = (
+                _ensure_utc(datetime.fromisoformat(ts_str))
+                if isinstance(ts_str, str)
+                else datetime(d_val.year, d_val.month, d_val.day, tzinfo=UTC)
+            )
+            eq_str = pt.get("equity")
+            eq_val = (
+                float(eq_str) if (st_val == "VERIFIED_EOD" and isinstance(eq_str, str)) else None
+            )
+            brk_val = bool(pt.get("breaks_continuity", st_val != "VERIFIED_EOD"))
+
+            timestamps.append(ts_val)
+            equities.append(eq_val)
+            statuses.append(st_val)
+            breaks_cont.append(brk_val)
+            obs_dates.append(d_val)
+            if st_val == "VERIFIED_EOD" and eq_val is not None:
+                ts_by_local_date[d_val] = ts_val
 
         bench_rets: dict[datetime, float] | None = None
         bench_symbol: str | None = None
@@ -537,6 +665,9 @@ class AdvancedRiskMetricsService:
             benchmark_returns_by_ts=bench_rets,
             benchmark_symbol=bench_symbol,
             benchmark_incompatible_reason=bench_err,
+            observation_statuses=statuses,
+            breaks_return_continuity=breaks_cont,
+            observation_dates=obs_dates,
         )
         metrics["account_id"] = str(account_id)
         metrics["as_of_utc"] = eval_now.isoformat()

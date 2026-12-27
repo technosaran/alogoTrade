@@ -958,13 +958,19 @@ class PaperEquityPointResponse(BaseModel):
 
 class PaperDailyEquityPointResponse(BaseModel):
     trading_date: date
-    timestamp: datetime
-    cash_balance: StrictDecimal
-    market_value: StrictDecimal
-    equity: StrictDecimal
-    peak_equity: StrictDecimal
-    drawdown_amount: StrictDecimal
-    drawdown_pct: StrictDecimal
+    timestamp: datetime | None
+    cash_balance: StrictDecimal | None
+    market_value: StrictDecimal | None
+    equity: StrictDecimal | None
+    peak_equity: StrictDecimal | None
+    drawdown_amount: StrictDecimal | None
+    drawdown_pct: StrictDecimal | None
+    status: str = "VERIFIED_EOD"
+    status_reason: str = ""
+    is_trading_session: bool = True
+    breaks_continuity: bool = False
+    session_open_utc: datetime | None = None
+    session_close_utc: datetime | None = None
 
 
 class PaperRiskStatusResponse(BaseModel):

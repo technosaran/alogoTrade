@@ -53,6 +53,11 @@ from backend.storage.models.portfolio import (
     PortfolioCorporateActionModel,
     PositionModel,
 )
+from backend.storage.models.portfolio_construction import (
+    PortfolioConstructionConfigModel,
+    PortfolioConstructionRunModel,
+    PortfolioRebalanceSimulationModel,
+)
 from backend.storage.models.portfolio_risk import (
     PortfolioRiskBreachModel,
     PortfolioRiskLimitModel,
@@ -97,7 +102,10 @@ __all__ = [
     "PaperSessionEventModel",
     "PaperTradingSessionModel",
     "PortfolioAccountModel",
+    "PortfolioConstructionConfigModel",
+    "PortfolioConstructionRunModel",
     "PortfolioCorporateActionModel",
+    "PortfolioRebalanceSimulationModel",
     "PortfolioResearchRunModel",
     "PortfolioRiskBreachModel",
     "PortfolioRiskLimitModel",

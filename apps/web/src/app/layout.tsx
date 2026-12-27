@@ -57,6 +57,9 @@ export default function RootLayout({
                   <Link href="/risk" className="text-muted-foreground transition-colors hover:text-foreground">
                     Risk &amp; Analytics
                   </Link>
+                  <Link href="/portfolio-construction" className="text-muted-foreground transition-colors hover:text-foreground">
+                    Portfolio Construction
+                  </Link>
                   <ThemeToggle />
                 </nav>
               </div>

@@ -646,12 +646,32 @@ class PortfolioIntelligenceService:
         prev_day_eq: Decimal | None = None
         day_first_eq: Decimal | None = None
         day_last_eq: Decimal | None = None
+        verified_eod_count = 0
         for pt in report.daily_equity_curve:
-            d_val = pt.get("equity")
             d_raw = pt.get("trading_date")
-            if not isinstance(d_val, Decimal) or not isinstance(d_raw, date):
+            if not isinstance(d_raw, date):
                 continue
             d_key = d_raw.isoformat()
+            pt_status = str(pt.get("status") or "UNAVAILABLE")
+            d_val = pt.get("equity")
+            breaks_cont = bool(pt.get("breaks_continuity", pt_status != "VERIFIED_EOD"))
+
+            if pt_status != "VERIFIED_EOD" or not isinstance(d_val, Decimal):
+                if breaks_cont:
+                    prev_day_eq = None
+                daily_returns.append(
+                    {
+                        "date": d_key,
+                        "equity": None,
+                        "daily_return_pct": None,
+                        "cumulative_return_pct": None,
+                        "status": pt_status,
+                        "status_reason": str(pt.get("status_reason") or ""),
+                    }
+                )
+                continue
+
+            verified_eod_count += 1
             if day_first_eq is None and d_val > ZERO:
                 day_first_eq = d_val
             day_last_eq = d_val
@@ -671,12 +691,14 @@ class PortfolioIntelligenceService:
                     "equity": format_decimal(d_val),
                     "daily_return_pct": format_decimal(d_ret) if d_ret is not None else None,
                     "cumulative_return_pct": format_decimal(d_cum) if d_cum is not None else None,
+                    "status": pt_status,
+                    "status_reason": str(pt.get("status_reason") or ""),
                 }
             )
             prev_day_eq = d_val
 
         if (
-            len(report.daily_equity_curve) >= 2
+            verified_eod_count >= 2
             and day_first_eq is not None
             and day_last_eq is not None
             and day_first_eq > ZERO
@@ -772,7 +794,7 @@ class PortfolioIntelligenceService:
                     else str(d_v),
                     "timestamp": ts_v.isoformat()
                     if isinstance((ts_v := pt.get("timestamp")), datetime)
-                    else str(ts_v),
+                    else None,
                     "cash_balance": format_decimal(cb_v)
                     if isinstance((cb_v := pt.get("cash_balance")), Decimal)
                     else None,
@@ -787,6 +809,16 @@ class PortfolioIntelligenceService:
                     else None,
                     "drawdown_pct": format_decimal(ddp_v)
                     if isinstance((ddp_v := pt.get("drawdown_pct")), Decimal)
+                    else None,
+                    "status": str(pt.get("status") or "UNAVAILABLE"),
+                    "status_reason": str(pt.get("status_reason") or ""),
+                    "is_trading_session": bool(pt.get("is_trading_session", True)),
+                    "breaks_continuity": bool(pt.get("breaks_continuity", False)),
+                    "session_open_utc": s_open.isoformat()
+                    if isinstance((s_open := pt.get("session_open_utc")), datetime)
+                    else None,
+                    "session_close_utc": s_close.isoformat()
+                    if isinstance((s_close := pt.get("session_close_utc")), datetime)
                     else None,
                 }
                 for pt in report.daily_equity_curve

@@ -3481,9 +3481,44 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                     ov_rm = ov["risk_metrics"]
                     assert isinstance(ov_rm, dict)
                     assert ov_rm["observations_count"] == 24
+
+                    # Phase 10 PostgreSQL runtime check: construction config, run, & rebalance sim
+                    from backend.portfolio_construction.rebalancer import (
+                        RebalancingSimulationService,
+                    )
+                    from backend.portfolio_construction.service import (
+                        PortfolioConstructionService,
+                    )
+
+                    pc_svc = PortfolioConstructionService(settings=lp_settings)
+                    cfg_p10 = pc_svc.upsert_config(sess, acct.id, name="PG10-Cfg")
+                    assert cfg_p10["version"] == 1
+                    run_p10 = pc_svc.run_construction(
+                        sess,
+                        acct.id,
+                        run_name="PG10-Run",
+                        constituents_raw=[{"instrument_id": str(inst.id)}],
+                        optimization_method="EQUAL_WEIGHT",
+                        max_position_pct=Decimal("0.95"),
+                        max_sector_pct=Decimal("0.95"),
+                        lookback_days=25,
+                        min_observations=15,
+                        as_of_utc=eval_ts,
+                    )
+                    assert run_p10["solver_status"] == "ANALYTICAL"
+                    reb_p10 = RebalancingSimulationService(settings=lp_settings).preview_rebalance(
+                        sess,
+                        acct.id,
+                        simulation_name="PG10-Reb",
+                        target_weights_by_instrument={inst.id: Decimal("0.95")},
+                        max_position_pct=Decimal("0.95"),
+                        max_sector_pct=Decimal("0.95"),
+                        as_of_utc=eval_ts,
+                    )
+                    assert reb_p10["orders_submitted"] == 0
                     sess.commit()
 
-                # Append-only Phase 9 tables must block UPDATE/DELETE/TRUNCATE for quant_app
+                # Append-only Phase 9 & Phase 10 tables must block mutation for quant_app
                 with lp_mgr.get_engine().connect() as lp_conn:
                     for blocked in (
                         "UPDATE portfolio_risk_breaches SET status = 'WARNING'",
@@ -3493,6 +3528,13 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         "DELETE FROM portfolio_risk_snapshots",
                         "UPDATE stress_scenario_runs SET scenario_name = 'tamper'",
                         "DELETE FROM stress_scenario_runs",
+                        "UPDATE portfolio_construction_runs SET solver_status = 'CONVERGED'",
+                        "DELETE FROM portfolio_construction_runs",
+                        "TRUNCATE TABLE portfolio_construction_runs",
+                        "UPDATE portfolio_rebalance_simulations SET simulation_name = 'tamper'",
+                        "DELETE FROM portfolio_rebalance_simulations",
+                        "TRUNCATE TABLE portfolio_rebalance_simulations",
+                        "DELETE FROM portfolio_construction_configs",
                     ):
                         with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                             lp_conn.execute(text(blocked))

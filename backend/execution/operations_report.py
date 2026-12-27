@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 import uuid
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,12 +22,17 @@ from backend.core.domain import (
 )
 from backend.core.exceptions import ResourceNotFoundError
 from backend.core.money import ZERO, quantize_to_step, round_money
-from backend.market_data.calendars import validate_timezone_name
-from backend.market_data.ingestion import MarketDataIngestionService
+from backend.market_data.calendars import (
+    _BAR_TIMEFRAME_DELTAS,
+    DEFAULT_CALENDAR_OVERRIDES,
+    DEFAULT_CALENDARS,
+    validate_timezone_name,
+)
+from backend.market_data.ingestion import INTRADAY_BAR_TIMEFRAMES, MarketDataIngestionService
 from backend.portfolio.ledger import PortfolioAccountingService, compute_split_quantity
-from backend.storage.models.calendars import TradingCalendarModel
+from backend.storage.models.calendars import CalendarOverrideModel, TradingCalendarModel
 from backend.storage.models.instruments import InstrumentModel
-from backend.storage.models.market_data import OhlcvBarModel
+from backend.storage.models.market_data import DataQualityEventModel, OhlcvBarModel
 from backend.storage.models.orders_and_audit import (
     OrderFillModel,
     OrderModel,
@@ -51,6 +57,900 @@ _CASH_CODES: frozenset[str] = frozenset({"ASSET:CASH", "ASSET:RESERVED_CASH"})
 _PCT_HUNDRED = Decimal("100")
 _BPS_SCALE = Decimal("10000")
 _TIMEFRAME_PRIORITY: dict[str, int] = {"1m": 0, "5m": 1, "15m": 2, "1h": 3, "1d": 4}
+
+# Canonical daily EOD observation statuses (fail closed on anything != VERIFIED_EOD).
+EOD_STATUS_VERIFIED = "VERIFIED_EOD"
+EOD_STATUS_INCOMPLETE_SESSION = "INCOMPLETE_SESSION"
+EOD_STATUS_MISSING_MARKET_DATA = "MISSING_MARKET_DATA"
+EOD_STATUS_STALE_DATA = "STALE_DATA"
+EOD_STATUS_INVALID_SESSION = "INVALID_SESSION"
+EOD_STATUS_UNAVAILABLE = "UNAVAILABLE"
+
+
+@dataclass(frozen=True, slots=True)
+class _InstrumentSessionClose:
+    status: str
+    close_price: Decimal | None
+    close_ts: datetime | None
+    session_open_utc: datetime | None
+    session_close_utc: datetime | None
+    is_trading_session: bool
+    coverage_known: bool
+    reason: str
+
+
+def _resolve_session_bounds_for_date(
+    cal: TradingCalendarModel | None,
+    overrides_by_date: dict[date, CalendarOverrideModel],
+    session_date: date,
+) -> tuple[bool, bool, datetime | None, datetime | None, str]:
+    """Return (is_open_session, coverage_known, open_utc, close_utc, reason) for local date."""
+    if cal is None:
+        return False, False, None, None, "Missing exchange trading calendar."
+    if (
+        cal.coverage_start_date is None
+        or cal.coverage_end_date is None
+        or session_date < cal.coverage_start_date
+        or session_date > cal.coverage_end_date
+    ):
+        return (
+            False,
+            False,
+            None,
+            None,
+            (
+                f"Date {session_date.isoformat()} outside calendar '{cal.code}' coverage "
+                f"({cal.coverage_start_date}..{cal.coverage_end_date})."
+            ),
+        )
+
+    tz = validate_timezone_name(cal.timezone)
+    ov = overrides_by_date.get(session_date)
+    if ov is not None:
+        if ov.is_closed:
+            return False, True, None, None, f"Closed ({ov.override_type}): {ov.name}."
+        open_t = ov.open_local or cal.session_open_local
+        close_t = ov.close_local or cal.session_close_local
+        reason = f"{ov.override_type} ({ov.name})"
+    else:
+        if session_date.weekday() not in set(cal.trading_weekdays):
+            return False, True, None, None, "Closed on non-trading weekday/weekend."
+        open_t = cal.session_open_local
+        close_t = cal.session_close_local
+        reason = "Regular trading session"
+
+    open_utc = datetime(
+        session_date.year,
+        session_date.month,
+        session_date.day,
+        open_t.hour,
+        open_t.minute,
+        open_t.second,
+        tzinfo=tz,
+    ).astimezone(UTC)
+    close_utc = datetime(
+        session_date.year,
+        session_date.month,
+        session_date.day,
+        close_t.hour,
+        close_t.minute,
+        close_t.second,
+        tzinfo=tz,
+    ).astimezone(UTC)
+    if close_utc <= open_utc:
+        return False, True, None, None, f"Invalid session window {open_t}..{close_t}."
+    return True, True, open_utc, close_utc, reason
+
+
+def _is_valid_ohlcv_bar(bar: OhlcvBarModel) -> bool:
+    return (
+        bar.delay_minutes >= 0
+        and bar.open > ZERO
+        and bar.close > ZERO
+        and bar.low > ZERO
+        and bar.high >= bar.low
+        and bar.volume >= ZERO
+        and bar.high >= max(bar.open, bar.close)
+        and bar.low <= min(bar.open, bar.close)
+    )
+
+
+def _validate_instrument_session_close(
+    *,
+    inst: InstrumentModel,
+    cal: TradingCalendarModel | None,
+    overrides_by_date: dict[date, CalendarOverrideModel],
+    bars_on_date_by_tf: dict[str, list[OhlcvBarModel]],
+    has_prior_bars: bool,
+    conflict_timestamps: set[datetime],
+    session_date: date,
+    eval_now: datetime,
+    settings: Settings,
+) -> _InstrumentSessionClose:
+    """Strictly validate an instrument's end-of-session close on exchange-local session_date."""
+    is_open, cov_known, open_utc, close_utc, sess_reason = _resolve_session_bounds_for_date(
+        cal, overrides_by_date, session_date
+    )
+    if not cov_known or not is_open or open_utc is None or close_utc is None:
+        return _InstrumentSessionClose(
+            status=EOD_STATUS_INVALID_SESSION,
+            close_price=None,
+            close_ts=None,
+            session_open_utc=None,
+            session_close_utc=None,
+            is_trading_session=False,
+            coverage_known=cov_known,
+            reason=sess_reason,
+        )
+
+    if eval_now < close_utc:
+        return _InstrumentSessionClose(
+            status=EOD_STATUS_INCOMPLETE_SESSION,
+            close_price=None,
+            close_ts=None,
+            session_open_utc=open_utc,
+            session_close_utc=close_utc,
+            is_trading_session=True,
+            coverage_known=True,
+            reason=(
+                f"{inst.exchange}:{inst.symbol} session on {session_date.isoformat()} "
+                f"closes at {close_utc.isoformat()}, after evaluation time {eval_now.isoformat()}."
+            ),
+        )
+
+    # 1. Prefer validated 1d daily session bar for session_date when available.
+    daily_raw = bars_on_date_by_tf.get("1d", [])
+    if daily_raw:
+        daily_sorted = sorted(daily_raw, key=lambda b: (_ensure_utc(b.bar_timestamp), b.id))
+        dedup_daily: dict[datetime, OhlcvBarModel] = {}
+        for br in daily_sorted:
+            b_ts = _ensure_utc(br.bar_timestamp)
+            if b_ts in dedup_daily and dedup_daily[b_ts].close != br.close:
+                return _InstrumentSessionClose(
+                    status=EOD_STATUS_UNAVAILABLE,
+                    close_price=None,
+                    close_ts=None,
+                    session_open_utc=open_utc,
+                    session_close_utc=close_utc,
+                    is_trading_session=True,
+                    coverage_known=True,
+                    reason=(
+                        f"{inst.exchange}:{inst.symbol} has conflicting duplicate 1d bars at "
+                        f"{b_ts.isoformat()}."
+                    ),
+                )
+            dedup_daily[b_ts] = br
+
+        d_bar = dedup_daily[max(dedup_daily.keys())]
+        d_ts = _ensure_utc(d_bar.bar_timestamp)
+        if d_ts in conflict_timestamps or not _is_valid_ohlcv_bar(d_bar):
+            return _InstrumentSessionClose(
+                status=EOD_STATUS_UNAVAILABLE,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} 1d bar at {d_ts.isoformat()} failed "
+                    "OHLCV integrity or conflict check."
+                ),
+            )
+        avail_at = d_ts + timedelta(minutes=d_bar.delay_minutes)
+        if avail_at > eval_now:
+            return _InstrumentSessionClose(
+                status=EOD_STATUS_INCOMPLETE_SESSION,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} 1d closing bar delayed until "
+                    f"{avail_at.isoformat()} > {eval_now.isoformat()}."
+                ),
+            )
+        return _InstrumentSessionClose(
+            status=EOD_STATUS_VERIFIED,
+            close_price=d_bar.close,
+            close_ts=d_ts,
+            session_open_utc=open_utc,
+            session_close_utc=close_utc,
+            is_trading_session=True,
+            coverage_known=True,
+            reason=f"Verified 1d EOD close ({sess_reason}).",
+        )
+
+    # 2. Otherwise require a complete intraday bar sequence covering [session_open, session_close].
+    intraday_failure: _InstrumentSessionClose | None = None
+    for tf in INTRADAY_BAR_TIMEFRAMES:
+        tf_bars = bars_on_date_by_tf.get(tf, [])
+        if not tf_bars:
+            continue
+        step = _BAR_TIMEFRAME_DELTAS[tf]
+        sorted_bars = sorted(tf_bars, key=lambda b: (_ensure_utc(b.bar_timestamp), b.id))
+        dedup_intra: dict[datetime, OhlcvBarModel] = {}
+        has_conflict = False
+        for br in sorted_bars:
+            b_ts = _ensure_utc(br.bar_timestamp)
+            if b_ts < open_utc or b_ts > close_utc:
+                continue
+            if b_ts in dedup_intra and dedup_intra[b_ts].close != br.close:
+                has_conflict = True
+                break
+            if b_ts in conflict_timestamps:
+                has_conflict = True
+                break
+            dedup_intra[b_ts] = br
+
+        if has_conflict:
+            return _InstrumentSessionClose(
+                status=EOD_STATUS_UNAVAILABLE,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=f"{inst.exchange}:{inst.symbol} {tf} bars contain conflicting records.",
+            )
+
+        if not dedup_intra:
+            intraday_failure = _InstrumentSessionClose(
+                status=EOD_STATUS_INCOMPLETE_SESSION,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} has no {tf} bars within session "
+                    f"[{open_utc.isoformat()}..{close_utc.isoformat()}]."
+                ),
+            )
+            continue
+
+        ordered_ts = sorted(dedup_intra.keys())
+        first_ts = ordered_ts[0]
+        last_ts = ordered_ts[-1]
+        if (first_ts - open_utc) > step:
+            intraday_failure = _InstrumentSessionClose(
+                status=EOD_STATUS_INCOMPLETE_SESSION,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} {tf} stream missing opening bar(s) "
+                    f"(first={first_ts.isoformat()}, open={open_utc.isoformat()})."
+                ),
+            )
+            continue
+
+        missing_mid = False
+        for k in range(1, len(ordered_ts)):
+            if (ordered_ts[k] - ordered_ts[k - 1]) > step:
+                intraday_failure = _InstrumentSessionClose(
+                    status=EOD_STATUS_INCOMPLETE_SESSION,
+                    close_price=None,
+                    close_ts=None,
+                    session_open_utc=open_utc,
+                    session_close_utc=close_utc,
+                    is_trading_session=True,
+                    coverage_known=True,
+                    reason=(
+                        f"{inst.exchange}:{inst.symbol} {tf} stream missing intermediate bar(s) "
+                        f"between {ordered_ts[k - 1].isoformat()} and {ordered_ts[k].isoformat()}."
+                    ),
+                )
+                missing_mid = True
+                break
+        if missing_mid:
+            continue
+
+        if (close_utc - last_ts) > step:
+            intraday_failure = _InstrumentSessionClose(
+                status=EOD_STATUS_INCOMPLETE_SESSION,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} {tf} stream missing closing bar(s) "
+                    f"(last={last_ts.isoformat()}, close={close_utc.isoformat()})."
+                ),
+            )
+            continue
+
+        last_bar = dedup_intra[last_ts]
+        if not _is_valid_ohlcv_bar(last_bar):
+            return _InstrumentSessionClose(
+                status=EOD_STATUS_UNAVAILABLE,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=f"{inst.exchange}:{inst.symbol} final {tf} bar failed OHLCV validation.",
+            )
+
+        avail_at = last_ts + timedelta(minutes=last_bar.delay_minutes)
+        if avail_at > eval_now:
+            intraday_failure = _InstrumentSessionClose(
+                status=EOD_STATUS_INCOMPLETE_SESSION,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} final {tf} bar delayed until "
+                    f"{avail_at.isoformat()} > {eval_now.isoformat()}."
+                ),
+            )
+            continue
+
+        if (
+            last_bar.is_delayed
+            and last_bar.delay_minutes > settings.PAPER_MAX_INTRADAY_DELAY_MINUTES
+            and not settings.PAPER_ALLOW_DELAYED_EXECUTION
+        ):
+            intraday_failure = _InstrumentSessionClose(
+                status=EOD_STATUS_STALE_DATA,
+                close_price=None,
+                close_ts=None,
+                session_open_utc=open_utc,
+                session_close_utc=close_utc,
+                is_trading_session=True,
+                coverage_known=True,
+                reason=(
+                    f"{inst.exchange}:{inst.symbol} final {tf} bar delay "
+                    f"({last_bar.delay_minutes}m) exceeds allowed intraday delay "
+                    f"({settings.PAPER_MAX_INTRADAY_DELAY_MINUTES}m)."
+                ),
+            )
+            continue
+
+        return _InstrumentSessionClose(
+            status=EOD_STATUS_VERIFIED,
+            close_price=last_bar.close,
+            close_ts=last_ts,
+            session_open_utc=open_utc,
+            session_close_utc=close_utc,
+            is_trading_session=True,
+            coverage_known=True,
+            reason=f"Verified final {tf} session close ({sess_reason}).",
+        )
+
+    if intraday_failure is not None:
+        return intraday_failure
+
+    # 3. No bars on session_date at all -> never forward-fill stale prior closes.
+    if has_prior_bars:
+        return _InstrumentSessionClose(
+            status=EOD_STATUS_STALE_DATA,
+            close_price=None,
+            close_ts=None,
+            session_open_utc=open_utc,
+            session_close_utc=close_utc,
+            is_trading_session=True,
+            coverage_known=True,
+            reason=(
+                f"No market bar for {inst.exchange}:{inst.symbol} on {session_date.isoformat()}; "
+                "refusing to forward-fill prior-session price as EOD."
+            ),
+        )
+    return _InstrumentSessionClose(
+        status=EOD_STATUS_MISSING_MARKET_DATA,
+        close_price=None,
+        close_ts=None,
+        session_open_utc=open_utc,
+        session_close_utc=close_utc,
+        is_trading_session=True,
+        coverage_known=True,
+        reason=(
+            f"No market bars available for {inst.exchange}:{inst.symbol} on or before "
+            f"{session_date.isoformat()}."
+        ),
+    )
+
+
+def _build_canonical_daily_equity_curve(
+    *,
+    account: PortfolioAccountModel,
+    tz: ZoneInfo,
+    eval_now: datetime,
+    instruments: dict[uuid.UUID, InstrumentModel],
+    calendars: dict[str, TradingCalendarModel],
+    overrides_by_cal: dict[str, dict[date, CalendarOverrideModel]],
+    journal_entries: list[JournalEntryModel],
+    postings_by_entry: dict[uuid.UUID, list[LedgerPostingModel]],
+    corp_actions: list[PortfolioCorporateActionModel],
+    fills: list[OrderFillModel],
+    order_by_id: dict[uuid.UUID, OrderModel],
+    bars_by_inst: dict[uuid.UUID, list[OhlcvBarModel]],
+    conflict_ts_by_inst: dict[uuid.UUID, set[datetime]],
+    seeded_positions: list[PositionModel],
+    settings: Settings,
+) -> list[dict[str, object]]:
+    """Build canonical daily EOD equity series with explicit per-session quality statuses."""
+    non_bar_events: list[tuple[datetime, int, int, str, object]] = []
+    for je in journal_entries:
+        non_bar_events.append((_ensure_utc(je.occurred_at), 0, 0, str(je.id), je))
+    for ca in corp_actions:
+        if ca.action_type == "SPLIT" or (
+            ca.action_type == "RIGHTS"
+            and ca.rights_policy == "SUBSCRIBE"
+            and (ca.subscribed_quantity or ZERO) > ZERO
+        ):
+            non_bar_events.append((_ensure_utc(ca.effective_at), 1, 0, str(ca.id), ca))
+    for fl in fills:
+        side_rank = 0 if order_by_id[fl.order_id].side == OrderSide.BUY.value else 1
+        non_bar_events.append((_ensure_utc(fl.filled_at), 2, side_rank, str(fl.id), fl))
+    for pos in seeded_positions:
+        non_bar_events.append((_ensure_utc(pos.updated_at), 3, 0, str(pos.id), pos))
+    non_bar_events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    if not non_bar_events:
+        return []
+
+    inst_tz_map: dict[uuid.UUID, ZoneInfo] = {}
+    inst_bars_by_date_tf: dict[uuid.UUID, dict[date, dict[str, list[OhlcvBarModel]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
+    inst_earliest_bar_date: dict[uuid.UUID, date] = {}
+    for iid, b_list in bars_by_inst.items():
+        inst_obj = instruments.get(iid)
+        i_tz = (
+            validate_timezone_name(inst_obj.timezone) if inst_obj is not None else ZoneInfo("UTC")
+        )
+        inst_tz_map[iid] = i_tz
+        for br in b_list:
+            b_dt = _ensure_utc(br.bar_timestamp).astimezone(i_tz).date()
+            inst_bars_by_date_tf[iid][b_dt][br.timeframe].append(br)
+        if inst_bars_by_date_tf[iid]:
+            inst_earliest_bar_date[iid] = min(inst_bars_by_date_tf[iid].keys())
+
+    first_date = _ensure_utc(non_bar_events[0][0]).astimezone(tz).date()
+    for ev_ts, ev_kind, _, _, ev_obj in non_bar_events:
+        if ev_kind == 2:
+            fl_ev: OrderFillModel = ev_obj  # type: ignore[assignment]
+            iid = order_by_id[fl_ev.order_id].instrument_id
+            inst_obj = instruments.get(iid)
+            if inst_obj is not None:
+                i_tz = inst_tz_map.setdefault(iid, validate_timezone_name(inst_obj.timezone))
+                first_date = min(first_date, ev_ts.astimezone(i_tz).date())
+
+    last_date = eval_now.astimezone(tz).date()
+    for i_tz in inst_tz_map.values():
+        last_date = max(last_date, eval_now.astimezone(i_tz).date())
+
+    d_cash = ZERO
+    d_qty: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
+    ledger_currency_mismatch = False
+    ev_idx = 0
+    total_evs = len(non_bar_events)
+
+    def _apply_non_bar_event(ev_item: tuple[datetime, int, int, str, object]) -> None:
+        nonlocal d_cash, ledger_currency_mismatch
+        _, kind, _, _, payload = ev_item
+        if kind == 0:
+            je_row: JournalEntryModel = payload  # type: ignore[assignment]
+            for line in postings_by_entry.get(je_row.id, []):
+                if line.currency.upper() != account.base_currency.upper():
+                    ledger_currency_mismatch = True
+                    continue
+                amt = Decimal(line.amount)
+                signed_amt = amt if line.side == EntrySide.DEBIT.value else -amt
+                if line.account_code in _CASH_CODES:
+                    d_cash += signed_amt
+            d_cash = round_money(d_cash)
+        elif kind == 1:
+            ca_split: PortfolioCorporateActionModel = payload  # type: ignore[assignment]
+            inst_meta = instruments.get(ca_split.instrument_id)
+            lot_sz = inst_meta.lot_size if inst_meta is not None else Decimal("1")
+            if ca_split.action_type == "RIGHTS":
+                sub_q = ca_split.subscribed_quantity or ZERO
+                d_qty[ca_split.instrument_id] = round_money(d_qty[ca_split.instrument_id] + sub_q)
+            else:
+                d_qty[ca_split.instrument_id] = compute_split_quantity(
+                    d_qty[ca_split.instrument_id],
+                    ca_split.ratio,
+                    lot_size=lot_sz,
+                    rounding_mode=ca_split.rounding_mode,
+                )
+        elif kind == 2:
+            fill_ev: OrderFillModel = payload  # type: ignore[assignment]
+            ord_ev = order_by_id[fill_ev.order_id]
+            if ord_ev.side == OrderSide.BUY.value:
+                d_qty[ord_ev.instrument_id] += fill_ev.fill_quantity
+            else:
+                d_qty[ord_ev.instrument_id] = max(
+                    ZERO, d_qty[ord_ev.instrument_id] - fill_ev.fill_quantity
+                )
+        else:
+            pos_ev: PositionModel = payload  # type: ignore[assignment]
+            d_qty[pos_ev.instrument_id] = pos_ev.quantity
+
+    result: list[dict[str, object]] = []
+    daily_peak_equity = ZERO
+    cur_date = first_date
+    while cur_date <= last_date:
+        next_mid_tz = datetime(cur_date.year, cur_date.month, cur_date.day, tzinfo=tz) + timedelta(
+            days=1
+        )
+        day_end_tz_utc = min(eval_now, next_mid_tz.astimezone(UTC) - timedelta(microseconds=1))
+        had_account_event = False
+        day_fill_insts: set[uuid.UUID] = set()
+        last_ev_ts: datetime | None = None
+
+        while ev_idx < total_evs and non_bar_events[ev_idx][0] <= day_end_tz_utc:
+            ev_item = non_bar_events[ev_idx]
+            _apply_non_bar_event(ev_item)
+            had_account_event = True
+            last_ev_ts = ev_item[0]
+            if ev_item[1] == 2:
+                fl_x: OrderFillModel = ev_item[4]  # type: ignore[assignment]
+                day_fill_insts.add(order_by_id[fl_x.order_id].instrument_id)
+            ev_idx += 1
+
+        # Extend cutoff through the close of any held or same-date traded instrument whose
+        # exchange session on cur_date ends after day_end_tz_utc (e.g., US market vs IST midnight).
+        candidate_ids = {iid for iid, q in d_qty.items() if q > ZERO} | day_fill_insts
+        max_close_utc: datetime | None = None
+        for iid in candidate_ids:
+            inst_obj = instruments.get(iid)
+            if inst_obj is None:
+                continue
+            cal_obj = calendars.get(inst_obj.calendar_code)
+            is_open, _, _, close_utc, _ = _resolve_session_bounds_for_date(
+                cal_obj, overrides_by_cal.get(inst_obj.calendar_code, {}), cur_date
+            )
+            if is_open and close_utc is not None:
+                if max_close_utc is None or close_utc > max_close_utc:
+                    max_close_utc = close_utc
+
+        if max_close_utc is not None and max_close_utc > day_end_tz_utc:
+            ext_cutoff = min(eval_now, max_close_utc)
+            while ev_idx < total_evs and non_bar_events[ev_idx][0] <= ext_cutoff:
+                ev_item = non_bar_events[ev_idx]
+                # Only pull in events belonging to cur_date in that instrument's timezone
+                pull_in = True
+                if ev_item[1] == 2:
+                    fl_y: OrderFillModel = ev_item[4]  # type: ignore[assignment]
+                    y_iid = order_by_id[fl_y.order_id].instrument_id
+                    y_inst = instruments.get(y_iid)
+                    if y_inst is not None:
+                        y_tz = inst_tz_map.setdefault(
+                            y_iid, validate_timezone_name(y_inst.timezone)
+                        )
+                        if ev_item[0].astimezone(y_tz).date() != cur_date:
+                            pull_in = False
+                if not pull_in:
+                    break
+                _apply_non_bar_event(ev_item)
+                had_account_event = True
+                last_ev_ts = ev_item[0]
+                if ev_item[1] == 2:
+                    fl_z: OrderFillModel = ev_item[4]  # type: ignore[assignment]
+                    day_fill_insts.add(order_by_id[fl_z.order_id].instrument_id)
+                ev_idx += 1
+
+        held_ids = sorted((iid for iid, q in d_qty.items() if q > ZERO), key=str)
+        has_bar_on_date = any(
+            cur_date in inst_bars_by_date_tf.get(iid, {})
+            for iid in set(held_ids) | set(bars_by_inst)
+        )
+        has_activity_on_date = had_account_event or has_bar_on_date
+
+        if not held_ids:
+            if had_account_event:
+                if ledger_currency_mismatch:
+                    result.append(
+                        {
+                            "trading_date": cur_date,
+                            "timestamp": last_ev_ts,
+                            "cash_balance": None,
+                            "market_value": None,
+                            "equity": None,
+                            "peak_equity": None,
+                            "drawdown_amount": None,
+                            "drawdown_pct": None,
+                            "status": EOD_STATUS_UNAVAILABLE,
+                            "status_reason": "Ledger postings contain non-base currency entries.",
+                            "is_trading_session": True,
+                            "breaks_continuity": True,
+                            "session_open_utc": None,
+                            "session_close_utc": None,
+                        }
+                    )
+                else:
+                    # Cash-only day with an explicit account event (e.g. deposit or liquidation)
+                    cash_status = EOD_STATUS_VERIFIED
+                    cash_reason = "Cash-only account balance verified from ledger."
+                    cash_trading_sess = True
+                    cash_breaks = False
+                    sess_open_out: datetime | None = None
+                    sess_close_out: datetime | None = None
+                    if day_fill_insts:
+                        # Liquidation to cash on cur_date: verify traded exchange session closed
+                        for f_iid in sorted(day_fill_insts, key=str):
+                            f_inst = instruments.get(f_iid)
+                            f_cal = calendars.get(f_inst.calendar_code) if f_inst else None
+                            f_open, f_cov, f_open_utc, f_close_utc, f_reason = (
+                                _resolve_session_bounds_for_date(
+                                    f_cal,
+                                    overrides_by_cal.get(f_inst.calendar_code, {})
+                                    if f_inst
+                                    else {},
+                                    cur_date,
+                                )
+                            )
+                            if not f_cov or not f_open or f_close_utc is None:
+                                cash_status = EOD_STATUS_INVALID_SESSION
+                                cash_reason = f_reason
+                                cash_trading_sess = False
+                                cash_breaks = not f_cov
+                                break
+                            sess_open_out = f_open_utc
+                            sess_close_out = f_close_utc
+                            if eval_now < f_close_utc:
+                                cash_status = EOD_STATUS_INCOMPLETE_SESSION
+                                cash_reason = (
+                                    f"Session on {cur_date.isoformat()} closes at "
+                                    f"{f_close_utc.isoformat()}, after {eval_now.isoformat()}."
+                                )
+                                cash_breaks = True
+                                break
+                    if cash_status == EOD_STATUS_VERIFIED:
+                        if d_cash > daily_peak_equity:
+                            daily_peak_equity = d_cash
+                        d_dd_amt = (
+                            round_money(daily_peak_equity - d_cash)
+                            if daily_peak_equity > d_cash
+                            else ZERO
+                        )
+                        d_dd_pct = (
+                            round_money((d_dd_amt / daily_peak_equity) * _PCT_HUNDRED)
+                            if daily_peak_equity > ZERO
+                            else ZERO
+                        )
+                        result.append(
+                            {
+                                "trading_date": cur_date,
+                                "timestamp": last_ev_ts or day_end_tz_utc,
+                                "cash_balance": d_cash,
+                                "market_value": ZERO,
+                                "equity": d_cash,
+                                "peak_equity": daily_peak_equity,
+                                "drawdown_amount": d_dd_amt,
+                                "drawdown_pct": d_dd_pct,
+                                "status": cash_status,
+                                "status_reason": cash_reason,
+                                "is_trading_session": cash_trading_sess,
+                                "breaks_continuity": False,
+                                "session_open_utc": sess_open_out,
+                                "session_close_utc": sess_close_out,
+                            }
+                        )
+                    else:
+                        result.append(
+                            {
+                                "trading_date": cur_date,
+                                "timestamp": None,
+                                "cash_balance": d_cash,
+                                "market_value": None,
+                                "equity": None,
+                                "peak_equity": None,
+                                "drawdown_amount": None,
+                                "drawdown_pct": None,
+                                "status": cash_status,
+                                "status_reason": cash_reason,
+                                "is_trading_session": cash_trading_sess,
+                                "breaks_continuity": cash_breaks,
+                                "session_open_utc": sess_open_out,
+                                "session_close_utc": sess_close_out,
+                            }
+                        )
+            cur_date += timedelta(days=1)
+            continue
+
+        # Held positions exist on cur_date: validate every held instrument's session close.
+        if ledger_currency_mismatch:
+            result.append(
+                {
+                    "trading_date": cur_date,
+                    "timestamp": None,
+                    "cash_balance": None,
+                    "market_value": None,
+                    "equity": None,
+                    "peak_equity": None,
+                    "drawdown_amount": None,
+                    "drawdown_pct": None,
+                    "status": EOD_STATUS_UNAVAILABLE,
+                    "status_reason": "Ledger postings contain non-base currency entries.",
+                    "is_trading_session": True,
+                    "breaks_continuity": True,
+                    "session_open_utc": None,
+                    "session_close_utc": None,
+                }
+            )
+            cur_date += timedelta(days=1)
+            continue
+
+        per_inst_close: dict[uuid.UUID, _InstrumentSessionClose] = {}
+        for iid in held_ids:
+            inst_obj = instruments.get(iid)
+            if inst_obj is None:
+                per_inst_close[iid] = _InstrumentSessionClose(
+                    status=EOD_STATUS_UNAVAILABLE,
+                    close_price=None,
+                    close_ts=None,
+                    session_open_utc=None,
+                    session_close_utc=None,
+                    is_trading_session=True,
+                    coverage_known=False,
+                    reason=f"Instrument '{iid}' metadata missing.",
+                )
+                continue
+            if inst_obj.currency.upper() != account.base_currency.upper():
+                per_inst_close[iid] = _InstrumentSessionClose(
+                    status=EOD_STATUS_UNAVAILABLE,
+                    close_price=None,
+                    close_ts=None,
+                    session_open_utc=None,
+                    session_close_utc=None,
+                    is_trading_session=True,
+                    coverage_known=True,
+                    reason=(
+                        f"Currency mismatch: {inst_obj.exchange}:{inst_obj.symbol} "
+                        f"({inst_obj.currency}) != account {account.base_currency}."
+                    ),
+                )
+                continue
+            cal_obj = calendars.get(inst_obj.calendar_code)
+            earliest_b = inst_earliest_bar_date.get(iid)
+            has_prior = earliest_b is not None and earliest_b < cur_date
+            per_inst_close[iid] = _validate_instrument_session_close(
+                inst=inst_obj,
+                cal=cal_obj,
+                overrides_by_date=overrides_by_cal.get(inst_obj.calendar_code, {}),
+                bars_on_date_by_tf=inst_bars_by_date_tf.get(iid, {}).get(cur_date, {}),
+                has_prior_bars=has_prior,
+                conflict_timestamps=conflict_ts_by_inst.get(iid, set()),
+                session_date=cur_date,
+                eval_now=eval_now,
+                settings=settings,
+            )
+
+        outcomes = list(per_inst_close.values())
+        open_times = [o.session_open_utc for o in outcomes if o.session_open_utc is not None]
+        close_times = [o.session_close_utc for o in outcomes if o.session_close_utc is not None]
+        min_open_utc = min(open_times) if open_times else None
+        max_close_utc_res = max(close_times) if close_times else None
+
+        # Unstarted session (e.g., tomorrow in another timezone before open): skip cleanly.
+        if min_open_utc is not None and eval_now < min_open_utc and not has_activity_on_date:
+            cur_date += timedelta(days=1)
+            continue
+
+        all_confirmed_closed = all(
+            o.status == EOD_STATUS_INVALID_SESSION and not o.is_trading_session and o.coverage_known
+            for o in outcomes
+        )
+        if all_confirmed_closed:
+            if has_activity_on_date:
+                result.append(
+                    {
+                        "trading_date": cur_date,
+                        "timestamp": None,
+                        "cash_balance": d_cash,
+                        "market_value": None,
+                        "equity": None,
+                        "peak_equity": None,
+                        "drawdown_amount": None,
+                        "drawdown_pct": None,
+                        "status": EOD_STATUS_INVALID_SESSION,
+                        "status_reason": "; ".join(o.reason for o in outcomes),
+                        "is_trading_session": False,
+                        "breaks_continuity": False,
+                        "session_open_utc": None,
+                        "session_close_utc": None,
+                    }
+                )
+            cur_date += timedelta(days=1)
+            continue
+
+        # Priority: UNAVAILABLE -> INVALID_SESSION -> INCOMPLETE_SESSION -> STALE -> MISSING
+        day_status: str | None = None
+        for candidate_st in (
+            EOD_STATUS_UNAVAILABLE,
+            EOD_STATUS_INVALID_SESSION,
+            EOD_STATUS_INCOMPLETE_SESSION,
+            EOD_STATUS_STALE_DATA,
+            EOD_STATUS_MISSING_MARKET_DATA,
+        ):
+            matching = [o for o in outcomes if o.status == candidate_st]
+            if matching:
+                day_status = candidate_st
+                day_reason = "; ".join(o.reason for o in matching)
+                break
+
+        if day_status is not None:
+            is_sess = day_status != EOD_STATUS_INVALID_SESSION
+            result.append(
+                {
+                    "trading_date": cur_date,
+                    "timestamp": None,
+                    "cash_balance": d_cash,
+                    "market_value": None,
+                    "equity": None,
+                    "peak_equity": None,
+                    "drawdown_amount": None,
+                    "drawdown_pct": None,
+                    "status": day_status,
+                    "status_reason": day_reason,
+                    "is_trading_session": is_sess,
+                    "breaks_continuity": True,
+                    "session_open_utc": min_open_utc,
+                    "session_close_utc": max_close_utc_res,
+                }
+            )
+            cur_date += timedelta(days=1)
+            continue
+
+        # Every held instrument is VERIFIED_EOD on cur_date.
+        mtm_val = round_money(
+            sum(
+                (d_qty[iid] * (per_inst_close[iid].close_price or ZERO) for iid in held_ids),
+                start=ZERO,
+            )
+        )
+        d_eq = round_money(d_cash + mtm_val)
+        if d_eq > daily_peak_equity:
+            daily_peak_equity = d_eq
+        d_dd_amt = round_money(daily_peak_equity - d_eq) if daily_peak_equity > d_eq else ZERO
+        d_dd_pct = (
+            round_money((d_dd_amt / daily_peak_equity) * _PCT_HUNDRED)
+            if daily_peak_equity > ZERO
+            else ZERO
+        )
+        close_timestamps = [o.close_ts for o in outcomes if o.close_ts is not None]
+        obs_ts = (
+            max(close_timestamps) if close_timestamps else (max_close_utc_res or day_end_tz_utc)
+        )
+        if last_ev_ts is not None and last_ev_ts > obs_ts:
+            obs_ts = last_ev_ts
+        result.append(
+            {
+                "trading_date": cur_date,
+                "timestamp": obs_ts,
+                "cash_balance": d_cash,
+                "market_value": mtm_val,
+                "equity": d_eq,
+                "peak_equity": daily_peak_equity,
+                "drawdown_amount": d_dd_amt,
+                "drawdown_pct": d_dd_pct,
+                "status": EOD_STATUS_VERIFIED,
+                "status_reason": "; ".join(o.reason for o in outcomes),
+                "is_trading_session": True,
+                "breaks_continuity": False,
+                "session_open_utc": min_open_utc,
+                "session_close_utc": max_close_utc_res,
+            }
+        )
+        cur_date += timedelta(days=1)
+
+    return result
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -177,6 +1077,61 @@ class PaperOperationsReportService:
         calendars = {
             row.code: row for row in session.execute(select(TradingCalendarModel)).scalars().all()
         }
+
+        # Load calendar overrides & conflict events for strict daily EOD session validation.
+        relevant_cal_codes = {
+            inst.calendar_code for inst in instruments.values() if inst.calendar_code
+        }
+        overrides_by_cal: dict[str, dict[date, CalendarOverrideModel]] = defaultdict(dict)
+        if relevant_cal_codes:
+            ov_rows = list(
+                session.execute(
+                    select(CalendarOverrideModel).where(
+                        CalendarOverrideModel.calendar_code.in_(sorted(relevant_cal_codes))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for ov in ov_rows:
+                overrides_by_cal[ov.calendar_code][ov.session_date] = ov
+        for cal_code in relevant_cal_codes:
+            cal_obj = calendars.get(cal_code)
+            if cal_obj is None:
+                default_cal = next((c for c in DEFAULT_CALENDARS if c.code == cal_code), None)
+                if default_cal is not None:
+                    cal_obj = TradingCalendarModel(
+                        code=default_cal.code,
+                        exchange=default_cal.exchange,
+                        timezone=default_cal.timezone,
+                        session_open_local=default_cal.session_open_local,
+                        session_close_local=default_cal.session_close_local,
+                        trading_weekdays=list(default_cal.trading_weekdays),
+                        version=default_cal.version,
+                        coverage_start_date=default_cal.coverage_start_date,
+                        coverage_end_date=default_cal.coverage_end_date,
+                        verification_status=default_cal.verification_status,
+                    )
+                    calendars[cal_code] = cal_obj
+            if cal_obj is not None and cal_obj.verification_status == "SAMPLE_DEFAULT":
+                for def_ov in DEFAULT_CALENDAR_OVERRIDES:
+                    if (
+                        def_ov.calendar_code == cal_code
+                        and def_ov.session_date not in overrides_by_cal[cal_code]
+                    ):
+                        ov_type = def_ov.override_type or (
+                            "HOLIDAY" if def_ov.is_closed else "SPECIAL_SESSION"
+                        )
+                        overrides_by_cal[cal_code][def_ov.session_date] = CalendarOverrideModel(
+                            calendar_code=def_ov.calendar_code,
+                            session_date=def_ov.session_date,
+                            name=def_ov.name,
+                            override_type=ov_type,
+                            is_closed=def_ov.is_closed,
+                            open_local=def_ov.open_local,
+                            close_local=def_ov.close_local,
+                            version=def_ov.version,
+                        )
 
         sessions = list(
             session.execute(
@@ -362,6 +1317,7 @@ class PaperOperationsReportService:
             ),
         }
         bars_by_inst: dict[uuid.UUID, list[OhlcvBarModel]] = defaultdict(list)
+        conflict_ts_by_inst: dict[uuid.UUID, set[datetime]] = defaultdict(set)
         if relevant_inst_ids:
             bar_rows = list(
                 session.execute(
@@ -377,6 +1333,20 @@ class PaperOperationsReportService:
             )
             for br in bar_rows:
                 bars_by_inst[br.instrument_id].append(br)
+            conflict_rows = list(
+                session.execute(
+                    select(DataQualityEventModel).where(
+                        DataQualityEventModel.instrument_id.in_(sorted(relevant_inst_ids, key=str)),
+                        DataQualityEventModel.event_type == "CONFLICT_BAR",
+                        DataQualityEventModel.recorded_at <= eval_now,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for cr in conflict_rows:
+                if cr.bar_timestamp is not None:
+                    conflict_ts_by_inst[cr.instrument_id].add(_ensure_utc(cr.bar_timestamp))
 
         # ------------------------------------------------------------------
         # 1. Execution Quality, Slippage & Strategy Attribution
@@ -896,36 +1866,32 @@ class PaperOperationsReportService:
                 "equity": equity,
             }
 
-        # Canonical daily, end-of-session equity series (uncapped by the 500-event chart window).
-        daily_equity_curve: list[dict[str, object]] = []
-        daily_peak_equity = ZERO
-        for d_local in sorted(daily_ending_snapshot.keys()):
-            snap = daily_ending_snapshot[d_local]
-            if snap is None:
-                continue
-            d_eq = snap["equity"]
-            if not isinstance(d_eq, Decimal):
-                continue
-            if d_eq > daily_peak_equity:
-                daily_peak_equity = d_eq
-            d_dd_amt = round_money(daily_peak_equity - d_eq) if daily_peak_equity > d_eq else ZERO
-            d_dd_pct = (
-                round_money((d_dd_amt / daily_peak_equity) * _PCT_HUNDRED)
-                if daily_peak_equity > ZERO
-                else ZERO
-            )
-            daily_equity_curve.append(
-                {
-                    "trading_date": d_local,
-                    "timestamp": snap["timestamp"],
-                    "cash_balance": snap["cash_balance"],
-                    "market_value": snap["market_value"],
-                    "equity": d_eq,
-                    "peak_equity": daily_peak_equity,
-                    "drawdown_amount": d_dd_amt,
-                    "drawdown_pct": d_dd_pct,
-                }
-            )
+        # Canonical daily, end-of-session equity series with strict session-close validation.
+        daily_equity_curve = _build_canonical_daily_equity_curve(
+            account=account,
+            tz=tz,
+            eval_now=eval_now,
+            instruments=instruments,
+            calendars=calendars,
+            overrides_by_cal=overrides_by_cal,
+            journal_entries=journal_entries,
+            postings_by_entry=postings_by_entry,
+            corp_actions=corp_actions,
+            fills=fills,
+            order_by_id=order_by_id,
+            bars_by_inst=bars_by_inst,
+            conflict_ts_by_inst=conflict_ts_by_inst,
+            seeded_positions=(
+                [
+                    pos_row
+                    for pos_row in open_pos_rows
+                    if _ensure_utc(pos_row.updated_at) <= eval_now or as_of_utc is None
+                ]
+                if (not fills and not future_fills_exist)
+                else []
+            ),
+            settings=self._settings,
+        )
 
         # Compute temporally consistent as-of financial state from timeline <= eval_now
         as_of_cash = cur_cash if journal_entries else ZERO
