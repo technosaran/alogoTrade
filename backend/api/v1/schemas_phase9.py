@@ -6,7 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from backend.api.v1.schemas import StrictDecimal
 
@@ -30,6 +30,16 @@ class UpdatePortfolioRiskLimitsRequest(BaseModel):
     lookback_days: int = Field(default=60, ge=20, le=2000)
     confidence_level: StrictDecimal = Decimal("0.95")
     fail_closed_on_missing_data: bool = True
+
+    @field_validator("fail_closed_on_missing_data")
+    @classmethod
+    def _require_fail_closed(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError(
+                "fail_closed_on_missing_data cannot be disabled; missing or unreliable risk "
+                "data must always remain UNAVAILABLE."
+            )
+        return True
 
 
 class EvaluateRiskLimitsRequest(BaseModel):

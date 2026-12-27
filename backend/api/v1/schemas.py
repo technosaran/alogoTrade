@@ -956,6 +956,17 @@ class PaperEquityPointResponse(BaseModel):
     drawdown_pct: StrictDecimal
 
 
+class PaperDailyEquityPointResponse(BaseModel):
+    trading_date: date
+    timestamp: datetime
+    cash_balance: StrictDecimal
+    market_value: StrictDecimal
+    equity: StrictDecimal
+    peak_equity: StrictDecimal
+    drawdown_amount: StrictDecimal
+    drawdown_pct: StrictDecimal
+
+
 class PaperRiskStatusResponse(BaseModel):
     policy_name: str | None
     trading_date: date
@@ -1088,6 +1099,7 @@ class PaperOperationsReportResponse(BaseModel):
     risk_status: PaperRiskStatusResponse
     execution_quality: PaperExecutionQualityResponse
     equity_curve: list[PaperEquityPointResponse]
+    daily_equity_curve: list[PaperDailyEquityPointResponse] = Field(default_factory=list)
     daily_summaries: list[PaperDailySummaryResponse]
     strategy_performance: list[PaperStrategyPerformanceResponse]
     risk_breaches: list[PaperRiskBreachResponse]

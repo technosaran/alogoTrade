@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.core.config import Settings
 from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
 from backend.core.money import ZERO, format_decimal, round_money
+from backend.market_data.corporate_actions import CorporateActionRegistryService
 from backend.monitoring.audit import AuditService
 from backend.risk.advanced_metrics import AdvancedRiskMetricsService
 from backend.risk.portfolio_intelligence import PortfolioIntelligenceService
@@ -35,6 +36,7 @@ class StressScenarioService:
         self._settings = settings
         self._intel = PortfolioIntelligenceService(settings=settings)
         self._metrics = AdvancedRiskMetricsService(settings=settings)
+        self._ca_registry = CorporateActionRegistryService()
         self._audit = AuditService()
 
     def run_hypothetical_scenario(
@@ -337,6 +339,8 @@ class StressScenarioService:
 
         contributions: list[dict[str, object]] = []
         missing_history_symbols: list[str] = []
+        unavailable_adjustment_symbols: list[str] = []
+        adjustment_warnings: list[str] = []
         total_pnl_impact = ZERO
         invested_after = ZERO
 
@@ -399,8 +403,103 @@ class StressScenarioService:
                 )
                 continue
 
+            if any(b.is_adjusted for b in bars):
+                unavailable_adjustment_symbols.append(ex_sym)
+                adjustment_warnings.append(
+                    f"{ex_sym}: raw OHLCV bars include pre-adjusted rows without verifiable "
+                    "point-in-time total-return provenance."
+                )
+                contributions.append(
+                    {
+                        "instrument_id": str(iid),
+                        "symbol": ex_sym,
+                        "sector": sec_upper or "UNCLASSIFIED",
+                        "market_value_before": format_decimal(mv_before),
+                        "applied_shock_pct": None,
+                        "shock_source": "CORPORATE_ACTION_ADJUSTMENT_UNAVAILABLE",
+                        "pnl_impact": None,
+                        "market_value_after": None,
+                        "equity_impact_pct": None,
+                        "data_status": "UNAVAILABLE",
+                    }
+                )
+                continue
+
+            adj = self._ca_registry.compute_adjusted_series(
+                session,
+                iid,
+                timeframe="1d",
+                start=start_utc,
+                end=end_utc,
+                include_dividends=True,
+                eligibility_policy="VERIFIED_ONLY",
+                cutoff_mode="POINT_IN_TIME",
+            )
+            min_bar_date = adj.bars[0].local_date
+            max_bar_date = adj.bars[-1].local_date
+            effective_cutoff = adj.ca_cutoff_date or max_bar_date
+            in_window_excluded = [e for e in adj.excluded_actions if e.ex_date <= effective_cutoff]
+            in_window_lifecycle = [
+                ca
+                for ca in self._ca_registry.fetch_actions_for_window(
+                    session,
+                    iid,
+                    min_ex_date=min_bar_date,
+                    max_ex_date=effective_cutoff,
+                )
+                if ca.action_type in {"MERGER", "DELISTING"}
+            ]
+            if (
+                not adj.adjustment_available
+                or adj.unavailable_actions
+                or in_window_excluded
+                or in_window_lifecycle
+                or not adj.is_point_in_time_safe
+                or not adj.is_verified_adjustment
+                or adj.bars[0].adjusted_close <= ZERO
+            ):
+                unavailable_adjustment_symbols.append(ex_sym)
+                if in_window_excluded:
+                    ex_labels = [
+                        f"{e.action_type}@{e.ex_date.isoformat()}" for e in in_window_excluded
+                    ]
+                    adjustment_warnings.append(
+                        f"{ex_sym}: unverified corporate action(s) in window ({ex_labels}); "
+                        "refusing raw unadjusted return."
+                    )
+                if adj.unavailable_actions:
+                    adjustment_warnings.append(
+                        f"{ex_sym}: corporate action adjustment incomplete "
+                        f"({[u.reason_code for u in adj.unavailable_actions]})."
+                    )
+                if in_window_lifecycle:
+                    lc_labels = [
+                        f"{ca.action_type}@{ca.ex_date.isoformat()}" for ca in in_window_lifecycle
+                    ]
+                    adjustment_warnings.append(
+                        f"{ex_sym}: lifecycle corporate action(s) in window ({lc_labels}) "
+                        "prevent continuous total-return replay."
+                    )
+                contributions.append(
+                    {
+                        "instrument_id": str(iid),
+                        "symbol": ex_sym,
+                        "sector": sec_upper or "UNCLASSIFIED",
+                        "market_value_before": format_decimal(mv_before),
+                        "applied_shock_pct": None,
+                        "shock_source": "CORPORATE_ACTION_ADJUSTMENT_UNAVAILABLE",
+                        "pnl_impact": None,
+                        "market_value_after": None,
+                        "equity_impact_pct": None,
+                        "data_status": "UNAVAILABLE",
+                    }
+                )
+                continue
+
+            first_adj_close = adj.bars[0].adjusted_close
+            last_adj_close = adj.bars[-1].adjusted_close
             window_ret_pct = round_money(
-                ((bars[-1].close - bars[0].close) / bars[0].close) * _PCT_HUNDRED
+                ((last_adj_close - first_adj_close) / first_adj_close) * _PCT_HUNDRED
             )
             pnl_impact = round_money(mv_before * (window_ret_pct / _PCT_HUNDRED))
             mv_after = max(ZERO, round_money(mv_before + pnl_impact))
@@ -411,6 +510,7 @@ class StressScenarioService:
                 if eq_before is not None and eq_before > ZERO
                 else ZERO
             )
+            shock_prefix = "OBSERVED_CA_ADJUSTED_OHLCV" if adj.applied_actions else "OBSERVED_OHLCV"
             contributions.append(
                 {
                     "instrument_id": str(iid),
@@ -419,9 +519,10 @@ class StressScenarioService:
                     "market_value_before": format_decimal(mv_before),
                     "applied_shock_pct": format_decimal(window_ret_pct),
                     "shock_source": (
-                        f"OBSERVED_OHLCV_{bars[0].bar_timestamp.date().isoformat()}_TO_"
-                        f"{bars[-1].bar_timestamp.date().isoformat()}"
+                        f"{shock_prefix}_{adj.bars[0].local_date.isoformat()}_TO_"
+                        f"{adj.bars[-1].local_date.isoformat()}"
                     ),
+                    "corporate_actions_applied_count": len(adj.applied_actions),
                     "pnl_impact": format_decimal(pnl_impact),
                     "market_value_after": format_decimal(mv_after),
                     "equity_impact_pct": format_decimal(pct_of_eq),
@@ -429,13 +530,21 @@ class StressScenarioService:
                 }
             )
 
-        warnings: list[str] = []
+        warnings: list[str] = list(adjustment_warnings)
         if missing_history_symbols:
             warnings.append(
                 f"Historical bars unavailable for {missing_history_symbols} during "
                 f"{start_date.isoformat()}..{end_date.isoformat()}; aggregate P&L failed closed "
                 "without fabricating prices."
             )
+        if unavailable_adjustment_symbols:
+            warnings.append(
+                f"Verified corporate-action adjustment data unavailable for "
+                f"{unavailable_adjustment_symbols} during "
+                f"{start_date.isoformat()}..{end_date.isoformat()}; scenario failed closed "
+                "without using unadjusted prices."
+            )
+        if missing_history_symbols or unavailable_adjustment_symbols:
             final_pnl: Decimal | None = None
             eq_after: Decimal | None = None
             eq_impact_pct: Decimal | None = None

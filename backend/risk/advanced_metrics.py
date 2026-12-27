@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 import math
 import uuid
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy import stats
@@ -430,19 +431,24 @@ class AdvancedRiskMetricsService:
             raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
 
         intel = self._intel.analyze_portfolio(session, account_id, as_of_utc=eval_now)
-        raw_curve = intel.get("equity_curve")
+        raw_curve = intel.get("daily_equity_curve")
         eq_curve = raw_curve if isinstance(raw_curve, list) else []
 
         timestamps: list[datetime] = []
         equities: list[float] = []
+        ts_by_local_date: dict[date, datetime] = {}
         for pt in eq_curve:
             if not isinstance(pt, dict):
                 continue
             eq_str = pt.get("equity")
             ts_str = pt.get("timestamp")
+            d_str = pt.get("date")
             if isinstance(eq_str, str) and isinstance(ts_str, str):
-                timestamps.append(datetime.fromisoformat(ts_str))
+                ts_val = _ensure_utc(datetime.fromisoformat(ts_str))
+                timestamps.append(ts_val)
                 equities.append(float(eq_str))
+                if isinstance(d_str, str):
+                    ts_by_local_date[date.fromisoformat(d_str)] = ts_val
 
         bench_rets: dict[datetime, float] | None = None
         bench_symbol: str | None = None
@@ -479,12 +485,19 @@ class AdvancedRiskMetricsService:
                         f"<= {eval_now.isoformat()}."
                     )
                 else:
+                    b_tz = ZoneInfo(b_inst.timezone)
                     bench_rets = {}
                     for i in range(1, len(b_bars)):
                         p0 = float(b_bars[i - 1].close)
                         p1 = float(b_bars[i].close)
                         if p0 > 0 and p1 > 0:
-                            bench_rets[_ensure_utc(b_bars[i].bar_timestamp)] = (p1 - p0) / p0
+                            b_ts = _ensure_utc(b_bars[i].bar_timestamp)
+                            ret = (p1 - p0) / p0
+                            bench_rets[b_ts] = ret
+                            b_local_date = b_ts.astimezone(b_tz).date()
+                            aligned_ts = ts_by_local_date.get(b_local_date)
+                            if aligned_ts is not None and aligned_ts not in bench_rets:
+                                bench_rets[aligned_ts] = ret
 
         # If valuation_complete is False, equity-derived risk metrics fail closed.
         if not intel["valuation_complete"]:
@@ -504,6 +517,7 @@ class AdvancedRiskMetricsService:
                 "account_id": str(account_id),
                 "as_of_utc": eval_now.isoformat(),
                 "valuation_complete": False,
+                "equity_series_granularity": "DAILY_END_OF_SESSION",
                 "warnings": [
                     "Portfolio valuation incomplete (missing prices or foreign-currency mismatch); "
                     "risk metrics failed closed to Unavailable.",
@@ -527,4 +541,5 @@ class AdvancedRiskMetricsService:
         metrics["account_id"] = str(account_id)
         metrics["as_of_utc"] = eval_now.isoformat()
         metrics["valuation_complete"] = True
+        metrics["equity_series_granularity"] = "DAILY_END_OF_SESSION"
         return metrics

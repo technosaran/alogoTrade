@@ -84,7 +84,7 @@ def _limit_dict(model: PortfolioRiskLimitModel | None, account_id: uuid.UUID) ->
         "correlation_threshold": format_decimal(model.correlation_threshold),
         "lookback_days": model.lookback_days,
         "confidence_level": format_decimal(model.confidence_level),
-        "fail_closed_on_missing_data": bool(model.fail_closed_on_missing_data),
+        "fail_closed_on_missing_data": True,
         "updated_by": model.updated_by,
         "updated_at": _ensure_utc(model.updated_at).isoformat(),
     }
@@ -160,6 +160,11 @@ class PortfolioRiskLimitService:
         request_id: str = "risk-limit-update",
     ) -> dict[str, object]:
         """Validate, persist/version portfolio risk limits, and emit an audit event."""
+        if not fail_closed_on_missing_data:
+            raise DomainValidationError(
+                "fail_closed_on_missing_data cannot be disabled; missing or unreliable risk "
+                "data must always remain UNAVAILABLE."
+            )
         account = session.get(PortfolioAccountModel, account_id)
         if account is None:
             raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
@@ -311,11 +316,11 @@ class PortfolioRiskLimitService:
                 "correlation_threshold": limit_row.correlation_threshold,
                 "lookback_days": limit_row.lookback_days,
                 "confidence_level": limit_row.confidence_level,
-                "fail_closed_on_missing_data": limit_row.fail_closed_on_missing_data,
+                "fail_closed_on_missing_data": True,
             }
         )
         limit_version = limit_row.version if limit_row is not None else 1
-        fail_closed = bool(cfg["fail_closed_on_missing_data"])
+        fail_closed = True
 
         raw_lookback = cfg["lookback_days"]
         raw_conf = cfg["confidence_level"]
@@ -358,11 +363,10 @@ class PortfolioRiskLimitService:
             unavailable_reason: str,
         ) -> None:
             if measured_ratio is None:
-                status_val = "UNAVAILABLE" if fail_closed else "OK"
                 checks.append(
                     {
                         "limit_name": name,
-                        "status": status_val,
+                        "status": "UNAVAILABLE",
                         "measured_value": None,
                         "warning_threshold": format_decimal(warn_ratio),
                         "breach_threshold": format_decimal(breach_ratio),
@@ -488,7 +492,7 @@ class PortfolioRiskLimitService:
             checks.append(
                 {
                     "limit_name": "MIN_CASH_RESERVE_PCT",
-                    "status": "UNAVAILABLE" if fail_closed else "OK",
+                    "status": "UNAVAILABLE",
                     "measured_value": None,
                     "warning_threshold": format_decimal(warn_cash_lim),
                     "breach_threshold": format_decimal(min_cash_lim),

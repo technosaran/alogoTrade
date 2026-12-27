@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import uuid
 
@@ -608,13 +608,13 @@ class PortfolioIntelligenceService:
                     if hhi_inv_val > ZERO:
                         effective_holdings = round_money(Decimal("1") / hhi_inv_val)
 
-        # Chronological return series from Operations Report equity_curve (grouped by day & point)
+        # Chronological event-level return series from Operations Report equity_curve
+        # and canonical daily end-of-session return series from daily_equity_curve.
         daily_returns: list[dict[str, object]] = []
         bar_returns: list[dict[str, object]] = []
         prev_eq: Decimal | None = None
         first_eq: Decimal | None = None
         last_eq: Decimal | None = None
-        daily_eq: dict[str, Decimal] = {}
         for pt in report.equity_curve:
             eq_val = pt.get("equity")
             ts_obj = pt.get("timestamp")
@@ -642,16 +642,19 @@ class PortfolioIntelligenceService:
                     }
                 )
             prev_eq = eq_val
-            tz_obj = validate_timezone_name(report.reporting_timezone)
-            d_key = ts_obj.astimezone(tz_obj).date().isoformat()
-            daily_eq[d_key] = eq_val
 
         prev_day_eq: Decimal | None = None
         day_first_eq: Decimal | None = None
-        for d_key in sorted(daily_eq.keys()):
-            d_val = daily_eq[d_key]
+        day_last_eq: Decimal | None = None
+        for pt in report.daily_equity_curve:
+            d_val = pt.get("equity")
+            d_raw = pt.get("trading_date")
+            if not isinstance(d_val, Decimal) or not isinstance(d_raw, date):
+                continue
+            d_key = d_raw.isoformat()
             if day_first_eq is None and d_val > ZERO:
                 day_first_eq = d_val
+            day_last_eq = d_val
             d_ret: Decimal | None = (
                 round_money(((d_val - prev_day_eq) / prev_day_eq) * _PCT_HUNDRED)
                 if prev_day_eq is not None and prev_day_eq > ZERO
@@ -672,11 +675,21 @@ class PortfolioIntelligenceService:
             )
             prev_day_eq = d_val
 
-        cumulative_return_pct: Decimal | None = (
-            round_money(((last_eq - first_eq) / first_eq) * _PCT_HUNDRED)
-            if first_eq is not None and last_eq is not None and first_eq > ZERO
-            else None
-        )
+        if (
+            len(report.daily_equity_curve) >= 2
+            and day_first_eq is not None
+            and day_last_eq is not None
+            and day_first_eq > ZERO
+        ):
+            cumulative_return_pct: Decimal | None = round_money(
+                ((day_last_eq - day_first_eq) / day_first_eq) * _PCT_HUNDRED
+            )
+        else:
+            cumulative_return_pct = (
+                round_money(((last_eq - first_eq) / first_eq) * _PCT_HUNDRED)
+                if first_eq is not None and last_eq is not None and first_eq > ZERO
+                else None
+            )
 
         # Allocations
         alloc_by_inst = [p.to_dict() for p in positions]
@@ -752,6 +765,32 @@ class PortfolioIntelligenceService:
             "allocation_by_exchange": alloc_by_exchange,
             "allocation_by_asset_class": alloc_by_asset_class,
             "daily_returns": daily_returns,
+            "daily_equity_curve": [
+                {
+                    "date": d_v.isoformat()
+                    if isinstance((d_v := pt.get("trading_date")), date)
+                    else str(d_v),
+                    "timestamp": ts_v.isoformat()
+                    if isinstance((ts_v := pt.get("timestamp")), datetime)
+                    else str(ts_v),
+                    "cash_balance": format_decimal(cb_v)
+                    if isinstance((cb_v := pt.get("cash_balance")), Decimal)
+                    else None,
+                    "market_value": format_decimal(mv_v)
+                    if isinstance((mv_v := pt.get("market_value")), Decimal)
+                    else None,
+                    "equity": format_decimal(eq_v)
+                    if isinstance((eq_v := pt.get("equity")), Decimal)
+                    else None,
+                    "drawdown_amount": format_decimal(dda_v)
+                    if isinstance((dda_v := pt.get("drawdown_amount")), Decimal)
+                    else None,
+                    "drawdown_pct": format_decimal(ddp_v)
+                    if isinstance((ddp_v := pt.get("drawdown_pct")), Decimal)
+                    else None,
+                }
+                for pt in report.daily_equity_curve
+            ],
             "bar_returns": bar_returns[-500:],
             "equity_curve": [
                 {

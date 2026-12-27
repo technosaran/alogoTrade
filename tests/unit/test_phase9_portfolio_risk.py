@@ -23,7 +23,9 @@ from backend.core.domain import (
     OrderSide,
 )
 from backend.core.exceptions import DomainValidationError
+from backend.execution.operations_report import PaperOperationsReportService
 from backend.market_data.calendars import MarketCalendarService
+from backend.market_data.corporate_actions import CorporateActionRegistryService
 from backend.market_data.ingestion import MarketDataIngestionService
 from backend.market_data.instruments import InstrumentService
 from backend.market_data.providers.csv_provider import CsvMarketDataProvider
@@ -40,8 +42,10 @@ from backend.risk.portfolio_intelligence import PortfolioIntelligenceService
 from backend.risk.scenarios import StressScenarioService
 from backend.storage.base import Base
 import backend.storage.models  # noqa: F401
+from backend.storage.models.market_data import InstrumentCorporateActionModel
 from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
 from backend.storage.models.portfolio import PositionModel
+from backend.storage.models.portfolio_risk import PortfolioRiskLimitModel
 
 
 def _make_session() -> tuple[Session, sessionmaker[Session]]:
@@ -553,5 +557,402 @@ def test_correlation_attribution_limits_and_stress_scenarios() -> None:
         lim_eval_obj = integ["limit_evaluation"]
         assert isinstance(lim_eval_obj, dict)
         assert lim_eval_obj["overall_status"] == "BREACH"
+    finally:
+        session.close()
+
+
+def test_canonical_daily_equity_series_excludes_intraday_events_and_500_cap() -> None:
+    """Risk metrics consume uncapped canonical daily EOD equity, never raw intraday event points."""
+    session, _ = _make_session()
+    try:
+        settings = Settings(_env_file=None, TRADING_MODE="paper")
+        MarketCalendarService().seed_defaults(session)
+        inst_svc = InstrumentService()
+        ing_svc = MarketDataIngestionService(inst_svc)
+        ledger = PortfolioAccountingService(ing_svc)
+
+        inst = inst_svc.register_instrument(
+            session,
+            symbol="RELIANCE",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            sector="ENERGY",
+        )
+        spec = inst_svc.to_spec(inst)
+
+        # Case 1: 3 trading days with 10 intraday 1m bars each (= 30+ event points).
+        # Must yield ONLY 3 daily points (2 daily returns) under min_observations=20.
+        lines = ["timestamp,open,high,low,close,volume"]
+        day0 = datetime(2026, 1, 5, 4, 0, tzinfo=UTC)  # 09:30 IST
+        for d in range(3):
+            for m in range(10):
+                dt = day0 + timedelta(days=d, minutes=m * 5)
+                px = 100.0 + d * 2.0 + (m * 0.25)
+                lines.append(f"{dt.isoformat()},{px:.4f},{px + 1:.4f},{px - 1:.4f},{px:.4f},1000")
+        batch = CsvMarketDataProvider().parse_csv_text("\n".join(lines), spec, timeframe="1m")
+        ing_svc.ingest_batch(session, inst.id, batch, ingest_actor="p9-daily-test")
+
+        acct = ledger.create_account(
+            session,
+            name="Intraday-Burst",
+            base_currency="INR",
+            initial_cash=Decimal("10000"),
+            reporting_timezone="Asia/Kolkata",
+            environment=ExecutionEnvironment.PAPER,
+            created_at=day0,
+        )
+        _record_buy_fill(session, ledger, acct.id, inst, Decimal("10"), Decimal("100"), day0)
+        eval_3d = day0 + timedelta(days=2, hours=2)
+
+        rep_3d = PaperOperationsReportService(settings=settings).build_account_report(
+            session, acct.id, as_of_utc=eval_3d
+        )
+        assert len(rep_3d.equity_curve) >= 30
+        assert len(rep_3d.daily_equity_curve) == 3
+
+        metrics_3d = AdvancedRiskMetricsService(settings=settings).evaluate_account_risk_metrics(
+            session, acct.id, as_of_utc=eval_3d, min_observations=20
+        )
+        assert metrics_3d["equity_series_granularity"] == "DAILY_END_OF_SESSION"
+        assert metrics_3d["observations_count"] == 2
+        assert metrics_3d["sharpe_ratio"] is None
+        assert metrics_3d["historical_var_pct"] is None
+
+        # Case 2: Add days 3..24 with 25 intraday 1m bars/day (> 500 events across 25 days)
+        lines2 = ["timestamp,open,high,low,close,volume"]
+        eod_expected: list[float] = []
+        # Collect EOD equity for days 0..2 first
+        for d in range(3):
+            last_px = 100.0 + d * 2.0 + (9 * 0.25)
+            eod_expected.append(9000.0 + 10.0 * last_px)
+        for d in range(3, 25):
+            last_px = 0.0
+            for m in range(25):
+                dt = day0 + timedelta(days=d, minutes=m * 5)
+                px = 105.0 + (d * 0.8) + ((d % 3) - 1) * 1.5 + (m * 0.1)
+                last_px = px
+                lines2.append(f"{dt.isoformat()},{px:.4f},{px + 1:.4f},{px - 1:.4f},{px:.4f},1000")
+            eod_expected.append(9000.0 + 10.0 * last_px)
+        batch2 = CsvMarketDataProvider().parse_csv_text("\n".join(lines2), spec, timeframe="1m")
+        ing_svc.ingest_batch(session, inst.id, batch2, ingest_actor="p9-daily-test-2")
+        eval_25d = day0 + timedelta(days=24, hours=4)
+
+        rep_25d = PaperOperationsReportService(settings=settings).build_account_report(
+            session, acct.id, as_of_utc=eval_25d
+        )
+        # Event-level curve remains capped at 500 and separate; daily holds all 25 days.
+        assert len(rep_25d.equity_curve) == 500
+        assert len(rep_25d.daily_equity_curve) == 25
+
+        intel_25d = PortfolioIntelligenceService(settings=settings).analyze_portfolio(
+            session, acct.id, as_of_utc=eval_25d
+        )
+        assert isinstance(intel_25d["daily_equity_curve"], list)
+        assert len(intel_25d["daily_equity_curve"]) == 25
+        assert isinstance(intel_25d["daily_returns"], list)
+        assert len(intel_25d["daily_returns"]) == 25
+
+        metrics_25d = AdvancedRiskMetricsService(settings=settings).evaluate_account_risk_metrics(
+            session, acct.id, as_of_utc=eval_25d, min_observations=20
+        )
+        assert metrics_25d["observations_count"] == 24
+        assert metrics_25d["sharpe_ratio"] is not None
+        ref_rets = np.diff(np.asarray(eod_expected, dtype=float)) / np.asarray(
+            eod_expected[:-1], dtype=float
+        )
+        ref_ann_vol = float(np.std(ref_rets, ddof=1)) * math.sqrt(252.0) * 100.0
+        assert float(str(metrics_25d["annualized_volatility_pct"])) == pytest.approx(
+            ref_ann_vol, abs=1e-4
+        )
+    finally:
+        session.close()
+
+
+def test_historical_stress_uses_verified_pit_ca_adjusted_returns_and_rejects_unverified() -> None:
+    """Historical stress adjusts verified CAs, respects PIT, & fails closed otherwise."""
+    session, _ = _make_session()
+    try:
+        settings = Settings(_env_file=None, TRADING_MODE="paper")
+        MarketCalendarService().seed_defaults(session)
+        inst_svc = InstrumentService()
+        ing_svc = MarketDataIngestionService(inst_svc)
+        ledger = PortfolioAccountingService(ing_svc)
+        scen_svc = StressScenarioService(settings=settings)
+
+        split_inst = inst_svc.register_instrument(
+            session,
+            symbol="SPLITCO",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            sector="IT",
+        )
+        div_inst = inst_svc.register_instrument(
+            session,
+            symbol="DIVCO",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            sector="FMCG",
+        )
+        unver_inst = inst_svc.register_instrument(
+            session,
+            symbol="UNVERCO",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            sector="AUTO",
+        )
+
+        # Window 2026-01-02..2026-01-06:
+        # SPLITCO: 2:1 VERIFIED split on 2026-01-04 (raw 100->50, economically 0% return),
+        # plus a future VERIFIED split on 2026-01-10 that must NOT leak via PIT cutoff.
+        ts_split = _seed_bars(
+            session,
+            inst_svc,
+            ing_svc,
+            split_inst,
+            [100.0, 100.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 25.0, 25.0],
+            start_day=date(2026, 1, 2),
+        )
+        session.add(
+            InstrumentCorporateActionModel(
+                instrument_id=split_inst.id,
+                action_type="SPLIT",
+                ex_date=date(2026, 1, 4),
+                ratio=Decimal("2"),
+                cash_amount=Decimal("0"),
+                source="verified_exchange_feed",
+                verification_status="VERIFIED",
+                is_manual_override=False,
+                idempotency_key=f"ver-split-1-{split_inst.id}",
+            )
+        )
+        session.add(
+            InstrumentCorporateActionModel(
+                instrument_id=split_inst.id,
+                action_type="SPLIT",
+                ex_date=date(2026, 1, 10),
+                ratio=Decimal("2"),
+                cash_amount=Decimal("0"),
+                source="verified_exchange_feed",
+                verification_status="VERIFIED",
+                is_manual_override=False,
+                idempotency_key=f"ver-split-fut-{split_inst.id}",
+            )
+        )
+
+        # DIVCO: VERIFIED dividend of 5 on 2026-01-04 (raw 100->95, total return 0%)
+        _seed_bars(
+            session,
+            inst_svc,
+            ing_svc,
+            div_inst,
+            [100.0, 100.0, 95.0, 95.0, 95.0, 95.0, 95.0, 95.0, 95.0, 95.0],
+            start_day=date(2026, 1, 2),
+        )
+        session.add(
+            InstrumentCorporateActionModel(
+                instrument_id=div_inst.id,
+                action_type="DIVIDEND",
+                ex_date=date(2026, 1, 4),
+                ratio=Decimal("1"),
+                cash_amount=Decimal("5"),
+                source="verified_exchange_feed",
+                verification_status="VERIFIED",
+                is_manual_override=False,
+                idempotency_key=f"ver-div-{div_inst.id}",
+            )
+        )
+
+        # UNVERCO: raw 100->50 with UNVERIFIED_MANUAL 2:1 split on 2026-01-04 -> must fail closed!
+        _seed_bars(
+            session,
+            inst_svc,
+            ing_svc,
+            unver_inst,
+            [100.0, 100.0, 50.0, 50.0, 50.0],
+            start_day=date(2026, 1, 2),
+        )
+        CorporateActionRegistryService(inst_svc).record_action(
+            session,
+            instrument_id=unver_inst.id,
+            action_type="SPLIT",
+            ex_date=date(2026, 1, 4),
+            ratio=Decimal("2"),
+            verification_status="UNVERIFIED_MANUAL",
+        )
+        session.flush()
+
+        eval_ts = ts_split[-1] + timedelta(hours=1)
+        acct_ok = ledger.create_account(
+            session,
+            name="CA-Verified-Port",
+            base_currency="INR",
+            initial_cash=Decimal("100000"),
+            environment=ExecutionEnvironment.PAPER,
+            created_at=ts_split[0],
+        )
+        _record_buy_fill(
+            session, ledger, acct_ok.id, split_inst, Decimal("100"), Decimal("25"), ts_split[-1]
+        )
+        _record_buy_fill(
+            session, ledger, acct_ok.id, div_inst, Decimal("50"), Decimal("95"), ts_split[-1]
+        )
+
+        res_ok = scen_svc.run_historical_scenario(
+            session,
+            acct_ok.id,
+            scenario_name="Split + Dividend Replay",
+            start_date=date(2026, 1, 2),
+            end_date=date(2026, 1, 6),
+            as_of_utc=eval_ts,
+        )
+        assert Decimal(str(res_ok["estimated_pnl_impact"])) == Decimal("0")
+        contribs = res_ok["instrument_contributions"]
+        assert isinstance(contribs, list) and len(contribs) == 2
+        for c_row in contribs:
+            assert c_row["data_status"] == "OBSERVED"
+            assert Decimal(str(c_row["applied_shock_pct"])) == Decimal("0")
+            assert c_row["corporate_actions_applied_count"] == 1
+
+        # Account holding UNVERCO must fail closed rather than report a -50% split loss
+        acct_unver = ledger.create_account(
+            session,
+            name="CA-Unverified-Port",
+            base_currency="INR",
+            initial_cash=Decimal("100000"),
+            environment=ExecutionEnvironment.PAPER,
+            created_at=ts_split[0],
+        )
+        _record_buy_fill(
+            session, ledger, acct_unver.id, unver_inst, Decimal("100"), Decimal("50"), ts_split[4]
+        )
+        res_unver = scen_svc.run_historical_scenario(
+            session,
+            acct_unver.id,
+            scenario_name="Unverified Split Replay",
+            start_date=date(2026, 1, 2),
+            end_date=date(2026, 1, 6),
+            as_of_utc=ts_split[4] + timedelta(hours=1),
+        )
+        assert res_unver["estimated_pnl_impact"] is None
+        assert res_unver["portfolio_equity_after"] is None
+        u_contribs = res_unver["instrument_contributions"]
+        assert isinstance(u_contribs, list) and u_contribs[0]["data_status"] == "UNAVAILABLE"
+        assert u_contribs[0]["shock_source"] == "CORPORATE_ACTION_ADJUSTMENT_UNAVAILABLE"
+    finally:
+        session.close()
+
+
+def test_fail_closed_cannot_be_disabled_via_service_or_persisted_row() -> None:
+    """Missing or unreliable risk data must remain UNAVAILABLE regardless of settings."""
+    session, _ = _make_session()
+    try:
+        settings = Settings(_env_file=None, TRADING_MODE="paper")
+        MarketCalendarService().seed_defaults(session)
+        inst_svc = InstrumentService()
+        ledger = PortfolioAccountingService()
+
+        no_bar_inst = inst_svc.register_instrument(
+            session,
+            symbol="MISSINGPX",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+        )
+        t0 = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
+        acct = ledger.create_account(
+            session,
+            name="FailClosed-Enforced",
+            base_currency="INR",
+            initial_cash=Decimal("50000"),
+            environment=ExecutionEnvironment.PAPER,
+            created_at=t0,
+        )
+        _record_buy_fill(session, ledger, acct.id, no_bar_inst, Decimal("10"), Decimal("100"), t0)
+
+        lim_svc = PortfolioRiskLimitService(settings=settings)
+        with pytest.raises(DomainValidationError, match="fail_closed_on_missing_data"):
+            lim_svc.update_limits(
+                session,
+                acct.id,
+                max_single_instrument_pct=Decimal("0.25"),
+                warn_single_instrument_pct=Decimal("0.20"),
+                max_sector_pct=Decimal("0.40"),
+                warn_sector_pct=Decimal("0.32"),
+                max_portfolio_drawdown_pct=Decimal("0.20"),
+                warn_portfolio_drawdown_pct=Decimal("0.15"),
+                max_gross_exposure_pct=Decimal("1.00"),
+                warn_gross_exposure_pct=Decimal("0.90"),
+                min_cash_reserve_pct=Decimal("0.05"),
+                warn_cash_reserve_pct=Decimal("0.10"),
+                max_correlated_exposure_pct=Decimal("0.50"),
+                warn_correlated_exposure_pct=Decimal("0.40"),
+                max_portfolio_volatility_pct=Decimal("0.35"),
+                warn_portfolio_volatility_pct=Decimal("0.28"),
+                correlation_threshold=Decimal("0.70"),
+                lookback_days=60,
+                confidence_level=Decimal("0.95"),
+                fail_closed_on_missing_data=False,
+            )
+
+        # Even if a legacy DB row has fail_closed_on_missing_data=False, evaluate_limits still
+        # reports UNAVAILABLE (never silently converting unknown risk to OK).
+        session.add(
+            PortfolioRiskLimitModel(
+                account_id=acct.id,
+                version=1,
+                max_single_instrument_pct=Decimal("0.25"),
+                warn_single_instrument_pct=Decimal("0.20"),
+                max_sector_pct=Decimal("0.40"),
+                warn_sector_pct=Decimal("0.32"),
+                max_portfolio_drawdown_pct=Decimal("0.20"),
+                warn_portfolio_drawdown_pct=Decimal("0.15"),
+                max_gross_exposure_pct=Decimal("1.00"),
+                warn_gross_exposure_pct=Decimal("0.90"),
+                min_cash_reserve_pct=Decimal("0.05"),
+                warn_cash_reserve_pct=Decimal("0.10"),
+                max_correlated_exposure_pct=Decimal("0.50"),
+                warn_correlated_exposure_pct=Decimal("0.40"),
+                max_portfolio_volatility_pct=Decimal("0.35"),
+                warn_portfolio_volatility_pct=Decimal("0.28"),
+                correlation_threshold=Decimal("0.70"),
+                lookback_days=60,
+                confidence_level=Decimal("0.95"),
+                fail_closed_on_missing_data=False,
+                updated_by="legacy_seed",
+                updated_at=t0,
+            )
+        )
+        session.flush()
+
+        ev = lim_svc.evaluate_limits(session, acct.id, as_of_utc=t0 + timedelta(hours=1))
+        assert ev["fail_closed_on_missing_data"] is True
+        assert ev["overall_status"] == "UNAVAILABLE"
+        checks = ev["checks"]
+        assert isinstance(checks, list)
+        assert all(c["status"] == "UNAVAILABLE" for c in checks)
     finally:
         session.close()

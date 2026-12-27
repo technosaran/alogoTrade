@@ -142,6 +142,32 @@ def test_phase9_portfolio_risk_api_end_to_end(tmp_path: Path) -> None:
         assert lim_put.status_code == 200
         assert lim_put.json()["data"]["version"] == 1
 
+        # API must reject attempts to disable fail_closed_on_missing_data
+        lim_bad = client.put(
+            f"/api/v1/portfolio-risk/accounts/{acct_id}/limits",
+            json={
+                "max_single_instrument_pct": "0.20",
+                "warn_single_instrument_pct": "0.15",
+                "max_sector_pct": "0.35",
+                "warn_sector_pct": "0.25",
+                "max_portfolio_drawdown_pct": "0.15",
+                "warn_portfolio_drawdown_pct": "0.10",
+                "max_gross_exposure_pct": "1.00",
+                "warn_gross_exposure_pct": "0.90",
+                "min_cash_reserve_pct": "0.05",
+                "warn_cash_reserve_pct": "0.10",
+                "max_correlated_exposure_pct": "0.50",
+                "warn_correlated_exposure_pct": "0.40",
+                "max_portfolio_volatility_pct": "0.35",
+                "warn_portfolio_volatility_pct": "0.25",
+                "correlation_threshold": "0.70",
+                "lookback_days": 60,
+                "confidence_level": "0.95",
+                "fail_closed_on_missing_data": False,
+            },
+        )
+        assert lim_bad.status_code == 422
+
         eval_resp = client.post(
             f"/api/v1/portfolio-risk/accounts/{acct_id}/limits/evaluate",
             json={"persist_breaches": True, "idempotency_key": "e2e-eval-1"},

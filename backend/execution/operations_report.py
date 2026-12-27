@@ -126,6 +126,7 @@ class PaperOperationsReport:
     risk_status: dict[str, object]
     execution_quality: dict[str, object]
     equity_curve: list[dict[str, object]]
+    daily_equity_curve: list[dict[str, object]]
     daily_summaries: list[dict[str, object]]
     strategy_performance: list[dict[str, object]]
     risk_breaches: list[dict[str, object]]
@@ -756,6 +757,7 @@ class PaperOperationsReportService:
         daily_ending_cash: dict[date, Decimal] = {}
         daily_ending_equity: dict[date, Decimal | None] = {}
         daily_ending_drawdown_pct: dict[date, Decimal | None] = {}
+        daily_ending_snapshot: dict[date, dict[str, object] | None] = {}
         missing_mtm_timestamps: list[tuple[datetime, uuid.UUID]] = []
         currency_mismatch_insts: set[str] = set()
 
@@ -844,6 +846,7 @@ class PaperOperationsReportService:
                 )
                 daily_ending_equity[local_dt] = None
                 daily_ending_drawdown_pct[local_dt] = None
+                daily_ending_snapshot[local_dt] = None
                 current_drawdown_pct = None
                 continue
 
@@ -852,6 +855,7 @@ class PaperOperationsReportService:
                 missing_mtm_timestamps.append((batch_ts, missing_price_inst))
                 daily_ending_equity[local_dt] = None
                 daily_ending_drawdown_pct[local_dt] = None
+                daily_ending_snapshot[local_dt] = None
                 current_drawdown_pct = None
                 continue
 
@@ -884,6 +888,44 @@ class PaperOperationsReportService:
             )
             daily_ending_equity[local_dt] = equity
             daily_ending_drawdown_pct[local_dt] = dd_pct
+            daily_ending_snapshot[local_dt] = {
+                "trading_date": local_dt,
+                "timestamp": batch_ts,
+                "cash_balance": cur_cash,
+                "market_value": mtm_val,
+                "equity": equity,
+            }
+
+        # Canonical daily, end-of-session equity series (uncapped by the 500-event chart window).
+        daily_equity_curve: list[dict[str, object]] = []
+        daily_peak_equity = ZERO
+        for d_local in sorted(daily_ending_snapshot.keys()):
+            snap = daily_ending_snapshot[d_local]
+            if snap is None:
+                continue
+            d_eq = snap["equity"]
+            if not isinstance(d_eq, Decimal):
+                continue
+            if d_eq > daily_peak_equity:
+                daily_peak_equity = d_eq
+            d_dd_amt = round_money(daily_peak_equity - d_eq) if daily_peak_equity > d_eq else ZERO
+            d_dd_pct = (
+                round_money((d_dd_amt / daily_peak_equity) * _PCT_HUNDRED)
+                if daily_peak_equity > ZERO
+                else ZERO
+            )
+            daily_equity_curve.append(
+                {
+                    "trading_date": d_local,
+                    "timestamp": snap["timestamp"],
+                    "cash_balance": snap["cash_balance"],
+                    "market_value": snap["market_value"],
+                    "equity": d_eq,
+                    "peak_equity": daily_peak_equity,
+                    "drawdown_amount": d_dd_amt,
+                    "drawdown_pct": d_dd_pct,
+                }
+            )
 
         # Compute temporally consistent as-of financial state from timeline <= eval_now
         as_of_cash = cur_cash if journal_entries else ZERO
@@ -1397,6 +1439,7 @@ class PaperOperationsReportService:
             risk_status=risk_status,
             execution_quality=execution_quality,
             equity_curve=equity_curve[-500:],
+            daily_equity_curve=daily_equity_curve,
             daily_summaries=daily_summaries,
             strategy_performance=strategy_performance,
             risk_breaches=risk_breaches,

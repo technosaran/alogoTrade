@@ -212,7 +212,6 @@ def update_portfolio_risk_limits(
         or body.min_cash_reserve_pct < cur_row.min_cash_reserve_pct
         or body.max_correlated_exposure_pct > cur_row.max_correlated_exposure_pct
         or body.max_portfolio_volatility_pct > cur_row.max_portfolio_volatility_pct
-        or (cur_row.fail_closed_on_missing_data and not body.fail_closed_on_missing_data)
     )
     actor = "system_operator"
     if has_live_governed and weakening:
