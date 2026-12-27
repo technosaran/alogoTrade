@@ -63,6 +63,9 @@ export default function RootLayout({
                   <Link href="/portfolio-lifecycle" className="text-muted-foreground transition-colors hover:text-foreground">
                     Portfolio Lifecycle
                   </Link>
+                  <Link href="/global-markets" className="text-muted-foreground transition-colors hover:text-foreground">
+                    Global Markets
+                  </Link>
                   <ThemeToggle />
                 </nav>
               </div>

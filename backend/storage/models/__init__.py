@@ -5,6 +5,12 @@ from backend.storage.models.calendars import (
     CalendarVerificationHistoryModel,
     TradingCalendarModel,
 )
+from backend.storage.models.global_markets import (
+    ExchangeCorporateActionRuleModel,
+    ExchangeRegistryModel,
+    FxConversionAuditEventModel,
+    FxRateModel,
+)
 from backend.storage.models.governance import (
     PaperDeploymentSnapshotModel,
     PromotionAuditEventModel,
@@ -89,8 +95,12 @@ __all__ = [
     "CalendarOverrideModel",
     "CalendarVerificationHistoryModel",
     "DataQualityEventModel",
+    "ExchangeCorporateActionRuleModel",
+    "ExchangeRegistryModel",
     "ExecutionReconciliationRunModel",
     "FeeScheduleModel",
+    "FxConversionAuditEventModel",
+    "FxRateModel",
     "HistoricalDatasetBarModel",
     "HistoricalDatasetModel",
     "IngestionRunModel",

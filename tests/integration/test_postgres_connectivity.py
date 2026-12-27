@@ -59,6 +59,36 @@ def test_alembic_offline_sql_generation() -> None:
     assert not oversized, f"Alembic revision IDs exceed varchar(32): {oversized}"
     command.upgrade(
         alembic_cfg,
+        "0023_phase11_paper_lifecycle:0024_phase12_global_markets",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0024_phase12_global_markets:0023_phase11_paper_lifecycle",
+        sql=True,
+    )
+    command.upgrade(
+        alembic_cfg,
+        "0022_phase10_portfolio:0023_phase11_paper_lifecycle",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0023_phase11_paper_lifecycle:0022_phase10_portfolio",
+        sql=True,
+    )
+    command.upgrade(
+        alembic_cfg,
+        "0021_phase9_portfolio_risk:0022_phase10_portfolio",
+        sql=True,
+    )
+    command.downgrade(
+        alembic_cfg,
+        "0022_phase10_portfolio:0021_phase9_portfolio_risk",
+        sql=True,
+    )
+    command.upgrade(
+        alembic_cfg,
         "0020_phase8_rights_accounting:0021_phase9_portfolio_risk",
         sql=True,
     )
@@ -2899,11 +2929,12 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
         alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
         command.upgrade(alembic_cfg, "0021_phase9_portfolio_risk")
         command.upgrade(alembic_cfg, "0022_phase10_portfolio")
+        command.upgrade(alembic_cfg, "0023_phase11_paper_lifecycle")
         command.upgrade(alembic_cfg, "head")
-        # Exercise safe Phase 11 downgrade & re-upgrade on PostgreSQL
+        # Exercise safe Phase 12 & Phase 11 downgrades & re-upgrades on PostgreSQL
+        command.downgrade(alembic_cfg, "0023_phase11_paper_lifecycle")
         command.downgrade(alembic_cfg, "0022_phase10_portfolio")
         command.upgrade(alembic_cfg, "head")
-
         pg_rev_token = f"Pg11Rev-{uuid.uuid4().hex}"
         admin_settings = Settings(
             _env_file=None,
@@ -2931,7 +2962,7 @@ def test_postgres_live_rights_accounting_and_quant_app_acls() -> None:
                 ver = str(
                     adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
                 )
-                assert ver == "0023_phase11_paper_lifecycle"
+                assert ver == "0024_phase12_global_markets"
                 adm.execute(
                     text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
                 )
@@ -3300,11 +3331,12 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
         alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
         command.upgrade(alembic_cfg, "0021_phase9_portfolio_risk")
         command.upgrade(alembic_cfg, "0022_phase10_portfolio")
+        command.upgrade(alembic_cfg, "0023_phase11_paper_lifecycle")
         command.upgrade(alembic_cfg, "head")
-        # Exercise safe Phase 11 downgrade & re-upgrade on PostgreSQL
+        # Exercise safe Phase 12 & Phase 11 downgrades & re-upgrades on PostgreSQL
+        command.downgrade(alembic_cfg, "0023_phase11_paper_lifecycle")
         command.downgrade(alembic_cfg, "0022_phase10_portfolio")
         command.upgrade(alembic_cfg, "head")
-
         pg_rev_token = f"Pg11Rev-{uuid.uuid4().hex}"
         admin_settings = Settings(
             _env_file=None,
@@ -3333,7 +3365,7 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                 ver = str(
                     adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
                 )
-                assert ver == "0023_phase11_paper_lifecycle"
+                assert ver == "0024_phase12_global_markets"
                 adm.execute(
                     text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
                 )
@@ -3390,11 +3422,26 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         sector="IT",
                     )
                     ing_svc = MarketDataIngestionService(inst_svc)
+                    cal_svc = MarketCalendarService()
                     lines = ["timestamp,open,high,low,close,volume"]
-                    start_dt = datetime(2026, 1, 2, 10, 0, tzinfo=UTC)
-                    for i in range(25):
+                    trading_dts: list[datetime] = []
+                    cand_day = date(2026, 1, 2)
+                    while len(trading_dts) < 25:
+                        sess_chk = cal_svc.evaluate_session(
+                            sess,
+                            "NSE_CASH",
+                            datetime(cand_day.year, cand_day.month, cand_day.day, 5, 0, tzinfo=UTC),
+                        )
+                        if sess_chk.is_open:
+                            trading_dts.append(
+                                datetime(
+                                    cand_day.year, cand_day.month, cand_day.day, 10, 0, tzinfo=UTC
+                                )
+                            )
+                        cand_day += timedelta(days=1)
+                    start_dt = trading_dts[0]
+                    for i, dt in enumerate(trading_dts):
                         px = 100.0 + i * 2.0 - (i % 3) * 3.0
-                        dt = start_dt + timedelta(days=i)
                         lines.append(f"{dt.isoformat()},{px},{px + 2},{px - 2},{px},10000")
                     batch = CsvMarketDataProvider().parse_csv_text(
                         "\n".join(lines), inst_svc.to_spec(inst), timeframe="1d"
@@ -3471,7 +3518,7 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         occurred_at=start_dt,
                     )
 
-                    eval_ts = start_dt + timedelta(days=24, hours=1)
+                    eval_ts = trading_dts[-1] + timedelta(hours=1)
                     lim_svc = PortfolioRiskLimitService(settings=lp_settings)
                     lim_svc.update_limits(
                         sess,
@@ -3523,29 +3570,87 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                     pc_svc = PortfolioConstructionService(settings=lp_settings)
                     cfg_p10 = pc_svc.upsert_config(sess, acct.id, name="PG10-Cfg")
                     assert cfg_p10["version"] == 1
+                    inst2 = inst_svc.register_instrument(
+                        sess,
+                        symbol="PG10INFY",
+                        exchange="NSE",
+                        region=MarketRegion.INDIA,
+                        asset_class=AssetClass.EQUITY,
+                        currency="INR",
+                        tick_size=Decimal("0.05"),
+                        lot_size=Decimal("1"),
+                        calendar_code="NSE_CASH",
+                        sector="FINANCE",
+                    )
+                    lines2 = ["timestamp,open,high,low,close,volume"]
+                    for i, dt in enumerate(trading_dts):
+                        px2 = 120.0 + i * 1.4 + ((i + 1) % 4) * 2.5
+                        lines2.append(f"{dt.isoformat()},{px2},{px2 + 2},{px2 - 2},{px2},12000")
+                    batch2 = CsvMarketDataProvider().parse_csv_text(
+                        "\n".join(lines2), inst_svc.to_spec(inst2), timeframe="1d"
+                    )
+                    ing_svc.ingest_batch(sess, inst2.id, batch2, ingest_actor="pg10")
+
                     run_p10 = pc_svc.run_construction(
                         sess,
                         acct.id,
-                        run_name="PG10-Run",
-                        constituents_raw=[{"instrument_id": str(inst.id)}],
+                        run_name="PG10-Run-EW",
+                        constituents_raw=[
+                            {"instrument_id": str(inst.id), "strategy_id": "S1"},
+                            {"instrument_id": str(inst2.id), "strategy_id": "S2"},
+                        ],
                         optimization_method="EQUAL_WEIGHT",
-                        max_position_pct=Decimal("0.95"),
-                        max_sector_pct=Decimal("0.95"),
+                        max_position_pct=Decimal("0.60"),
+                        max_sector_pct=Decimal("0.80"),
                         lookback_days=25,
                         min_observations=15,
                         as_of_utc=eval_ts,
                     )
                     assert run_p10["solver_status"] == "ANALYTICAL"
+                    for p10_method in (
+                        "MINIMUM_VARIANCE",
+                        "MEAN_VARIANCE",
+                        "RISK_PARITY",
+                        "MAXIMUM_DIVERSIFICATION",
+                    ):
+                        r_m = pc_svc.run_construction(
+                            sess,
+                            acct.id,
+                            run_name=f"PG10-{p10_method}",
+                            constituents_raw=[
+                                {"instrument_id": str(inst.id), "strategy_id": "S1"},
+                                {"instrument_id": str(inst2.id), "strategy_id": "S2"},
+                            ],
+                            optimization_method=p10_method,
+                            max_position_pct=Decimal("0.60"),
+                            max_sector_pct=Decimal("0.80"),
+                            lookback_days=25,
+                            min_observations=15,
+                            as_of_utc=eval_ts,
+                        )
+                        assert r_m["solver_status"] in {"ANALYTICAL", "CONVERGED"}
+                        rb_m = r_m["risk_budget"]
+                        assert isinstance(rb_m, dict)
+                        insts_rb = rb_m.get("instruments", [])
+                        assert isinstance(insts_rb, list)
+                        assert len(insts_rb) == 2
+
                     reb_p10 = RebalancingSimulationService(settings=lp_settings).preview_rebalance(
                         sess,
                         acct.id,
                         simulation_name="PG10-Reb",
-                        target_weights_by_instrument={inst.id: Decimal("0.95")},
-                        max_position_pct=Decimal("0.95"),
-                        max_sector_pct=Decimal("0.95"),
+                        target_weights_by_instrument={
+                            inst.id: Decimal("0.45"),
+                            inst2.id: Decimal("0.45"),
+                        },
+                        max_position_pct=Decimal("0.60"),
+                        max_sector_pct=Decimal("0.80"),
+                        fee_schedule_code="IN_NSE_EQ_DELIVERY_EST_2026",
+                        slippage_bps=Decimal("5"),
                         as_of_utc=eval_ts,
                     )
                     assert reb_p10["orders_submitted"] == 0
+                    assert Decimal(str(reb_p10["estimated_total_fees"])) > Decimal("0")
 
                     # Phase 11 PostgreSQL runtime check: lifecycle, rebalance, health & recon
                     from backend.portfolio_lifecycle.rebalancer import (
@@ -3559,7 +3664,7 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         sess,
                         acct.id,
                         version_label="PG11-Alloc",
-                        construction_run_id=uuid.UUID(str(run_p10["id"])),
+                        construction_run_id=uuid.UUID(str(run_p10["run_id"])),
                         provided_token=pg_rev_token,
                         idempotency_key=f"pg11-draft-{acct.id}",
                     )
@@ -3619,6 +3724,574 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                         "TRUNCATE TABLE portfolio_rebalance_proposals",
                         "UPDATE portfolio_rebalance_order_links SET side = 'SELL'",
                         "DELETE FROM portfolio_rebalance_order_links",
+                        "UPDATE fx_rates SET rate = 99.0",
+                        "DELETE FROM fx_rates",
+                        "TRUNCATE TABLE fx_rates",
+                        "UPDATE fx_conversion_audit_events SET context = 'tamper'",
+                        "DELETE FROM fx_conversion_audit_events",
+                        "TRUNCATE TABLE fx_conversion_audit_events",
+                        "DELETE FROM exchange_registries",
+                        "DELETE FROM exchange_corporate_action_rules",
+                    ):
+                        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                            lp_conn.execute(text(blocked))
+                            lp_conn.commit()
+                        lp_conn.rollback()
+            finally:
+                lp_mgr.dispose()
+        finally:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm_clean
+            ):
+                adm_clean.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                try:
+                    adm_clean.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON TABLES FROM %I', r); "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON SEQUENCES FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA public FROM %I', "
+                            "r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA "
+                            "governance_internal FROM %I', r); "
+                            "  EXECUTE format('DROP ROLE %I', r); "
+                            "END IF; END $$;"
+                        )
+                    )
+                finally:
+                    adm_clean.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+            admin_mgr.dispose()
+
+
+def test_postgres_live_phase11_portfolio_lifecycle_and_acls() -> None:
+    """Verify full Phase 11 lifecycle, approval gate, OMS execution, health block, & ACLs on PG."""
+    explicit_test_url = resolve_safe_test_database_url()
+    if explicit_test_url is None:
+        if os.environ.get("REQUIRE_POSTGRES_TESTS") == "1":
+            pytest.fail("TEST_DATABASE_URL is not configured but REQUIRE_POSTGRES_TESTS=1")
+        pytest.skip("Set explicit TEST_DATABASE_URL to run PostgreSQL Phase 11 tests.")
+
+    from urllib.parse import urlsplit, urlunsplit
+
+    from pydantic import SecretStr
+
+    from backend.core.domain import ExecutionEnvironment
+    from backend.core.exceptions import AuthorizationError, ConflictError, DomainValidationError
+    from backend.portfolio_lifecycle.rebalancer import PortfolioOrchestrationService
+    from backend.portfolio_lifecycle.service import PortfolioLifecycleService
+    from backend.storage.models.orders_and_audit import OrderModel
+
+    alembic_cfg = Config("alembic.ini")
+    with isolated_test_database(explicit_test_url) as iso_db:
+        safe_url = iso_db.url
+        alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
+        command.upgrade(alembic_cfg, "head")
+
+        pg_rev_token = f"Pg11Full-{uuid.uuid4().hex}"
+        admin_settings = Settings(
+            _env_file=None,
+            DATABASE_URL=safe_url,
+            TRADING_MODE="paper",
+            PROMOTION_AUTHORIZED_REVIEWERS=["operator_pg11"],
+            PROMOTION_REVIEWER_TOKEN=SecretStr(pg_rev_token),
+            PROMOTION_REVIEWER_ROLES={
+                "operator_pg11": ["PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"]
+            },
+        )
+        admin_mgr = DatabaseManager(admin_settings)
+        with admin_mgr.get_session_factory()() as seed_sess:
+            MarketCalendarService().seed_defaults(seed_sess)
+            FeeScheduleService().seed_defaults(seed_sess)
+            RiskPolicyService().seed_default_policy(seed_sess)
+            seed_sess.commit()
+
+        lp_role = f"pqts_p11_{uuid.uuid4().hex[:10]}"
+        lp_pwd = f"Lp!{uuid.uuid4().hex}"
+        try:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm
+            ):
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_pwd', :p, false)"), {"p": lp_pwd}
+                )
+                try:
+                    adm.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "p text := current_setting('alogotrade.lp_pwd'); "
+                            "BEGIN EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', r, p); "
+                            "EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', r); "
+                            "EXECUTE format('SELECT grant_quant_runtime_privileges(%L)', r); "
+                            "END $$;"
+                        )
+                    )
+                finally:
+                    adm.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+                    adm.execute(text("SELECT set_config('alogotrade.lp_pwd', '', false)"))
+
+            parsed = urlsplit(safe_url)
+            lp_url = urlunsplit(
+                (
+                    parsed.scheme,
+                    f"{lp_role}:{lp_pwd}@{parsed.hostname}:{parsed.port or 5432}",
+                    parsed.path,
+                    parsed.query,
+                    parsed.fragment,
+                )
+            )
+            lp_settings = Settings(
+                _env_file=None,
+                DATABASE_URL=lp_url,
+                TRADING_MODE="paper",
+                PROMOTION_AUTHORIZED_REVIEWERS=["operator_pg11"],
+                PROMOTION_REVIEWER_TOKEN=SecretStr(pg_rev_token),
+                PROMOTION_REVIEWER_ROLES={
+                    "operator_pg11": ["PORTFOLIO_MANAGER", "RISK_REVIEWER", "RESEARCH_OWNER"]
+                },
+            )
+            lp_mgr = DatabaseManager(lp_settings)
+            try:
+                with lp_mgr.get_session_factory()() as sess:
+                    inst_svc = InstrumentService()
+                    inst = inst_svc.register_instrument(
+                        sess,
+                        symbol="PG11INFY",
+                        exchange="NSE",
+                        region=MarketRegion.INDIA,
+                        asset_class=AssetClass.EQUITY,
+                        currency="INR",
+                        tick_size=Decimal("0.05"),
+                        lot_size=Decimal("1"),
+                        calendar_code="NSE_CASH",
+                        sector="IT",
+                    )
+                    ing_svc = MarketDataIngestionService(inst_svc)
+                    # Fresh intraday bar within PAPER_MAX_BAR_AGE_HOURS so paper OMS fill succeeds
+                    now_utc = datetime.now(UTC)
+                    bar_ts = (now_utc - timedelta(minutes=30)).replace(second=0, microsecond=0)
+                    csv_15m = (
+                        "timestamp,open,high,low,close,volume\n"
+                        f"{bar_ts.isoformat()},100,101,99,100,50000\n"
+                    )
+                    batch15 = CsvMarketDataProvider().parse_csv_text(
+                        csv_15m, inst_svc.to_spec(inst), timeframe="15m"
+                    )
+                    ing_svc.ingest_batch(sess, inst.id, batch15, ingest_actor="pg11")
+
+                    ledger = PortfolioAccountingService(ing_svc)
+                    acct = ledger.create_account(
+                        sess,
+                        name="pg11-lifecycle-acct",
+                        base_currency="INR",
+                        initial_cash=Decimal("100000"),
+                        environment=ExecutionEnvironment.PAPER,
+                        created_at=bar_ts - timedelta(minutes=5),
+                    )
+                    lc_svc = PortfolioLifecycleService(settings=lp_settings)
+                    orch = PortfolioOrchestrationService(settings=lp_settings)
+
+                    # 1 & 3. Authorization guard + versioned draft creation
+                    with pytest.raises(AuthorizationError):
+                        lc_svc.create_allocation_draft(
+                            sess,
+                            acct.id,
+                            version_label="bad-auth",
+                            target_allocations=[
+                                {
+                                    "instrument_id": str(inst.id),
+                                    "strategy_id": "MOM_PG11",
+                                    "target_weight": "0.35",
+                                }
+                            ],
+                            provided_token="wrong-token",
+                        )
+
+                    d1 = lc_svc.create_allocation_draft(
+                        sess,
+                        acct.id,
+                        version_label="PG11-v1",
+                        target_allocations=[
+                            {
+                                "instrument_id": str(inst.id),
+                                "strategy_id": "MOM_PG11",
+                                "target_weight": "0.35",
+                            }
+                        ],
+                        cash_reserve_pct=Decimal("0.05"),
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-v1-{acct.id}",
+                    )
+                    v1_id = uuid.UUID(str(d1["id"]))
+                    # Cannot skip DRAFT -> ACTIVE_PAPER
+                    with pytest.raises(ConflictError):
+                        lc_svc.activate_allocation(sess, v1_id, provided_token=pg_rev_token)
+
+                    lc_svc.submit_for_review(sess, v1_id, provided_token=pg_rev_token)
+                    lc_svc.approve_allocation(
+                        sess, v1_id, reason="Operator PG11 approval", provided_token=pg_rev_token
+                    )
+                    act1 = lc_svc.activate_allocation(
+                        sess, v1_id, reason="Activate v1", provided_token=pg_rev_token
+                    )
+                    assert act1["lifecycle_status"] == "ACTIVE_PAPER"
+                    assert act1["is_locked"] is True
+
+                    # 7-10. Rebalance proposal -> unapproved block -> reject/approve -> OMS execute
+                    prop_bad = orch.create_rebalance_proposal(
+                        sess,
+                        acct.id,
+                        allocation_version_id=v1_id,
+                        proposal_name="PG11-Rej-Prop",
+                        max_position_pct=Decimal("0.50"),
+                        max_sector_pct=Decimal("0.80"),
+                        as_of_utc=now_utc,
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-prop-rej-{acct.id}",
+                    )
+                    prop_bad_id = uuid.UUID(str(prop_bad["id"]))
+                    with pytest.raises(DomainValidationError):
+                        orch.execute_rebalance_proposal(
+                            sess,
+                            prop_bad_id,
+                            reference_timeframe="15m",
+                            provided_token=pg_rev_token,
+                        )
+                    orch.reject_rebalance_proposal(
+                        sess, prop_bad_id, reason="Reject test", provided_token=pg_rev_token
+                    )
+
+                    prop_ok = orch.create_rebalance_proposal(
+                        sess,
+                        acct.id,
+                        allocation_version_id=v1_id,
+                        proposal_name="PG11-Exec-Prop",
+                        max_position_pct=Decimal("0.50"),
+                        max_sector_pct=Decimal("0.80"),
+                        as_of_utc=now_utc,
+                        provided_token=pg_rev_token,
+                        idempotency_key=f"pg11-prop-ok-{acct.id}",
+                    )
+                    prop_ok_id = uuid.UUID(str(prop_ok["id"]))
+                    orch.approve_rebalance_proposal(
+                        sess, prop_ok_id, reason="Approve execute", provided_token=pg_rev_token
+                    )
+                    exec_1 = orch.execute_rebalance_proposal(
+                        sess,
+                        prop_ok_id,
+                        reference_timeframe="15m",
+                        provided_token=pg_rev_token,
+                    )
+                    assert exec_1["status"] == "EXECUTED"
+                    # Idempotent duplicate retry creates zero extra OMS orders
+                    exec_2 = orch.execute_rebalance_proposal(
+                        sess,
+                        prop_ok_id,
+                        reference_timeframe="15m",
+                        provided_token=pg_rev_token,
+                    )
+                    assert exec_2["status"] == "EXECUTED"
+                    oms_orders = list(
+                        sess.execute(
+                            select_from := text(
+                                "SELECT count(*) FROM orders WHERE account_id = :aid"
+                            ),
+                            {"aid": acct.id},
+                        )
+                    )
+                    assert int(oms_orders[0][0]) == 1
+
+                    # 11 & 12. Exposure, attribution & reconciliation
+                    _ = select_from  # silence lint
+                    exp = lc_svc.get_exposure_overview(sess, acct.id, as_of_utc=now_utc)
+                    assert Decimal(str(exp["gross_exposure_pct"])) > Decimal("0")
+                    attr = orch.compute_portfolio_attribution(sess, acct.id, as_of_utc=now_utc)
+                    assert attr["ledger_reconciled"] is True
+                    recon = orch.run_lifecycle_reconciliation(
+                        sess, acct.id, provided_token=pg_rev_token
+                    )
+                    assert recon["status"] == "BALANCED"
+
+                    # 13. Critical health breach blocks new orders
+                    hc_crit = orch.evaluate_portfolio_health(
+                        sess,
+                        acct.id,
+                        allocation_version_id=v1_id,
+                        concentration_breach_pct=Decimal("10.0"),
+                        as_of_utc=now_utc,
+                    )
+                    assert hc_crit["blocks_new_orders"] is True
+
+                    # 5. Pause -> Retire lifecycle transition
+                    paused = lc_svc.pause_allocation(
+                        sess, v1_id, reason="Pause check", provided_token=pg_rev_token
+                    )
+                    assert paused["lifecycle_status"] == "PAUSED"
+                    retired = lc_svc.retire_allocation(
+                        sess, v1_id, reason="Retire check", provided_token=pg_rev_token
+                    )
+                    assert retired["lifecycle_status"] == "RETIRED"
+                    sess.commit()
+
+                # 14. PostgreSQL immutability trigger on locked version & audit events
+                with lp_mgr.get_engine().connect() as lp_conn:
+                    for blocked in (
+                        "UPDATE portfolio_allocation_versions SET version_label = 'tamper'",
+                        "DELETE FROM portfolio_allocation_audit_events",
+                        "UPDATE portfolio_allocation_audit_events SET reason = 'tamper'",
+                    ):
+                        with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
+                            lp_conn.execute(text(blocked))
+                            lp_conn.commit()
+                        lp_conn.rollback()
+            finally:
+                lp_mgr.dispose()
+                _ = OrderModel
+        finally:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm_clean
+            ):
+                adm_clean.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                try:
+                    adm_clean.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON TABLES FROM %I', r); "
+                            "  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                            "REVOKE ALL ON SEQUENCES FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "
+                            "public FROM %I', r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA public FROM %I', "
+                            "r); "
+                            "  EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA "
+                            "governance_internal FROM %I', r); "
+                            "  EXECUTE format('DROP ROLE %I', r); "
+                            "END IF; END $$;"
+                        )
+                    )
+                finally:
+                    adm_clean.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+            admin_mgr.dispose()
+
+
+def test_postgres_live_phase12_global_markets_and_acls() -> None:
+    """Verify Phase 12 exchange registry, cross-exchange resolution, FX & ACLs on PG."""
+    explicit_test_url = resolve_safe_test_database_url()
+    if explicit_test_url is None:
+        if os.environ.get("REQUIRE_POSTGRES_TESTS") == "1":
+            pytest.fail("TEST_DATABASE_URL is not configured but REQUIRE_POSTGRES_TESTS=1")
+        pytest.skip("Set explicit TEST_DATABASE_URL to run PostgreSQL Phase 12 tests.")
+
+    from urllib.parse import urlsplit, urlunsplit
+
+    from backend.core.domain import ExecutionEnvironment
+    from backend.global_markets.service import GlobalMarketService
+    from backend.storage.models.orders_and_audit import OrderFillModel, OrderModel
+
+    alembic_cfg = Config("alembic.ini")
+    with isolated_test_database(explicit_test_url) as iso_db:
+        safe_url = iso_db.url
+        alembic_cfg.set_main_option("sqlalchemy.url", safe_url)
+        command.upgrade(alembic_cfg, "head")
+
+        admin_mgr = DatabaseManager(Settings(_env_file=None, DATABASE_URL=safe_url))
+        gm_admin = GlobalMarketService(settings=Settings(_env_file=None, DATABASE_URL=safe_url))
+        with admin_mgr.get_session_factory()() as seed_sess:
+            gm_admin.seed_defaults(seed_sess)
+            FeeScheduleService().seed_defaults(seed_sess)
+            seed_sess.commit()
+
+        lp_role = f"pqts_p12_{uuid.uuid4().hex[:10]}"
+        lp_pwd = f"Lp!{uuid.uuid4().hex}"
+        try:
+            with (
+                admin_mgr.get_engine()
+                .connect()
+                .execution_options(isolation_level="AUTOCOMMIT") as adm
+            ):
+                ver = str(
+                    adm.execute(text("SELECT version_num FROM alembic_version;")).scalar_one()
+                )
+                assert ver == "0024_phase12_global_markets"
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_role', :r, false)"), {"r": lp_role}
+                )
+                adm.execute(
+                    text("SELECT set_config('alogotrade.lp_pwd', :p, false)"), {"p": lp_pwd}
+                )
+                try:
+                    adm.execute(
+                        text(
+                            "DO $$ DECLARE r text := current_setting('alogotrade.lp_role'); "
+                            "p text := current_setting('alogotrade.lp_pwd'); "
+                            "BEGIN EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', r, p); "
+                            "EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', r); "
+                            "EXECUTE format('SELECT grant_quant_runtime_privileges(%L)', r); "
+                            "END $$;"
+                        )
+                    )
+                finally:
+                    adm.execute(text("SELECT set_config('alogotrade.lp_role', '', false)"))
+                    adm.execute(text("SELECT set_config('alogotrade.lp_pwd', '', false)"))
+
+            parsed = urlsplit(safe_url)
+            lp_url = urlunsplit(
+                (
+                    parsed.scheme,
+                    f"{lp_role}:{lp_pwd}@{parsed.hostname}:{parsed.port or 5432}",
+                    parsed.path,
+                    parsed.query,
+                    parsed.fragment,
+                )
+            )
+            lp_settings = Settings(_env_file=None, DATABASE_URL=lp_url, TRADING_MODE="paper")
+            lp_mgr = DatabaseManager(lp_settings)
+            try:
+                with lp_mgr.get_session_factory()() as sess:
+                    gm = GlobalMarketService(settings=lp_settings)
+                    exchanges = gm.list_exchanges(sess)
+                    by_code = {str(e["code"]): e for e in exchanges}
+                    assert by_code["NSE"]["support_tier"] == "PRIMARY_SUPPORTED"
+                    assert by_code["NYSE"]["support_tier"] == "RESEARCH_IMPORT_ONLY"
+
+                    inst_svc = InstrumentService()
+                    nse_tcs = inst_svc.register_instrument(
+                        sess,
+                        symbol="TCS",
+                        exchange="NSE",
+                        region=MarketRegion.INDIA,
+                        asset_class=AssetClass.EQUITY,
+                        currency="INR",
+                        tick_size=Decimal("0.05"),
+                        lot_size=Decimal("1"),
+                        calendar_code="NSE_CASH",
+                        sector="IT",
+                    )
+                    nyse_tcs = inst_svc.register_instrument(
+                        sess,
+                        symbol="TCS",
+                        exchange="NYSE",
+                        region=MarketRegion.GLOBAL,
+                        asset_class=AssetClass.EQUITY,
+                        currency="USD",
+                        tick_size=Decimal("0.01"),
+                        lot_size=Decimal("1"),
+                        calendar_code="NYSE_CASH",
+                        sector="TECH",
+                    )
+                    resolved = gm.resolve_instruments(sess, query="TCS")
+                    assert resolved["collision_detected"] is True
+                    resolved_nyse = gm.resolve_instruments(sess, query="NYSE:TCS")
+                    assert resolved_nyse["collision_detected"] is False
+                    raw_nyse = resolved_nyse["matches"]
+                    assert isinstance(raw_nyse, list)
+                    assert len(raw_nyse) == 1
+
+                    ing_svc = MarketDataIngestionService(inst_svc)
+                    eval_ts = datetime(2026, 1, 16, 21, 5, tzinfo=UTC)
+                    batch_us = CsvMarketDataProvider().parse_csv_text(
+                        "timestamp,open,high,low,close,volume\n"
+                        "2026-01-15T21:00:00+00:00,100,101,99,100,10000\n"
+                        "2026-01-16T21:00:00+00:00,110,111,109,110,10000\n",
+                        inst_svc.to_spec(nyse_tcs),
+                        timeframe="1d",
+                    )
+                    ing_svc.ingest_batch(sess, nyse_tcs.id, batch_us, ingest_actor="pg12")
+
+                    ledger = PortfolioAccountingService(ing_svc)
+                    acct = ledger.create_account(
+                        sess,
+                        name="pg12-global-acct",
+                        base_currency="INR",
+                        initial_cash=Decimal("100000"),
+                        environment=ExecutionEnvironment.PAPER,
+                        created_at=datetime(2026, 1, 15, 20, 0, tzinfo=UTC),
+                    )
+                    ord_id, fill_id = uuid.uuid4(), uuid.uuid4()
+                    sess.add(
+                        OrderModel(
+                            id=ord_id,
+                            account_id=acct.id,
+                            instrument_id=nyse_tcs.id,
+                            idempotency_key=f"pg12-{ord_id}",
+                            client_order_id=f"pg12c-{ord_id}",
+                            request_hash="b" * 64,
+                            environment="PAPER",
+                            strategy_id="pg12_strat",
+                            side="BUY",
+                            order_type="MARKET",
+                            time_in_force="DAY",
+                            quantity=Decimal("10"),
+                            filled_quantity=Decimal("10"),
+                            status="FILLED",
+                            fee_schedule_code="ZERO_FEE",
+                            reserved_cash_amount=Decimal("0"),
+                            created_at=datetime(2026, 1, 15, 21, 0, tzinfo=UTC),
+                            updated_at=datetime(2026, 1, 15, 21, 0, tzinfo=UTC),
+                        )
+                    )
+                    sess.flush()
+                    sess.add(
+                        OrderFillModel(
+                            id=fill_id,
+                            order_id=ord_id,
+                            external_fill_id=f"pg12f-{fill_id}",
+                            fill_quantity=Decimal("10"),
+                            fill_price=Decimal("100"),
+                            reference_price=Decimal("100"),
+                            fee_schedule_code="ZERO_FEE",
+                            fees_are_estimate=False,
+                            net_cash_delta=Decimal("-1000"),
+                            filled_at=datetime(2026, 1, 15, 21, 0, tzinfo=UTC),
+                        )
+                    )
+                    sess.flush()
+                    # Cross-currency position/fill tracked without automatic cash-ledger FX swap
+                    gm.record_fx_rate(
+                        sess,
+                        base_currency="USD",
+                        quote_currency="INR",
+                        rate=Decimal("85.00"),
+                        effective_at=datetime(2026, 1, 16, 20, 0, tzinfo=UTC),
+                        source="ecb_sample",
+                        verification_status="VERIFIED",
+                    )
+                    val = gm.evaluate_global_portfolio_valuation(
+                        sess, acct.id, as_of_utc=eval_ts, record_fx_audit=True
+                    )
+                    assert val["fx_complete"] is True
+                    _ = nse_tcs
+                    sess.commit()
+
+                with lp_mgr.get_engine().connect() as lp_conn:
+                    for blocked in (
+                        "UPDATE fx_rates SET rate = 90.0",
+                        "DELETE FROM fx_rates",
+                        "UPDATE fx_conversion_audit_events SET status = 'MISSING'",
+                        "DELETE FROM fx_conversion_audit_events",
                     ):
                         with pytest.raises((IntegrityError, InternalError, ProgrammingError)):
                             lp_conn.execute(text(blocked))

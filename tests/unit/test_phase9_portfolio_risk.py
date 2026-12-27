@@ -1573,3 +1573,91 @@ def test_eod_special_session_missing_coverage_invalid_ohlcv_and_missing_data() -
         assert by_d[date(2026, 1, 8)]["breaks_continuity"] is True
     finally:
         session.close()
+
+
+def test_phase9_calendar_days_vs_trading_sessions_regression() -> None:
+    """25 calendar days (Jan 2-26) only yield 16 NSE sessions (15 returns); 25 sessions yield 24."""
+    session, _ = _make_session()
+    settings = Settings(_env_file=None, TRADING_MODE="paper")
+    try:
+        cal_svc = MarketCalendarService()
+        cal_svc.seed_defaults(session)
+        inst_svc = InstrumentService()
+        inst = inst_svc.register_instrument(
+            session,
+            symbol="NSE24REG",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            sector="IT",
+        )
+        ing_svc = MarketDataIngestionService(inst_svc)
+
+        # Part 1: 25 calendar days starting Jan 2, 2026 contains 8 weekend days + Jan 26 holiday
+        cal_lines = ["timestamp,open,high,low,close,volume"]
+        for i in range(25):
+            dt = datetime(2026, 1, 2, 10, 0, tzinfo=UTC) + timedelta(days=i)
+            px = 100.0 + i * 2.0 - (i % 3) * 3.0
+            cal_lines.append(f"{dt.isoformat()},{px},{px + 2},{px - 2},{px},10000")
+        cal_batch = CsvMarketDataProvider().parse_csv_text(
+            "\n".join(cal_lines), inst_svc.to_spec(inst), timeframe="1d"
+        )
+        ing_svc.ingest_batch(session, inst.id, cal_batch, ingest_actor="p9_cal_reg")
+
+        ledger = PortfolioAccountingService(ing_svc)
+        acct = ledger.create_account(
+            session,
+            name="P9-Cal-vs-Trading",
+            base_currency="INR",
+            initial_cash=Decimal("10000"),
+            environment=ExecutionEnvironment.PAPER,
+            created_at=datetime(2026, 1, 2, 10, 0, tzinfo=UTC),
+        )
+        _record_buy_fill(
+            session,
+            ledger,
+            acct.id,
+            inst,
+            Decimal("10"),
+            Decimal("100"),
+            datetime(2026, 1, 2, 10, 0, tzinfo=UTC),
+        )
+
+        m_cal = AdvancedRiskMetricsService(settings=settings).evaluate_account_risk_metrics(
+            session, acct.id, as_of_utc=datetime(2026, 1, 26, 11, 0, tzinfo=UTC), lookback_bars=60
+        )
+        assert m_cal["observations_count"] == 15
+
+        # Part 2: 25 consecutive valid NSE trading days yields 24 verified daily returns
+        more_lines = ["timestamp,open,high,low,close,volume"]
+        trading_days: list[datetime] = []
+        cand = date(2026, 1, 2)
+        while len(trading_days) < 25:
+            sess_chk = cal_svc.evaluate_session(
+                session, "NSE_CASH", datetime(cand.year, cand.month, cand.day, 5, 0, tzinfo=UTC)
+            )
+            if sess_chk.is_open:
+                trading_days.append(datetime(cand.year, cand.month, cand.day, 10, 0, tzinfo=UTC))
+            cand += timedelta(days=1)
+        for i, dt in enumerate(trading_days):
+            if dt.date() <= date(2026, 1, 26):
+                continue
+            px = 120.0 + i * 2.0 - (i % 3) * 3.0
+            more_lines.append(f"{dt.isoformat()},{px},{px + 2},{px - 2},{px},10000")
+        more_batch = CsvMarketDataProvider().parse_csv_text(
+            "\n".join(more_lines), inst_svc.to_spec(inst), timeframe="1d"
+        )
+        ing_svc.ingest_batch(session, inst.id, more_batch, ingest_actor="p9_cal_reg")
+        m_trade = AdvancedRiskMetricsService(settings=settings).evaluate_account_risk_metrics(
+            session,
+            acct.id,
+            as_of_utc=trading_days[-1] + timedelta(hours=1),
+            lookback_bars=60,
+        )
+        assert m_trade["observations_count"] == 24
+    finally:
+        session.close()

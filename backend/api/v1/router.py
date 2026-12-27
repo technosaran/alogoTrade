@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from backend.api.v1.audit import router as audit_router
 from backend.api.v1.calendars import router as calendars_router
+from backend.api.v1.global_markets import router as global_markets_router
 from backend.api.v1.governance import router as governance_router
 from backend.api.v1.instruments import router as instruments_router
 from backend.api.v1.market_data import router as market_data_router
@@ -22,6 +23,7 @@ api_v1_router = APIRouter()
 api_v1_router.include_router(system_router, tags=["system"])
 api_v1_router.include_router(instruments_router)
 api_v1_router.include_router(calendars_router)
+api_v1_router.include_router(global_markets_router)
 api_v1_router.include_router(market_data_router)
 api_v1_router.include_router(risk_router)
 api_v1_router.include_router(portfolio_router)
