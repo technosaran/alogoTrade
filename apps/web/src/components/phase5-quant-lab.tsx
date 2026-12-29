@@ -225,7 +225,9 @@ export function Phase5QuantLab({
 
   const activeStrategy = strategies.find((s) => s.strategy_id === selectedStrategyId) ?? null;
   const defaultNumericParam =
-    activeStrategy?.parameters.find((p) => p.param_type !== "choice")?.name ?? "fast_period";
+    activeStrategy?.parameters.find(
+      (p) => p.param_type === "int" || p.param_type === "decimal",
+    )?.name ?? "fast_period";
   const effectiveOptAxis = optAxisName.trim() || defaultNumericParam;
   const effectiveSensParam = sensParam.trim() || defaultNumericParam;
 
@@ -693,12 +695,10 @@ export function Phase5QuantLab({
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <BarChart3 className="h-4 w-4 text-primary" />
-          11. Phase 5 Quantitative Research &amp; Optimization Lab
+          Quantitative Research &amp; Optimization Lab
         </CardTitle>
         <CardDescription>
-          Local-first walk-forward validation, bounded optimization (train+validation only),
-          Monte Carlo &amp; DSR overfitting diagnostics, long-only portfolio allocation, and
-          execution cost analysis. All outputs show statistical estimates, never guarantees.
+          Walk-forward validation, parameter optimization, Monte Carlo overfitting checks, and portfolio allocation.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -840,7 +840,7 @@ export function Phase5QuantLab({
 
             {wfResult ? (
               <div className="space-y-3">
-                <div className="rounded-md border border-border bg-muted/20 p-3 text-xs">
+                <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3 text-xs">
                   <p className="font-medium">
                     Summary: {String(wfResult.experiment.summary?.windows_count ?? 0)} windows |
                     Compounded OOS Return:{" "}
@@ -853,6 +853,21 @@ export function Phase5QuantLab({
                     </span>{" "}
                     | OOS used for selection: <span className="font-mono">false</span>
                   </p>
+                  {wfResult.experiment.summary?.overfit_note ? (
+                    <p
+                      className={
+                        wfResult.experiment.summary?.overfit_warning
+                          ? "font-medium text-amber-600 dark:text-amber-300"
+                          : "text-emerald-700 dark:text-emerald-300"
+                      }
+                    >
+                      {String(wfResult.experiment.summary.overfit_note)}
+                      {wfResult.experiment.summary?.is_to_oos_sharpe_ratio &&
+                      wfResult.experiment.summary.is_to_oos_sharpe_ratio !== "Unavailable"
+                        ? ` (IS/OOS Sharpe ratio: ${String(wfResult.experiment.summary.is_to_oos_sharpe_ratio)}x)`
+                        : ""}
+                    </p>
+                  ) : null}
                 </div>
                 <WalkForwardWindowChart
                   windows={wfResult.windows.map((w) => ({

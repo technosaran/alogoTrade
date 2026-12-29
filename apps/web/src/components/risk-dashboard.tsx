@@ -383,7 +383,7 @@ export function RiskDashboard() {
             Portfolio Intelligence &amp; Risk Management
           </h2>
           <p className="text-xs text-muted-foreground sm:text-sm">
-            Phase 9 point-in-time analytics, VaR/CVaR, correlation risk, limits, stress testing, and attribution.
+            Point-in-time risk analytics, VaR/CVaR, correlation, limits, and stress testing.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

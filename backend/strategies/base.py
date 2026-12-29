@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+import json
 from typing import Any, Literal
 
 from backend.core.domain import (
@@ -22,7 +23,7 @@ class StrategyParameterSpec:
     """Typed parameter definition & bounds checked prior to strategy instantiation."""
 
     name: str
-    param_type: Literal["int", "decimal", "choice"]
+    param_type: Literal["int", "decimal", "choice", "json"]
     default: int | str
     description: str
     min_value: int | Decimal | None = None
@@ -136,6 +137,25 @@ def validate_and_normalize_params(
                     f"Parameter '{spec.name}' ('{val_str}') must be one of {list(spec.choices)}."
                 )
             normalized[spec.name] = val_str
+        elif spec.param_type == "json":
+            if isinstance(raw_val, str):
+                try:
+                    parsed_obj = json.loads(raw_val)
+                except ValueError as exc:
+                    raise DomainValidationError(
+                        f"Parameter '{spec.name}' must be valid JSON: {exc}"
+                    ) from exc
+            elif isinstance(raw_val, dict):
+                parsed_obj = raw_val
+            else:
+                raise DomainValidationError(
+                    f"Parameter '{spec.name}' must be a JSON string or mapping."
+                )
+            if not isinstance(parsed_obj, dict):
+                raise DomainValidationError(
+                    f"Parameter '{spec.name}' must decode to a JSON object."
+                )
+            normalized[spec.name] = json.dumps(parsed_obj, sort_keys=True, separators=(",", ":"))
     return normalized
 
 

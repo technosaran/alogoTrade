@@ -98,7 +98,11 @@ class ExecutionReconciliationService:
         int,
         list[dict[str, object]],
     ]:
-        account = session.get(PortfolioAccountModel, account_id)
+        account = session.execute(
+            select(PortfolioAccountModel)
+            .where(PortfolioAccountModel.id == account_id)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
         if account is None:
             raise ResourceNotFoundError(f"Portfolio account '{account_id}' not found.")
 
@@ -158,6 +162,7 @@ class ExecutionReconciliationService:
                 select(OrderModel)
                 .where(OrderModel.account_id == account.id)
                 .order_by(OrderModel.created_at.asc())
+                .execution_options(populate_existing=True)
             )
             .scalars()
             .all()
@@ -409,6 +414,7 @@ class ExecutionReconciliationService:
                 select(PositionModel, InstrumentModel)
                 .join(InstrumentModel, PositionModel.instrument_id == InstrumentModel.id)
                 .where(PositionModel.account_id == account.id)
+                .execution_options(populate_existing=True)
             ).all()
         )
         pos_by_instrument = {pos.instrument_id: (pos, inst) for pos, inst in positions}

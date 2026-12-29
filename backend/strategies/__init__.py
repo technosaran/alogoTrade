@@ -11,16 +11,19 @@ from backend.strategies.base import (
 )
 from backend.strategies.library import (
     BollingerMeanReversionStrategy,
+    CustomDslStrategy,
     EmaCrossoverStrategy,
     MacdCrossoverStrategy,
     RsiThresholdStrategy,
     SmaCrossoverStrategy,
+    TrendMomentumPullbackStrategy,
 )
 from backend.strategies.registry import StrategyRegistry
 
 __all__ = [
     "BaseResearchStrategy",
     "BollingerMeanReversionStrategy",
+    "CustomDslStrategy",
     "EmaCrossoverStrategy",
     "MacdCrossoverStrategy",
     "OrderIntent",
@@ -32,4 +35,5 @@ __all__ = [
     "StrategyParameterSpec",
     "StrategyRegistry",
     "StrategySignalDecision",
+    "TrendMomentumPullbackStrategy",
 ]

@@ -32,6 +32,42 @@ class BollingerBandsSeries:
     lower: tuple[Decimal | None, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class SupertrendSeries:
+    """Aligned SuperTrend line, trend direction (1 bullish, -1 bearish), and active bands."""
+
+    values: tuple[Decimal | None, ...]
+    direction: tuple[Decimal | None, ...]
+    upper_band: tuple[Decimal | None, ...]
+    lower_band: tuple[Decimal | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AdxSeries:
+    """Aligned Wilder ADX, +DI, and -DI series."""
+
+    adx: tuple[Decimal | None, ...]
+    plus_di: tuple[Decimal | None, ...]
+    minus_di: tuple[Decimal | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DonchianSeries:
+    """Aligned trailing Donchian upper, middle, and lower channels."""
+
+    upper: tuple[Decimal | None, ...]
+    middle: tuple[Decimal | None, ...]
+    lower: tuple[Decimal | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StochasticSeries:
+    """Aligned fast %K and smoothed %D stochastic oscillator lines."""
+
+    k_line: tuple[Decimal | None, ...]
+    d_line: tuple[Decimal | None, ...]
+
+
 def _float_to_decimal_or_none(val: float) -> Decimal | None:
     if not math.isfinite(val):
         return None
@@ -264,3 +300,188 @@ def rolling_volatility(
 def volume_ma(bars: Sequence[MarketBar], period: int = 20) -> tuple[Decimal | None, ...]:
     """Simple Moving Average of bar volume with exact warm-up `period - 1`."""
     return sma([b.volume for b in bars], period)
+
+
+def supertrend(
+    bars: Sequence[MarketBar],
+    period: int = 10,
+    multiplier: Decimal = Decimal("3"),
+) -> SupertrendSeries:
+    """Causal SuperTrend indicator built on Wilder ATR; warm-up is `period - 1`."""
+    _validate_period(period, "supertrend_period", minimum=1)
+    if multiplier <= ZERO:
+        raise DomainValidationError("SuperTrend multiplier must be strictly positive.")
+
+    n = len(bars)
+    if n < period:
+        empty = tuple([None] * n)
+        return SupertrendSeries(values=empty, direction=empty, upper_band=empty, lower_band=empty)
+
+    atr_vals = atr(bars, period)
+    vals_out: list[Decimal | None] = [None] * n
+    dir_out: list[Decimal | None] = [None] * n
+    upper_out: list[Decimal | None] = [None] * n
+    lower_out: list[Decimal | None] = [None] * n
+
+    two = Decimal("2")
+    one = Decimal("1")
+    neg_one = Decimal("-1")
+    prev_upper: Decimal | None = None
+    prev_lower: Decimal | None = None
+    prev_dir: Decimal | None = None
+
+    for idx in range(period - 1, n):
+        bar_atr = atr_vals[idx]
+        if bar_atr is None:
+            continue
+        hl2 = (bars[idx].high + bars[idx].low) / two
+        basic_upper = hl2 + multiplier * bar_atr
+        basic_lower = hl2 - multiplier * bar_atr
+
+        if prev_upper is None or prev_lower is None or prev_dir is None:
+            final_upper = basic_upper
+            final_lower = basic_lower
+            cur_dir = one if bars[idx].close >= final_lower else neg_one
+        else:
+            prev_close = bars[idx - 1].close
+            final_upper = (
+                basic_upper if (basic_upper < prev_upper or prev_close > prev_upper) else prev_upper
+            )
+            final_lower = (
+                basic_lower if (basic_lower > prev_lower or prev_close < prev_lower) else prev_lower
+            )
+            if prev_dir == one:
+                cur_dir = neg_one if bars[idx].close < final_lower else one
+            else:
+                cur_dir = one if bars[idx].close > final_upper else neg_one
+
+        cur_val = final_lower if cur_dir == one else final_upper
+        vals_out[idx] = round_money(cur_val)
+        dir_out[idx] = cur_dir
+        upper_out[idx] = round_money(final_upper)
+        lower_out[idx] = round_money(final_lower)
+        prev_upper = final_upper
+        prev_lower = final_lower
+        prev_dir = cur_dir
+
+    return SupertrendSeries(
+        values=tuple(vals_out),
+        direction=tuple(dir_out),
+        upper_band=tuple(upper_out),
+        lower_band=tuple(lower_out),
+    )
+
+
+def adx(bars: Sequence[MarketBar], period: int = 14) -> AdxSeries:
+    """Wilder Directional Movement & ADX (`+DI/-DI` at `period`, `ADX` at `2*period-1`)."""
+    _validate_period(period, "adx_period", minimum=2)
+    n = len(bars)
+    adx_out: list[Decimal | None] = [None] * n
+    pdi_out: list[Decimal | None] = [None] * n
+    mdi_out: list[Decimal | None] = [None] * n
+    if n < period * 2:
+        return AdxSeries(adx=tuple(adx_out), plus_di=tuple(pdi_out), minus_di=tuple(mdi_out))
+
+    trs: list[Decimal] = [ZERO] * n
+    plus_dm: list[Decimal] = [ZERO] * n
+    minus_dm: list[Decimal] = [ZERO] * n
+    for idx in range(1, n):
+        up_move = bars[idx].high - bars[idx - 1].high
+        down_move = bars[idx - 1].low - bars[idx].low
+        plus_dm[idx] = up_move if (up_move > down_move and up_move > ZERO) else ZERO
+        minus_dm[idx] = down_move if (down_move > up_move and down_move > ZERO) else ZERO
+        prev_close = bars[idx - 1].close
+        trs[idx] = max(
+            bars[idx].high - bars[idx].low,
+            abs(bars[idx].high - prev_close),
+            abs(bars[idx].low - prev_close),
+        )
+
+    period_dec = Decimal(period)
+    smooth = Decimal(period - 1)
+    hundred = Decimal("100")
+
+    sm_tr = sum(trs[1 : period + 1], ZERO)
+    sm_pdm = sum(plus_dm[1 : period + 1], ZERO)
+    sm_mdm = sum(minus_dm[1 : period + 1], ZERO)
+    dx_vals: list[Decimal] = []
+
+    for idx in range(period, n):
+        if idx > period:
+            sm_tr = (sm_tr - (sm_tr / period_dec)) + trs[idx]
+            sm_pdm = (sm_pdm - (sm_pdm / period_dec)) + plus_dm[idx]
+            sm_mdm = (sm_mdm - (sm_mdm / period_dec)) + minus_dm[idx]
+
+        pdi = (hundred * sm_pdm / sm_tr) if sm_tr > ZERO else ZERO
+        mdi = (hundred * sm_mdm / sm_tr) if sm_tr > ZERO else ZERO
+        pdi_out[idx] = round_money(pdi)
+        mdi_out[idx] = round_money(mdi)
+        di_sum = pdi + mdi
+        dx = (hundred * abs(pdi - mdi) / di_sum) if di_sum > ZERO else ZERO
+        dx_vals.append(dx)
+
+        if len(dx_vals) == period:
+            cur_adx = sum(dx_vals, ZERO) / period_dec
+            adx_out[idx] = round_money(cur_adx)
+        elif len(dx_vals) > period:
+            prev_adx = adx_out[idx - 1]
+            if prev_adx is not None:
+                cur_adx = (prev_adx * smooth + dx) / period_dec
+                adx_out[idx] = round_money(cur_adx)
+
+    return AdxSeries(adx=tuple(adx_out), plus_di=tuple(pdi_out), minus_di=tuple(mdi_out))
+
+
+def donchian_channel(bars: Sequence[MarketBar], period: int = 20) -> DonchianSeries:
+    """Trailing Donchian price channel over `period` bars (`None` for `< period - 1`)."""
+    _validate_period(period, "donchian_period", minimum=2)
+    n = len(bars)
+    upper_out: list[Decimal | None] = [None] * n
+    mid_out: list[Decimal | None] = [None] * n
+    lower_out: list[Decimal | None] = [None] * n
+    if n < period:
+        return DonchianSeries(upper=tuple(upper_out), middle=tuple(mid_out), lower=tuple(lower_out))
+
+    two = Decimal("2")
+    for idx in range(period - 1, n):
+        win = bars[idx - period + 1 : idx + 1]
+        hi = max(b.high for b in win)
+        lo = min(b.low for b in win)
+        upper_out[idx] = round_money(hi)
+        lower_out[idx] = round_money(lo)
+        mid_out[idx] = round_money((hi + lo) / two)
+    return DonchianSeries(upper=tuple(upper_out), middle=tuple(mid_out), lower=tuple(lower_out))
+
+
+def stochastic(
+    bars: Sequence[MarketBar],
+    k_period: int = 14,
+    d_period: int = 3,
+) -> StochasticSeries:
+    """Fast %K and SMA-smoothed %D stochastic oscillator with exact causal warm-up."""
+    _validate_period(k_period, "k_period", minimum=2)
+    _validate_period(d_period, "d_period", minimum=1)
+    n = len(bars)
+    k_out: list[Decimal | None] = [None] * n
+    d_out: list[Decimal | None] = [None] * n
+    if n < k_period:
+        return StochasticSeries(k_line=tuple(k_out), d_line=tuple(d_out))
+
+    hundred = Decimal("100")
+    fifty = Decimal("50")
+    valid_k: list[Decimal] = []
+    for idx in range(k_period - 1, n):
+        win = bars[idx - k_period + 1 : idx + 1]
+        hh = max(b.high for b in win)
+        ll = min(b.low for b in win)
+        span = hh - ll
+        k_val = (hundred * (bars[idx].close - ll) / span) if span > ZERO else fifty
+        k_rounded = round_money(k_val)
+        k_out[idx] = k_rounded
+        valid_k.append(k_rounded)
+
+    d_raw = sma(valid_k, d_period)
+    offset = k_period - 1
+    for i, d_val in enumerate(d_raw):
+        d_out[offset + i] = d_val
+    return StochasticSeries(k_line=tuple(k_out), d_line=tuple(d_out))

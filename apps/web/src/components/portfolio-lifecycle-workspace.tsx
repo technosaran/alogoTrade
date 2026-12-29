@@ -382,8 +382,7 @@ export function PortfolioLifecycleWorkspace() {
             Paper Portfolio Lifecycle &amp; Orchestration
           </h2>
           <p className="text-sm text-muted-foreground">
-            Controlled research-to-paper promotion, target allocation governance, OMS rebalance
-            proposals, health monitoring &amp; ledger attribution.
+            Research-to-paper promotion, target allocations, rebalance proposals, and attribution.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

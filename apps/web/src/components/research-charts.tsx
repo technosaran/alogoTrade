@@ -33,45 +33,131 @@ function buildPolylinePath(
 export function EquityCurveChart({
   points,
   title = "Equity Curve",
+  grossTotalReturnPct,
+  netTotalReturnPct,
+  totalFrictionCost,
+  initialCapital,
 }: {
   points: BacktestEquityPointItem[];
   title?: string;
+  grossTotalReturnPct?: string | null;
+  netTotalReturnPct?: string | null;
+  totalFrictionCost?: string | null;
+  initialCapital?: string | null;
 }) {
+  const gradId = React.useId().replace(/:/g, "");
   if (points.length === 0) {
     return (
-      <div className="flex h-48 items-center justify-center rounded-md border border-dashed border-border text-xs text-muted-foreground">
+      <div className="flex h-48 items-center justify-center rounded-xl border border-dashed border-border bg-muted/20 text-xs text-muted-foreground">
         No equity curve points available. Select or run a backtest.
       </div>
     );
   }
 
   const values = points.map((p) => Number(p.equity));
-  const minVal = Math.min(...values);
-  const maxVal = Math.max(...values);
+  const initCap = initialCapital != null ? Number(initialCapital) : null;
+  const grossRet = grossTotalReturnPct != null ? Number(grossTotalReturnPct) : null;
+  const grossEndVal =
+    initCap != null && Number.isFinite(initCap) && grossRet != null && Number.isFinite(grossRet)
+      ? initCap * (1 + grossRet / 100)
+      : null;
+
+  const minVal = Math.min(...values, ...(grossEndVal !== null ? [grossEndVal] : []));
+  const maxVal = Math.max(...values, ...(grossEndVal !== null ? [grossEndVal] : []));
   const poly = buildPolylinePath(values, 640, 200, minVal, maxVal);
+  const areaCoords = poly.split(" ");
+  const firstPt = areaCoords[0]?.split(",") ?? ["12", "186"];
+  const lastPt = areaCoords[areaCoords.length - 1]?.split(",") ?? ["628", "14"];
+  const areaPoints = `${firstPt[0]},188 ${poly} ${lastPt[0]},188`;
+  const startVal = values[0] ?? 0;
+  const endVal = values[values.length - 1] ?? 0;
+  const isUp = endVal >= startVal;
+  const strokeColor = isUp ? "#10b981" : "#f43f5e";
+
+  const span = maxVal - minVal || 1;
+  const grossRefY =
+    grossEndVal !== null ? 14 + (1 - (grossEndVal - minVal) / span) * (200 - 28) : null;
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>{title}</span>
-        <span className="font-mono">
-          Min {minVal.toFixed(2)} / Max {maxVal.toFixed(2)}
-        </span>
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span className="font-medium text-foreground/90">{title}</span>
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+          {netTotalReturnPct != null ? (
+            <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
+              Net {netTotalReturnPct}%
+            </span>
+          ) : null}
+          {grossTotalReturnPct != null ? (
+            <span className="rounded-md border border-dashed border-border bg-muted/40 px-2 py-0.5 text-muted-foreground">
+              Gross {grossTotalReturnPct}%
+            </span>
+          ) : null}
+          {totalFrictionCost != null ? (
+            <span className="rounded-md bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+              Drag {totalFrictionCost}
+            </span>
+          ) : null}
+          <span className="rounded-md bg-muted/60 px-2 py-0.5">
+            Min {minVal.toFixed(2)} / Max {maxVal.toFixed(2)}
+          </span>
+        </div>
       </div>
       <svg
         viewBox="0 0 640 200"
         role="img"
         aria-label={title}
-        className="h-48 w-full rounded-md border border-border bg-muted/20"
+        className="h-48 w-full rounded-xl border border-border/80 bg-muted/20"
       >
+        <defs>
+          <linearGradient id={`eq-${gradId}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={strokeColor} stopOpacity="0.28" />
+            <stop offset="100%" stopColor={strokeColor} stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+        {[40, 88, 136, 184].map((y) => (
+          <line
+            key={y}
+            x1="12"
+            y1={y}
+            x2="628"
+            y2={y}
+            stroke="currentColor"
+            strokeOpacity="0.08"
+            strokeDasharray="3,4"
+          />
+        ))}
+        {grossRefY !== null ? (
+          <line
+            x1={firstPt[0]}
+            y1={firstPt[1]}
+            x2={lastPt[0]}
+            y2={grossRefY.toFixed(1)}
+            stroke="#94a3b8"
+            strokeWidth="1.5"
+            strokeDasharray="5,4"
+            strokeOpacity="0.7"
+          />
+        ) : null}
+        <polygon fill={`url(#eq-${gradId})`} points={areaPoints} />
         <polyline
           fill="none"
-          stroke="#10b981"
+          stroke={strokeColor}
           strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
           points={poly}
         />
+        <circle
+          cx={lastPt[0]}
+          cy={lastPt[1]}
+          r="4"
+          fill={strokeColor}
+          stroke="var(--card)"
+          strokeWidth="1.5"
+        />
       </svg>
-      <div className="flex justify-between text-[11px] text-muted-foreground">
+      <div className="flex justify-between font-mono text-[11px] text-muted-foreground">
         <span>{points[0]?.bar_timestamp.slice(0, 10)}</span>
         <span>{points.length} bars</span>
         <span>{points[points.length - 1]?.bar_timestamp.slice(0, 10)}</span>
@@ -85,9 +171,10 @@ export function DrawdownChart({
 }: {
   points: BacktestEquityPointItem[];
 }) {
+  const gradId = React.useId().replace(/:/g, "");
   if (points.length === 0) {
     return (
-      <div className="flex h-40 items-center justify-center rounded-md border border-dashed border-border text-xs text-muted-foreground">
+      <div className="flex h-40 items-center justify-center rounded-xl border border-dashed border-border bg-muted/20 text-xs text-muted-foreground">
         No drawdown data available. Select or run a backtest.
       </div>
     );
@@ -97,23 +184,50 @@ export function DrawdownChart({
   const minVal = Math.min(...values, -0.01);
   const maxVal = 0;
   const poly = buildPolylinePath(values, 640, 160, minVal, maxVal);
+  const areaCoords = poly.split(" ");
+  const firstPt = areaCoords[0]?.split(",") ?? ["12", "14"];
+  const lastPt = areaCoords[areaCoords.length - 1]?.split(",") ?? ["628", "14"];
+  const areaPoints = `${firstPt[0]},14 ${poly} ${lastPt[0]},14`;
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5">
       <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>Drawdown (%)</span>
-        <span className="font-mono">Worst {minVal.toFixed(2)}%</span>
+        <span className="font-medium text-foreground/90">Drawdown (%)</span>
+        <span className="rounded-md bg-rose-500/10 px-2 py-0.5 font-mono text-[11px] text-rose-700 dark:text-rose-300">
+          Worst {minVal.toFixed(2)}%
+        </span>
       </div>
       <svg
         viewBox="0 0 640 160"
         role="img"
         aria-label="Drawdown Chart"
-        className="h-40 w-full rounded-md border border-border bg-muted/20"
+        className="h-40 w-full rounded-xl border border-border/80 bg-muted/20"
       >
+        <defs>
+          <linearGradient id={`dd-${gradId}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#f43f5e" stopOpacity="0.06" />
+            <stop offset="100%" stopColor="#f43f5e" stopOpacity="0.32" />
+          </linearGradient>
+        </defs>
+        {[14, 58, 102, 146].map((y) => (
+          <line
+            key={y}
+            x1="12"
+            y1={y}
+            x2="628"
+            y2={y}
+            stroke="currentColor"
+            strokeOpacity="0.08"
+            strokeDasharray="3,4"
+          />
+        ))}
+        <polygon fill={`url(#dd-${gradId})`} points={areaPoints} />
         <polyline
           fill="none"
           stroke="#f43f5e"
           strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
           points={poly}
         />
       </svg>
@@ -129,7 +243,7 @@ export function ComparisonEquityChart({
   const nonEmpty = seriesList.filter((s) => s.points.length > 0);
   if (nonEmpty.length === 0) {
     return (
-      <div className="flex h-48 items-center justify-center rounded-md border border-dashed border-border text-xs text-muted-foreground">
+      <div className="flex h-48 items-center justify-center rounded-xl border border-dashed border-border bg-muted/20 text-xs text-muted-foreground">
         Select 2 or more compatible runs to compare equity curves.
       </div>
     );
@@ -140,10 +254,13 @@ export function ComparisonEquityChart({
   const maxVal = Math.max(...allVals);
 
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap gap-3 text-xs">
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap gap-2.5 text-xs">
         {nonEmpty.map((s, idx) => (
-          <span key={s.label} className="inline-flex items-center gap-1.5 font-mono">
+          <span
+            key={s.label}
+            className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-muted/40 px-2.5 py-0.5 font-mono text-[11px]"
+          >
             <span
               className="inline-block h-2.5 w-2.5 rounded-full"
               style={{ backgroundColor: PALETTE[idx % PALETTE.length] }}
@@ -156,14 +273,28 @@ export function ComparisonEquityChart({
         viewBox="0 0 640 200"
         role="img"
         aria-label="Strategy Comparison Equity Curves"
-        className="h-48 w-full rounded-md border border-border bg-muted/20"
+        className="h-48 w-full rounded-xl border border-border/80 bg-muted/20"
       >
+        {[40, 88, 136, 184].map((y) => (
+          <line
+            key={y}
+            x1="12"
+            y1={y}
+            x2="628"
+            y2={y}
+            stroke="currentColor"
+            strokeOpacity="0.08"
+            strokeDasharray="3,4"
+          />
+        ))}
         {nonEmpty.map((s, idx) => (
           <polyline
             key={s.label}
             fill="none"
             stroke={PALETTE[idx % PALETTE.length]}
             strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
             points={buildPolylinePath(
               s.points.map((p) => Number(p.equity)),
               640,

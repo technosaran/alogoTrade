@@ -278,7 +278,7 @@ describe("Phase 5 Quant Lab in ResearchWorkspace", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText(/11\. Phase 5 Quantitative Research & Optimization Lab/),
+        screen.getByText(/Quantitative Research & Optimization Lab/),
       ).toBeInTheDocument();
     });
 

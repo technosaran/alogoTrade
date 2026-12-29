@@ -684,3 +684,100 @@ def test_phase11_rebalance_approval_oms_execution_health_gate_attribution_and_re
         assert any(isinstance(r, dict) and "CRITICAL" in str(r.get("reason", "")) for r in blk_rej)
     finally:
         session.close()
+
+
+def test_phase11_reconciliation_refreshes_stale_identity_map_across_sessions(tmp_path: Any) -> None:
+    """Reconciliation under expire_on_commit=False reads committed cash & positions, not cache."""
+    db_file = tmp_path / "p11_recon_cache.db"
+    engine = create_engine(
+        f"sqlite+pysqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    settings = _make_settings()
+
+    with factory() as sess1:
+        MarketCalendarService().seed_defaults(sess1)
+        from backend.execution.fees import FeeScheduleService
+        from backend.risk.policies import RiskPolicyService
+
+        FeeScheduleService().seed_defaults(sess1)
+        RiskPolicyService().seed_default_policy(sess1)
+        RiskPolicyService().update_active_policy(
+            sess1,
+            max_order_notional=Decimal("100000"),
+            max_position_pct=Decimal("0.60"),
+            max_daily_loss=Decimal("10000"),
+            max_open_orders=20,
+            enforce_market_hours=False,
+            kill_switch_enabled=False,
+        )
+        inst_svc = InstrumentService()
+        ing_svc = MarketDataIngestionService(inst_svc)
+        tcs = inst_svc.register_instrument(
+            sess1,
+            symbol="TCS",
+            exchange="NSE",
+            region=MarketRegion.INDIA,
+            asset_class=AssetClass.EQUITY,
+            currency="INR",
+            tick_size=Decimal("0.05"),
+            lot_size=Decimal("1"),
+            calendar_code="NSE_CASH",
+            sector="IT",
+        )
+        fresh_ts = (datetime.now(UTC) - timedelta(minutes=10)).replace(second=0, microsecond=0)
+        b15 = CsvMarketDataProvider().parse_csv_text(
+            f"timestamp,open,high,low,close,volume\n{fresh_ts.isoformat()},100,101,99,100,50000\n",
+            inst_svc.to_spec(tcs),
+            timeframe="15m",
+        )
+        ing_svc.ingest_batch(sess1, tcs.id, b15, ingest_actor="p11-cache")
+        acct = PortfolioAccountingService(ing_svc).create_account(
+            sess1,
+            name="P11-Cache-Acct",
+            base_currency="INR",
+            initial_cash=Decimal("100000"),
+            environment=ExecutionEnvironment.PAPER,
+            created_at=fresh_ts - timedelta(minutes=5),
+        )
+        lc = PortfolioLifecycleService(settings=settings)
+        orch = PortfolioOrchestrationService(settings=settings)
+        d1 = lc.create_allocation_draft(
+            sess1,
+            acct.id,
+            version_label="v1",
+            target_allocations=[
+                {"instrument_id": str(tcs.id), "strategy_id": "S1", "target_weight": "0.30"}
+            ],
+            cash_reserve_pct=Decimal("0.05"),
+            provided_token=_REV_TOKEN,
+        )
+        v1 = uuid.UUID(str(d1["id"]))
+        lc.submit_for_review(sess1, v1, provided_token=_REV_TOKEN)
+        lc.approve_allocation(sess1, v1, reason="ok", provided_token=_REV_TOKEN)
+        lc.activate_allocation(sess1, v1, reason="ok", provided_token=_REV_TOKEN)
+        prop = orch.create_rebalance_proposal(
+            sess1,
+            acct.id,
+            allocation_version_id=v1,
+            proposal_name="p1",
+            provided_token=_REV_TOKEN,
+        )
+        p_id = uuid.UUID(str(prop["id"]))
+        orch.approve_rebalance_proposal(sess1, p_id, reason="ok", provided_token=_REV_TOKEN)
+        sess1.commit()
+
+        # Worker 2 executes the proposal in a separate committed session while sess1 keeps acct
+        with factory() as sess2:
+            ex = PortfolioOrchestrationService(settings=settings).execute_rebalance_proposal(
+                sess2, p_id, reference_timeframe="15m", provided_token=_REV_TOKEN
+            )
+            assert ex["status"] == "EXECUTED"
+            sess2.commit()
+
+        recon = orch.run_lifecycle_reconciliation(sess1, acct.id, provided_token=_REV_TOKEN)
+        assert recon["status"] == "BALANCED", recon["issues"]
+    engine.dispose()

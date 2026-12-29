@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import json
 import math
 
 import pytest
@@ -9,13 +10,17 @@ import pytest
 from backend.core.domain import AssetClass, InstrumentId, InstrumentSpec, MarketBar, MarketRegion
 from backend.core.exceptions import DomainValidationError, ResourceNotFoundError
 from backend.research.indicators import (
+    adx,
     atr,
     bollinger_bands,
+    donchian_channel,
     ema,
     macd,
     rolling_volatility,
     rsi,
     sma,
+    stochastic,
+    supertrend,
     volume_ma,
 )
 from backend.strategies.base import StrategyContext
@@ -190,14 +195,16 @@ def test_all_indicators_have_zero_lookahead_causal_prefix_invariance() -> None:
 
 
 def test_strategy_registry_validation_and_signal_generation() -> None:
-    """All 5 built-in strategies validate params strictly and generate deterministic signals."""
+    """All 6 built-in strategies validate params strictly and generate deterministic signals."""
     metas = StrategyRegistry.list_metadata()
     assert {m.strategy_id for m in metas} == {
         "bollinger_mean_reversion",
+        "custom_dsl_v1",
         "ema_crossover",
         "macd_crossover",
         "rsi_threshold",
         "sma_crossover",
+        "trend_momentum_pullback",
     }
 
     with pytest.raises(ResourceNotFoundError):
@@ -249,3 +256,158 @@ def test_strategy_registry_validation_and_signal_generation() -> None:
         ).action
         == "BUY"
     )
+
+    # Trend + RSI pullback strategy validates parameter bounds & generates BUY / SELL signals
+    with pytest.raises(DomainValidationError, match="fast_ema < slow_ema"):
+        StrategyRegistry.create("trend_momentum_pullback", params={"fast_ema": 20, "slow_ema": 10})
+    tp_strat = StrategyRegistry.create(
+        "trend_momentum_pullback",
+        params={
+            "fast_ema": 2,
+            "slow_ema": 4,
+            "rsi_period": 3,
+            "rsi_pullback_max": "65",
+            "rsi_exit_min": "80",
+            "allocation_pct": "0.85",
+        },
+    )
+    tp_entry_bars = _make_bars(["100", "100", "102", "106", "110", "106", "105", "106"])
+    tp_buy = tp_strat.evaluate_bar(
+        StrategyContext(
+            instrument=spec,
+            timeframe="1d",
+            bars_up_to_now=tp_entry_bars,
+            position_quantity=Decimal("0"),
+            available_cash=Decimal("10000"),
+            equity_value=Decimal("10000"),
+        )
+    )
+    assert tp_buy.action == "BUY"
+    assert tp_buy.target_allocation_pct == Decimal("0.85")
+
+    tp_exit_bars = _make_bars(["100", "102", "105", "109", "115"])
+    assert (
+        tp_strat.evaluate_bar(
+            StrategyContext(
+                instrument=spec,
+                timeframe="1d",
+                bars_up_to_now=tp_exit_bars,
+                position_quantity=Decimal("10"),
+                available_cash=Decimal("1000"),
+                equity_value=Decimal("2150"),
+            )
+        ).action
+        == "SELL"
+    )
+
+
+def test_new_causal_indicators_and_custom_dsl_strategy() -> None:
+    """SuperTrend, ADX, Donchian, Stochastic are zero-lookahead and drive custom_dsl_v1."""
+    closes = [
+        "100",
+        "101",
+        "102",
+        "104",
+        "106",
+        "108",
+        "110",
+        "113",
+        "115",
+        "117",
+        "120",
+        "122",
+        "125",
+    ]
+    bars = _make_bars(closes)
+    st_full = supertrend(bars, period=3, multiplier=Decimal("2"))
+    adx_full = adx(bars, period=3)
+    dc_full = donchian_channel(bars, period=4)
+    sk_full = stochastic(bars, k_period=4, d_period=2)
+
+    assert st_full.direction[:2] == (None, None)
+    assert st_full.direction[-1] == Decimal("1")
+    assert adx_full.adx[-1] is not None and adx_full.plus_di[-1] is not None
+    assert dc_full.upper[:3] == (None, None, None)
+    assert dc_full.upper[-1] == Decimal("127.00000000")
+    assert sk_full.k_line[:3] == (None, None, None)
+    assert sk_full.k_line[-1] is not None and sk_full.d_line[-1] is not None
+
+    # Strictly causal: prefix indicator value equals full-series value at step t
+    for t in (4, 8, len(bars) - 1):
+        prefix = bars[: t + 1]
+        assert supertrend(prefix, period=3, multiplier=Decimal("2")).values[-1] == st_full.values[t]
+        assert adx(prefix, period=3).adx[-1] == adx_full.adx[t]
+        assert donchian_channel(prefix, period=4).upper[-1] == dc_full.upper[t]
+        assert stochastic(prefix, k_period=4, d_period=2).d_line[-1] == sk_full.d_line[t]
+
+    # Validation checks on custom_dsl_v1
+    with pytest.raises(DomainValidationError, match="Unsupported DSL indicator"):
+        StrategyRegistry.create(
+            "custom_dsl_v1",
+            params={
+                "dsl_json": json.dumps(
+                    {
+                        "entry_logic": "AND",
+                        "entry_rules": [{"indicator": "eval_hack", "op": ">"}],
+                        "exit_logic": "OR",
+                        "exit_rules": [{"indicator": "rsi", "op": ">=", "period": 5}],
+                    }
+                )
+            },
+        )
+
+    dsl_strat = StrategyRegistry.create(
+        "custom_dsl_v1",
+        params={
+            "dsl_json": json.dumps(
+                {
+                    "entry_logic": "AND",
+                    "entry_rules": [
+                        {"indicator": "donchian", "op": "breakout_high", "period": 4},
+                        {
+                            "indicator": "supertrend",
+                            "op": "bullish",
+                            "period": 3,
+                            "multiplier": "2",
+                        },
+                    ],
+                    "exit_logic": "OR",
+                    "exit_rules": [
+                        {
+                            "indicator": "stochastic",
+                            "op": "k_above",
+                            "k_period": 4,
+                            "d_period": 2,
+                            "threshold": "80",
+                        },
+                    ],
+                }
+            ),
+            "allocation_pct": "0.80",
+        },
+    )
+    spec = _spec()
+    buy_sig = dsl_strat.evaluate_bar(
+        StrategyContext(
+            instrument=spec,
+            timeframe="1d",
+            bars_up_to_now=bars,
+            position_quantity=Decimal("0"),
+            available_cash=Decimal("10000"),
+            equity_value=Decimal("10000"),
+        )
+    )
+    assert buy_sig.action == "BUY"
+    assert buy_sig.target_allocation_pct == Decimal("0.80")
+
+    sell_sig = dsl_strat.evaluate_bar(
+        StrategyContext(
+            instrument=spec,
+            timeframe="1d",
+            bars_up_to_now=bars,
+            position_quantity=Decimal("10"),
+            available_cash=Decimal("1000"),
+            equity_value=Decimal("2250"),
+        )
+    )
+    assert sell_sig.action == "SELL"

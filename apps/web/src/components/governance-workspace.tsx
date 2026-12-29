@@ -464,8 +464,7 @@ export function GovernanceWorkspace() {
           <ShieldCheck className="h-4 w-4 text-amber-400" />
           <span className="font-semibold">SIMULATED PAPER TRADING GOVERNANCE ONLY:</span>
           <span>
-            Live trading is permanently disabled. Strategies enter simulated paper trading only
-            after immutable versioning, eligibility gates, and explicit human approval.
+            Live trading disabled · Promotion requires versioning, eligibility checks, and human sign-off.
           </span>
         </div>
         <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>

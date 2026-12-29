@@ -81,10 +81,10 @@ export function Phase1EnginePanel() {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold tracking-tight">
-            Phase 1 Core Engine State (Paper Only)
+            Portfolio &amp; Ledger Snapshot
           </h2>
           <p className="text-xs text-muted-foreground">
-            Live read-only view from PostgreSQL. String-encoded Decimal values; zero synthetic data.
+            Live state from PostgreSQL.
           </p>
         </div>
         <Badge variant={state.dbUnavailable ? "warning" : "outline"}>

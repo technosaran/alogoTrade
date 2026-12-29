@@ -777,6 +777,39 @@ class WalkForwardService:
                         and mean_val_sh > ZERO
                         else None
                     )
+                    is_to_oos_sharpe_ratio: Decimal | None = (
+                        round_money(mean_val_sh / mean_oos_sh)
+                        if mean_val_sh is not None
+                        and mean_oos_sh is not None
+                        and mean_oos_sh > ZERO
+                        else None
+                    )
+                    overfit_warning = bool(
+                        mean_val_sh is not None
+                        and mean_val_sh > ZERO
+                        and (
+                            mean_oos_sh is None
+                            or mean_oos_sh <= ZERO
+                            or mean_val_sh > (Decimal("1.5") * mean_oos_sh)
+                        )
+                    )
+                    if overfit_warning and mean_val_sh is not None:
+                        val_sh_lbl = format_decimal(mean_val_sh)
+                        oos_sh_lbl = (
+                            format_decimal(mean_oos_sh)
+                            if mean_oos_sh is not None
+                            else "Unavailable"
+                        )
+                        overfit_note = (
+                            f"Overfit warning: validation Sharpe ({val_sh_lbl}) "
+                            f"exceeds 1.5x OOS Sharpe ({oos_sh_lbl})."
+                        )
+                    elif mean_val_sh is not None and mean_oos_sh is not None:
+                        overfit_note = "Pass: validation vs OOS Sharpe within 1.5x guardrail."
+                    else:
+                        overfit_note = (
+                            "Insufficient Sharpe series for 1.5x overfit guardrail check."
+                        )
                     positive_oos_windows = sum(1 for r in oos_returns if r > ZERO)
                     unique_param_sets = len(set(chosen_hashes))
                     denom_windows = len(chosen_hashes)
@@ -829,6 +862,11 @@ class WalkForwardService:
                                 "sharpe_degradation_pct": format_decimal(sharpe_degradation_pct)
                                 if sharpe_degradation_pct is not None
                                 else "Unavailable",
+                                "is_to_oos_sharpe_ratio": format_decimal(is_to_oos_sharpe_ratio)
+                                if is_to_oos_sharpe_ratio is not None
+                                else "Unavailable",
+                                "overfit_warning": overfit_warning,
+                                "overfit_note": overfit_note,
                                 "unique_selected_param_sets": unique_param_sets,
                                 "parameter_drift_events": param_drift_events,
                                 "parameter_stability_ratio": format_decimal(param_stability_ratio),

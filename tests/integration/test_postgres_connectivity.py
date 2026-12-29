@@ -3649,6 +3649,9 @@ def test_postgres_live_phase9_portfolio_risk_and_acls() -> None:
                                 {"instrument_id": str(inst2.id), "strategy_id": "S2"},
                             ],
                             optimization_method=p10_method,
+                            expected_return_method=(
+                                "JAMES_STEIN_SHRINKAGE" if p10_method == "MEAN_VARIANCE" else "NONE"
+                            ),
                             max_position_pct=Decimal("0.60"),
                             max_sector_pct=Decimal("0.80"),
                             lookback_days=25,

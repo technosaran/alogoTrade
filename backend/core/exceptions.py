@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import InterfaceError, OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.core.money import MonetaryError
@@ -173,6 +174,29 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content=payload.model_dump(mode="json"),
+        )
+
+    @app.exception_handler(OperationalError)
+    @app.exception_handler(InterfaceError)
+    async def handle_db_unavailable(request: Request, exc: Exception) -> JSONResponse:
+        request_id, version = _request_context(request)
+        logger.warning(
+            "Database dependency unavailable",
+            extra={
+                "request_id": request_id,
+                "error_type": type(exc).__name__,
+                "path": request.url.path,
+            },
+        )
+        payload = build_error_response(
+            code="DEPENDENCY_UNAVAILABLE",
+            message="PostgreSQL database is unconfigured or unavailable.",
+            request_id=request_id,
+            version=version,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content=payload.model_dump(mode="json"),
         )
 

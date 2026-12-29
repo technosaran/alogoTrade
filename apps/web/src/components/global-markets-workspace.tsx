@@ -165,11 +165,10 @@ export function GlobalMarketsWorkspace() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="text-2xl font-bold tracking-tight">
-            Global Markets &amp; Multi-Exchange Infrastructure
+            Global Markets &amp; Multi-Exchange
           </h2>
           <p className="text-sm text-muted-foreground">
-            Exchange registry, canonical EXCHANGE:SYMBOL identity, DST calendars, free provider
-            capabilities, multi-currency FX provenance &amp; cross-market risk.
+            Exchange registry, calendars, provider coverage, and multi-currency FX risk.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

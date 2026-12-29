@@ -337,14 +337,14 @@ export function MarketDataDashboard() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="text-xl font-semibold tracking-tight">
-            Market Data &amp; Exchange Infrastructure
+            Market Data &amp; Exchanges
           </h2>
           <p className="text-xs text-muted-foreground">
-            Offline CSV, NSE Bhavcopy, free EOD provenance, calendar coverage, and corporate-action integrity.
+            CSV, NSE Bhavcopy, EOD provenance, calendars, and corporate actions.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="warning">ZERO-COST / DELAYED RESEARCH &amp; PAPER ONLY</Badge>
+          <Badge variant="warning">RESEARCH &amp; PAPER</Badge>
           <select
             aria-label="Dashboard Timeframe"
             className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"

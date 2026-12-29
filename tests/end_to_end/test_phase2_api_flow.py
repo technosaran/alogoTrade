@@ -146,7 +146,7 @@ def test_phase2_full_http_research_and_backtest_comparison_flow() -> None:
                 # 4. Strategy list & validation
                 strat_resp = client.get("/api/v1/research/strategies")
                 assert strat_resp.status_code == 200
-                assert len(strat_resp.json()["data"]) == 5
+                assert len(strat_resp.json()["data"]) == 7
 
                 val_ok = client.post(
                     "/api/v1/research/strategies/validate",

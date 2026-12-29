@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from decimal import Decimal
+import json
 from typing import Any
 
 from backend.core.domain import AssetClass, MarketRegion
@@ -14,6 +15,12 @@ from backend.strategies.base import (
     StrategyMetadata,
     StrategyParameterSpec,
     StrategySignalDecision,
+)
+from backend.strategies.dsl import (
+    DEFAULT_CUSTOM_DSL,
+    ParsedStrategyDsl,
+    evaluate_dsl_rule,
+    parse_strategy_dsl,
 )
 
 _ALL_REGIONS = (MarketRegion.INDIA, MarketRegion.GLOBAL)
@@ -705,3 +712,236 @@ class MacdCrossoverStrategy(BaseResearchStrategy):
                 indicators=snap,
             )
         return StrategySignalDecision(action="HOLD", reason="No MACD crossover.", indicators=snap)
+
+
+class TrendMomentumPullbackStrategy(BaseResearchStrategy):
+    """Long-only EMA trend + RSI pullback entry + momentum/trend exit strategy."""
+
+    METADATA = StrategyMetadata(
+        strategy_id="trend_momentum_pullback",
+        name="Trend + RSI Pullback",
+        description=(
+            "Long-only trend-pullback strategy: confirms an EMA uptrend (fast_ema > slow_ema), "
+            "enters during a controlled RSI pullback with positive bar confirmation, and exits on "
+            "EMA downtrend cross or overbought RSI exhaustion."
+        ),
+        version="1.0.0",
+        supported_asset_classes=_EQUITY_CLASSES,
+        supported_regions=_ALL_REGIONS,
+        supported_timeframes=_TIMEFRAMES,
+        parameters=(
+            StrategyParameterSpec(
+                name="fast_ema",
+                param_type="int",
+                default=8,
+                min_value=2,
+                max_value=100,
+                description="Fast EMA trend-filter period (bars).",
+            ),
+            StrategyParameterSpec(
+                name="slow_ema",
+                param_type="int",
+                default=21,
+                min_value=4,
+                max_value=300,
+                description="Slow EMA baseline trend period (bars).",
+            ),
+            StrategyParameterSpec(
+                name="rsi_period",
+                param_type="int",
+                default=10,
+                min_value=2,
+                max_value=100,
+                description="Wilder RSI lookback period (bars).",
+            ),
+            StrategyParameterSpec(
+                name="rsi_pullback_max",
+                param_type="decimal",
+                default="50.0",
+                min_value=Decimal("20"),
+                max_value=Decimal("68"),
+                description="Maximum RSI allowed for pullback entry while trend is up.",
+            ),
+            StrategyParameterSpec(
+                name="rsi_exit_min",
+                param_type="decimal",
+                default="68.0",
+                min_value=Decimal("52"),
+                max_value=Decimal("95"),
+                description="Overbought RSI take-profit threshold for exit.",
+            ),
+            StrategyParameterSpec(
+                name="allocation_pct",
+                param_type="decimal",
+                default="0.90",
+                min_value=Decimal("0.05"),
+                max_value=Decimal("1.00"),
+                description="Fraction of available equity targeted on BUY signal.",
+            ),
+        ),
+        entry_conditions=(
+            "fast_ema[t] > slow_ema[t] AND rsi[t] <= rsi_pullback_max AND close[t] >= close[t-1]"
+        ),
+        exit_conditions="fast_ema[t] < slow_ema[t] OR rsi[t] >= rsi_exit_min",
+        position_sizing="Cash-settled 1x long allocation_pct of equity rounded down to lot_size.",
+        risk_constraints="Long-only, no leverage, requires fast_ema < slow_ema & pullback < exit.",
+    )
+
+    def validate_cross_parameters(self, params: dict[str, Any]) -> None:
+        if int(params["fast_ema"]) >= int(params["slow_ema"]):
+            raise DomainValidationError("trend_momentum_pullback requires fast_ema < slow_ema.")
+        if Decimal(params["rsi_pullback_max"]) >= Decimal(params["rsi_exit_min"]):
+            raise DomainValidationError(
+                "trend_momentum_pullback requires rsi_pullback_max < rsi_exit_min."
+            )
+
+    def evaluate_bar(self, ctx: StrategyContext) -> StrategySignalDecision:
+        fast_p = int(self._params["fast_ema"])
+        slow_p = int(self._params["slow_ema"])
+        rsi_p = int(self._params["rsi_period"])
+        rsi_entry_max = Decimal(self._params["rsi_pullback_max"])
+        rsi_exit_min = Decimal(self._params["rsi_exit_min"])
+        alloc = Decimal(self._params["allocation_pct"])
+
+        bars = ctx.bars_up_to_now
+        if len(bars) < 2:
+            return StrategySignalDecision(
+                action="HOLD", reason="Insufficient history for trend-pullback evaluation."
+            )
+
+        window = max(slow_p + 2, rsi_p * 3 + 2)
+        closes = [b.close for b in bars[-window:]]
+        f_cur = ema(closes, fast_p)[-1]
+        s_cur = ema(closes, slow_p)[-1]
+        r_cur = rsi(closes, rsi_p)[-1]
+        snap = {"fast_ema": f_cur, "slow_ema": s_cur, "rsi": r_cur}
+        if f_cur is None or s_cur is None or r_cur is None:
+            return StrategySignalDecision(
+                action="HOLD",
+                reason="EMA/RSI warm-up period active.",
+                indicators=snap,
+            )
+
+        if ctx.position_quantity == 0:
+            if f_cur > s_cur and r_cur <= rsi_entry_max and closes[-1] >= closes[-2]:
+                return StrategySignalDecision(
+                    action="BUY",
+                    target_allocation_pct=alloc,
+                    reason=(
+                        f"Uptrend pullback: EMA({fast_p})={f_cur} > EMA({slow_p})={s_cur}, "
+                        f"RSI({rsi_p})={r_cur} <= {rsi_entry_max} with close stabilization"
+                    ),
+                    indicators=snap,
+                )
+            return StrategySignalDecision(
+                action="HOLD",
+                reason="Waiting for EMA uptrend + RSI pullback entry.",
+                indicators=snap,
+            )
+
+        if f_cur < s_cur:
+            return StrategySignalDecision(
+                action="SELL",
+                reason=f"Trend exit: EMA({fast_p})={f_cur} fell below EMA({slow_p})={s_cur}",
+                indicators=snap,
+            )
+        if r_cur >= rsi_exit_min:
+            return StrategySignalDecision(
+                action="SELL",
+                reason=f"Momentum exit: RSI({rsi_p})={r_cur} reached >= {rsi_exit_min}",
+                indicators=snap,
+            )
+        return StrategySignalDecision(
+            action="HOLD", reason="Holding position inside active trend.", indicators=snap
+        )
+
+
+_DEFAULT_DSL_JSON = json.dumps(DEFAULT_CUSTOM_DSL, sort_keys=True, separators=(",", ":"))
+
+
+class CustomDslStrategy(BaseResearchStrategy):
+    """Composable typed StrategyDSL rule engine across 10 causal technical indicators."""
+
+    METADATA = StrategyMetadata(
+        strategy_id="custom_dsl_v1",
+        name="Custom DSL Rule Engine",
+        description=(
+            "Composable AND/OR technical rule strategy supporting RSI, EMA, SMA, MACD, "
+            "Bollinger Bands, SuperTrend, ADX, Donchian Channels, Stochastic, and ATR "
+            "with zero eval/exec and zero lookahead."
+        ),
+        version="1.0.0",
+        supported_asset_classes=_EQUITY_CLASSES,
+        supported_regions=_ALL_REGIONS,
+        supported_timeframes=_TIMEFRAMES,
+        parameters=(
+            StrategyParameterSpec(
+                name="dsl_json",
+                param_type="json",
+                default=_DEFAULT_DSL_JSON,
+                description=(
+                    "Typed StrategyDSL JSON with entry_logic/entry_rules and exit_logic/exit_rules."
+                ),
+            ),
+            StrategyParameterSpec(
+                name="allocation_pct",
+                param_type="decimal",
+                default="0.90",
+                min_value=Decimal("0.05"),
+                max_value=Decimal("1.00"),
+                description="Target portfolio allocation percentage when entering long.",
+            ),
+        ),
+        entry_conditions="Evaluates entry_rules combined with entry_logic (AND / OR) when flat.",
+        exit_conditions="Evaluates exit_rules combined with exit_logic (AND / OR) when long.",
+        position_sizing="Long-only target allocation percentage of account equity.",
+        risk_constraints="No short selling, no leverage, strict causal warmup & bounds checks.",
+    )
+
+    _dsl: ParsedStrategyDsl
+
+    def validate_cross_parameters(self, params: dict[str, Any]) -> None:
+        self._dsl = parse_strategy_dsl(str(params["dsl_json"]))
+
+    @staticmethod
+    def _combine_rules(
+        logic: str,
+        outcomes: Sequence[tuple[bool | None, str]],
+    ) -> tuple[bool, list[str]]:
+        if logic == "AND":
+            if any(m is None or not m for m, _ in outcomes):
+                return False, [msg for m, msg in outcomes if not m]
+            return True, [msg for _, msg in outcomes]
+        matched_msgs = [msg for m, msg in outcomes if m is True]
+        return len(matched_msgs) > 0, matched_msgs
+
+    def evaluate_bar(self, ctx: StrategyContext) -> StrategySignalDecision:
+        bars = ctx.bars_up_to_now
+        closes = [b.close for b in bars]
+        alloc = Decimal(self._params["allocation_pct"])
+
+        if ctx.position_quantity == 0:
+            outcomes = [evaluate_dsl_rule(r, bars, closes) for r in self._dsl.entry_rules]
+            fired, reasons = self._combine_rules(self._dsl.entry_logic, outcomes)
+            if fired:
+                return StrategySignalDecision(
+                    action="BUY",
+                    target_allocation_pct=alloc,
+                    reason=f"DSL BUY ({self._dsl.entry_logic}): " + "; ".join(reasons),
+                )
+            return StrategySignalDecision(
+                action="HOLD",
+                reason="Waiting for StrategyDSL entry rules.",
+            )
+
+        outcomes = [evaluate_dsl_rule(r, bars, closes) for r in self._dsl.exit_rules]
+        fired, reasons = self._combine_rules(self._dsl.exit_logic, outcomes)
+        if fired:
+            return StrategySignalDecision(
+                action="SELL",
+                reason=f"DSL SELL ({self._dsl.exit_logic}): " + "; ".join(reasons),
+            )
+        return StrategySignalDecision(
+            action="HOLD",
+            reason="Holding long position inside StrategyDSL rules.",
+        )

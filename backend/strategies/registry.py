@@ -6,10 +6,12 @@ from backend.core.exceptions import ResourceNotFoundError
 from backend.strategies.base import BaseResearchStrategy, StrategyMetadata
 from backend.strategies.library import (
     BollingerMeanReversionStrategy,
+    CustomDslStrategy,
     EmaCrossoverStrategy,
     MacdCrossoverStrategy,
     RsiThresholdStrategy,
     SmaCrossoverStrategy,
+    TrendMomentumPullbackStrategy,
 )
 
 
@@ -22,6 +24,8 @@ class StrategyRegistry:
         RsiThresholdStrategy.METADATA.strategy_id: RsiThresholdStrategy,
         BollingerMeanReversionStrategy.METADATA.strategy_id: BollingerMeanReversionStrategy,
         MacdCrossoverStrategy.METADATA.strategy_id: MacdCrossoverStrategy,
+        TrendMomentumPullbackStrategy.METADATA.strategy_id: TrendMomentumPullbackStrategy,
+        CustomDslStrategy.METADATA.strategy_id: CustomDslStrategy,
     }
 
     @classmethod

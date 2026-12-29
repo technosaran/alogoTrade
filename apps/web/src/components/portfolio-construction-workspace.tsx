@@ -362,7 +362,7 @@ export function PortfolioConstructionWorkspace() {
             Portfolio Construction &amp; Strategy Allocation
           </h2>
           <p className="text-xs text-muted-foreground sm:text-sm">
-            Phase 10 long-only, cash-settled optimization (1x max), risk budgeting, and research-only rebalancing.
+            Long-only cash-settled optimization (1x max), risk budgeting, and rebalancing simulations.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -688,7 +688,7 @@ export function PortfolioConstructionWorkspace() {
                   <Layers className="h-4 w-4" /> Risk Budgeting (Actual vs Target)
                 </CardTitle>
                 <CardDescription>
-                  Euler MRC / Component Risk · Phase 9 Live Data Status:{" "}
+                  Euler MRC &amp; Component Risk · Live Data Status:{" "}
                   {accountRiskBudget?.risk_data_status ?? "UNAVAILABLE"}
                 </CardDescription>
               </div>

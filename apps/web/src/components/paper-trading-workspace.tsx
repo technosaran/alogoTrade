@@ -623,29 +623,30 @@ export function PaperTradingWorkspace() {
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-2xl font-semibold tracking-tight">
-              Paper Trading & Execution Reliability
-            </h2>
-            <Badge variant="outline">Simulated Only • Live Disabled</Badge>
+      <div className="relative overflow-hidden rounded-2xl border border-border/80 bg-gradient-to-br from-card via-card to-emerald-500/[0.06] p-5 shadow-sm sm:p-6">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-2xl font-semibold tracking-tight">
+                Paper Trading
+              </h2>
+              <Badge variant="success">Paper Mode · Live Off</Badge>
+            </div>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Sessions, OHLC execution, OMS order book, and ledger reconciliation.
+            </p>
           </div>
-          <p className="text-sm text-muted-foreground">
-            Persistent paper sessions, deterministic OHLC order lifecycle, double-entry
-            reservations, and restart reconciliation.
-          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void loadWorkspace()}
+            disabled={loading || busyAction !== null}
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            <span>{loading ? "Refreshing..." : "Refresh Workspace"}</span>
+          </Button>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => void loadWorkspace()}
-          disabled={loading || busyAction !== null}
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-          <span>{loading ? "Refreshing..." : "Refresh Workspace"}</span>
-        </Button>
       </div>
 
       {errorBanner && (
@@ -729,67 +730,85 @@ export function PaperTradingWorkspace() {
 
         {selectedAccount ? (
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <Card>
+            <Card className="border-t-2 border-t-sky-500/70">
               <CardHeader className="pb-2">
                 <CardDescription>Cash & Available Buying Power</CardDescription>
-                <CardTitle className="text-xl">
+                <CardTitle className="font-mono text-2xl font-semibold tracking-tight">
                   {displayDecimal(selectedAccount.cash_balance, selectedAccount.base_currency)}
                 </CardTitle>
               </CardHeader>
-              <CardContent className="space-y-1 text-xs text-muted-foreground">
-                <div>
-                  Available Cash:{" "}
-                  <span className="font-mono text-foreground">
+              <CardContent className="space-y-1.5 text-xs text-muted-foreground">
+                <div className="flex items-center justify-between">
+                  <span>Available Cash</span>
+                  <span className="font-mono font-medium text-foreground">
                     {displayDecimal(selectedAccount.available_cash, selectedAccount.base_currency)}
                   </span>
                 </div>
-                <div>
-                  Reserved Cash:{" "}
-                  <span className="font-mono text-foreground">
+                <div className="flex items-center justify-between">
+                  <span>Reserved Cash</span>
+                  <span className="font-mono font-medium text-foreground">
                     {displayDecimal(selectedAccount.reserved_cash, selectedAccount.base_currency)}
                   </span>
                 </div>
               </CardContent>
             </Card>
 
-            <Card>
+            <Card className="border-t-2 border-t-emerald-500/70">
               <CardHeader className="pb-2">
                 <CardDescription>Account Equity & P&amp;L</CardDescription>
-                <CardTitle className="text-xl">
+                <CardTitle className="font-mono text-2xl font-semibold tracking-tight">
                   {displayDecimal(selectedAccount.equity_value, selectedAccount.base_currency)}
                 </CardTitle>
               </CardHeader>
-              <CardContent className="space-y-1 text-xs text-muted-foreground">
-                <div>
-                  Realized P&amp;L:{" "}
-                  <span className="font-mono text-foreground">
+              <CardContent className="space-y-1.5 text-xs text-muted-foreground">
+                <div className="flex items-center justify-between">
+                  <span>Realized P&amp;L</span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      Number(selectedAccount.realized_pnl) > 0
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : Number(selectedAccount.realized_pnl) < 0
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-foreground"
+                    }`}
+                  >
                     {displayDecimal(selectedAccount.realized_pnl, selectedAccount.base_currency)}
                   </span>
                 </div>
-                <div>
-                  Unrealized P&amp;L:{" "}
-                  <span className="font-mono text-foreground">
+                <div className="flex items-center justify-between">
+                  <span>Unrealized P&amp;L</span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      selectedAccount.unrealized_pnl && Number(selectedAccount.unrealized_pnl) > 0
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : selectedAccount.unrealized_pnl && Number(selectedAccount.unrealized_pnl) < 0
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-foreground"
+                    }`}
+                  >
                     {displayDecimal(selectedAccount.unrealized_pnl, selectedAccount.base_currency)}
                   </span>
                 </div>
               </CardContent>
             </Card>
 
-            <Card>
+            <Card className="border-t-2 border-t-violet-500/70">
               <CardHeader className="pb-2">
                 <CardDescription>Execution Activity Summary</CardDescription>
-                <CardTitle className="text-xl">
+                <CardTitle className="font-mono text-2xl font-semibold tracking-tight">
                   {activeSessionsCount} Running Sessions
                 </CardTitle>
               </CardHeader>
-              <CardContent className="space-y-1 text-xs text-muted-foreground">
-                <div>
-                  Pending / Active Orders:{" "}
-                  <span className="font-mono text-foreground">{pendingOrders.length}</span>
+              <CardContent className="space-y-1.5 text-xs text-muted-foreground">
+                <div className="flex items-center justify-between">
+                  <span>Pending / Active Orders</span>
+                  <span className="font-mono font-medium text-foreground">
+                    {pendingOrders.length}
+                  </span>
                 </div>
-                <div>
-                  Held Positions:{" "}
-                  <span className="font-mono text-foreground">
+                <div className="flex items-center justify-between">
+                  <span>Held Positions</span>
+                  <span className="font-mono font-medium text-foreground">
                     {selectedAccount.positions.filter((p) => Number(p.quantity) > 0).length}
                   </span>
                 </div>
@@ -801,7 +820,7 @@ export function PaperTradingWorkspace() {
             <CardHeader>
               <CardTitle className="text-base">No Paper Trading Account Found</CardTitle>
               <CardDescription>
-                Create a zero-cost simulated paper portfolio account in PostgreSQL to begin.
+                Create a paper portfolio account to begin.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -906,8 +925,7 @@ export function PaperTradingWorkspace() {
                   </Badge>
                 </div>
                 <CardDescription>
-                  Marked chronologically from double-entry ledger cash and real persisted OHLCV
-                  closes ({activeOpsReport.reporting_timezone}).
+                  Marked from ledger cash &amp; OHLCV closes ({activeOpsReport.reporting_timezone}).
                 </CardDescription>
               </CardHeader>
               <CardContent className="grid gap-4 sm:grid-cols-2">
@@ -1039,8 +1057,7 @@ export function PaperTradingWorkspace() {
               <span>Market Data Ingestion (CSV &amp; Free Delayed EOD)</span>
             </CardTitle>
             <CardDescription>
-              Zero-cost CSV import or optional free Stooq EOD feed with explicit timestamp,
-              timezone, and delay provenance. Never fabricates candles.
+              Import CSV or Stooq EOD bars with timestamp provenance.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -1238,7 +1255,7 @@ export function PaperTradingWorkspace() {
               <span>Paper Trading Sessions</span>
             </CardTitle>
             <CardDescription>
-              Create, start, pause, resume, stop, and drive bar-by-bar event execution.
+              Manage sessions and step bar-by-bar execution.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -1601,7 +1618,7 @@ export function PaperTradingWorkspace() {
               <span>Submit Paper Order</span>
             </CardTitle>
             <CardDescription>
-              Every order passes PreTradeRiskValidator before Paper OMS and double-entry reservation.
+              Pre-trade risk validated before double-entry cash reservation.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -1724,7 +1741,7 @@ export function PaperTradingWorkspace() {
           <CardHeader>
             <CardTitle className="text-base">Order Book & Lifecycle Inspector</CardTitle>
             <CardDescription>
-              View order states, cancel/expire eligible orders, and inspect partial fills &amp; risk.
+              Inspect order status, fills, and risk evaluations.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -1886,7 +1903,7 @@ export function PaperTradingWorkspace() {
               <span>Accounting Reconciliation &amp; Restart Recovery</span>
             </CardTitle>
             <CardDescription>
-              Verify orders, fills, positions, cash reserves, and double-entry ledger balances.
+              Verify orders, fills, positions, and ledger balances.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -2029,8 +2046,7 @@ export function PaperTradingWorkspace() {
                   <span>Paper Trading Operational Reports</span>
                 </CardTitle>
                 <CardDescription>
-                  Daily summaries, strategy breakdown, execution quality &amp; slippage, risk
-                  breaches, and data-quality warnings from persisted PostgreSQL records
+                  Daily P&amp;L, strategy breakdown, execution quality, and warnings
                   {activeOpsReport ? ` (As of ${activeOpsReport.as_of_utc})` : ""}.
                 </CardDescription>
               </div>
@@ -2068,7 +2084,7 @@ export function PaperTradingWorkspace() {
             )}
             {!activeOpsReport ? (
               <p className="text-muted-foreground">
-                Select or create a paper trading account to inspect Phase 6 operational reports.
+                Select or create a paper trading account to inspect operational reports.
               </p>
             ) : reportTab === "daily" ? (
               activeOpsReport.daily_summaries.length === 0 ? (

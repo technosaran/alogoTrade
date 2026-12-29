@@ -7,16 +7,14 @@ describe("SystemStatusPanel", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders Phase 0 honest empty states without fake market data", async () => {
+  it("renders workstation status and module launchpad cleanly when backend is offline", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Connection refused"));
 
     render(<SystemStatusPanel />);
 
     expect(screen.getByText("System Foundation Status")).toBeInTheDocument();
-    expect(
-      screen.getByText("Phase 1+ Subsystems (Honest Empty State)"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Market Data Ingestion")).toBeInTheDocument();
+    expect(screen.getByText("Quant Workstation Modules")).toBeInTheDocument();
+    expect(screen.getByText("Paper Trading")).toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByText("Unreachable")).toBeInTheDocument();

@@ -213,7 +213,9 @@ class StrategyEvaluationService:
         base_strat.validate_compatibility(ctx.spec, ctx.timeframe)
 
         # Resolve sensitivity parameter & grid before creating durable job so bad inputs fail fast
-        numeric_params = [p.name for p in strategy_meta.parameters if p.param_type != "choice"]
+        numeric_params = [
+            p.name for p in strategy_meta.parameters if p.param_type in {"int", "decimal"}
+        ]
         eff_sens_param = sensitivity_param or (
             numeric_params[0] if numeric_params else strategy_meta.parameters[0].name
         )
@@ -400,7 +402,7 @@ class StrategyEvaluationService:
                                 p_spec = next(
                                     p for p in strategy_meta.parameters if p.name == eff_sens_param
                                 )
-                                if p_spec.param_type != "choice":
+                                if p_spec.param_type in {"int", "decimal"}:
                                     eff_wf_axes = [
                                         ParameterAxisSpec(
                                             name=eff_sens_param,

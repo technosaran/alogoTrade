@@ -222,3 +222,33 @@ def test_db_session_commit_failure_returns_500_before_sending_200() -> None:
 
     assert res.status_code == 500
     assert "deferred commit failure" not in res.text
+
+
+def test_operational_error_returns_503_with_cors_headers() -> None:
+    """SQLAlchemy OperationalError returns sanitized 503 JSON inside CORSMiddleware."""
+    from sqlalchemy.exc import OperationalError
+
+    app = create_app(
+        Settings(
+            _env_file=None,
+            APP_ENV="test",
+            CORS_ORIGINS=["http://127.0.0.1:3000"],
+        )
+    )
+
+    @app.get("/api/v1/_test-db-down")
+    def _route() -> dict[str, bool]:
+        raise OperationalError("SELECT 1", {}, OSError("connection refused"))
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/v1/_test-db-down",
+            headers={"Origin": "http://127.0.0.1:3000"},
+        )
+
+    assert res.status_code == 503
+    assert res.headers.get("access-control-allow-origin") == "http://127.0.0.1:3000"
+    body = res.json()
+    assert body["success"] is False
+    assert body["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert "connection refused" not in res.text

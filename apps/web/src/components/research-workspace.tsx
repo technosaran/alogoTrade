@@ -404,14 +404,13 @@ export function ResearchWorkspace() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-semibold tracking-tight">
-            Quantitative Research &amp; Backtesting Workspace
+            Research &amp; Backtesting
           </h2>
           <p className="text-xs text-muted-foreground">
-            Deterministic event-driven historical simulation isolated from Phase 1 paper trading.
-            Zero look-ahead, zero fabricated market data.
+            Historical datasets, causal strategies, and cost-adjusted simulations.
           </p>
         </div>
-        <Badge variant="outline">Backtesting Mode · Live Trading Locked Off</Badge>
+        <Badge variant="outline">Backtest · Live Off</Badge>
       </div>
 
       {loading ? (
@@ -445,10 +444,10 @@ export function ResearchWorkspace() {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <Database className="h-4 w-4 text-primary" />
-            1. Historical Data &amp; Validation Reports
+            Historical Datasets
           </CardTitle>
           <CardDescription>
-            Import immutable versioned OHLCV CSV datasets. Never overwrites existing versions.
+            Import versioned OHLCV CSV datasets.
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-6 lg:grid-cols-2">
@@ -694,10 +693,10 @@ export function ResearchWorkspace() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <BarChart3 className="h-4 w-4 text-primary" />
-              2. Strategy Library ({strategies.length})
+              Strategy Library ({strategies.length})
             </CardTitle>
             <CardDescription>
-              Registered deterministic Python strategies (no eval/exec).
+              Built-in deterministic strategies and custom DSL engine.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -735,10 +734,10 @@ export function ResearchWorkspace() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <SlidersHorizontal className="h-4 w-4 text-primary" />
-              3. Strategy Configuration &amp; 4. Backtest Config
+              Strategy &amp; Backtest Setup
             </CardTitle>
             <CardDescription>
-              Configure validated strategy parameters, fee schedule, slippage, and risk controls.
+              Configure parameters, fee schedule, slippage, and risk limits.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -758,9 +757,74 @@ export function ResearchWorkspace() {
                       Validate Params
                     </Button>
                   </div>
+                    {activeStrategy.strategy_id === "custom_dsl_v1" ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          [
+                            "Trend + RSI + SuperTrend",
+                            JSON.stringify({
+                              entry_logic: "AND",
+                              entry_rules: [
+                                { indicator: "ema", op: "price_above", period: 21 },
+                                { indicator: "rsi", op: "<=", period: 14, threshold: "55" },
+                              ],
+                              exit_logic: "OR",
+                              exit_rules: [
+                                { indicator: "supertrend", op: "bearish", period: 10, multiplier: "3" },
+                                { indicator: "rsi", op: ">=", period: 14, threshold: "72" },
+                              ],
+                            }),
+                          ],
+                          [
+                            "ADX + Donchian Breakout",
+                            JSON.stringify({
+                              entry_logic: "AND",
+                              entry_rules: [
+                                { indicator: "donchian", op: "breakout_high", period: 20 },
+                                { indicator: "adx", op: ">=", period: 14, threshold: "20" },
+                              ],
+                              exit_logic: "OR",
+                              exit_rules: [
+                                { indicator: "donchian", op: "breakout_low", period: 10 },
+                                { indicator: "supertrend", op: "bearish", period: 10, multiplier: "3" },
+                              ],
+                            }),
+                          ],
+                          [
+                            "Bollinger + Stochastic",
+                            JSON.stringify({
+                              entry_logic: "AND",
+                              entry_rules: [
+                                { indicator: "bollinger", op: "below_lower", period: 20, std_dev: "2" },
+                                { indicator: "stochastic", op: "k_below", k_period: 14, d_period: 3, threshold: "25" },
+                              ],
+                              exit_logic: "OR",
+                              exit_rules: [
+                                { indicator: "bollinger", op: "above_mid", period: 20, std_dev: "2" },
+                                { indicator: "stochastic", op: "k_above", k_period: 14, d_period: 3, threshold: "80" },
+                              ],
+                            }),
+                          ],
+                        ].map(([presetLabel, presetJson]) => (
+                          <button
+                            key={presetLabel}
+                            type="button"
+                            onClick={() =>
+                              setStrategyParams((prev) => ({ ...prev, dsl_json: presetJson }))
+                            }
+                            className="rounded-md border border-border bg-muted/50 px-2 py-1 text-[11px] font-medium hover:border-primary/50 hover:bg-muted"
+                          >
+                            {presetLabel}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
                   <div className="grid gap-2 sm:grid-cols-2">
                     {activeStrategy.parameters.map((param) => (
-                      <label key={param.name} className="space-y-1 text-xs">
+                      <label
+                        key={param.name}
+                        className={`space-y-1 text-xs ${param.param_type === "json" ? "sm:col-span-2" : ""}`}
+                      >
                         <span className="font-mono">{param.name}</span>
                         {param.param_type === "choice" ? (
                           <select
@@ -780,6 +844,19 @@ export function ResearchWorkspace() {
                               </option>
                             ))}
                           </select>
+                        ) : param.param_type === "json" ? (
+                          <textarea
+                            aria-label={`Param ${param.name}`}
+                            rows={4}
+                            value={strategyParams[param.name] ?? String(param.default)}
+                            onChange={(e) =>
+                              setStrategyParams((prev) => ({
+                                ...prev,
+                                [param.name]: e.target.value,
+                              }))
+                            }
+                            className="w-full rounded-md border border-border bg-background px-2 py-1.5 font-mono text-[11px]"
+                          />
                         ) : (
                           <input
                             aria-label={`Param ${param.name}`}
@@ -986,10 +1063,10 @@ export function ResearchWorkspace() {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <Activity className="h-4 w-4 text-primary" />
-            5. Backtest Results, 7. Equity Curve, 8. Drawdown &amp; 9. Performance Metrics
+            Backtest Results &amp; Analytics
           </CardTitle>
           <CardDescription>
-            Immutable simulation runs preserving strategy version, dataset checksum, and assumptions.
+            Equity curve, drawdown, and risk-adjusted metrics.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
@@ -1060,6 +1137,18 @@ export function ResearchWorkspace() {
                 <EquityCurveChart
                   points={runEquity}
                   title={`Equity Curve (${selectedRun.strategy_id})`}
+                  grossTotalReturnPct={selectedRun.metrics.gross_total_return_pct ?? null}
+                  netTotalReturnPct={selectedRun.metrics.total_return_pct}
+                  totalFrictionCost={
+                    selectedRun.metrics.total_transaction_costs != null &&
+                    selectedRun.metrics.total_slippage_cost != null
+                      ? (
+                          Number(selectedRun.metrics.total_transaction_costs) +
+                          Number(selectedRun.metrics.total_slippage_cost)
+                        ).toFixed(2)
+                      : null
+                  }
+                  initialCapital={selectedRun.initial_capital}
                 />
                 <DrawdownChart points={runEquity} />
               </div>
@@ -1149,10 +1238,10 @@ export function ResearchWorkspace() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">
-            6. Trade History ({runTrades.length} shown{runTrades.length >= 200 ? " — capped at 200" : ""})
+            Trade History ({runTrades.length} shown{runTrades.length >= 200 ? " — capped at 200" : ""})
           </CardTitle>
           <CardDescription>
-            Closed round-trip fills with entry/exit timestamps, fees, slippage, and net P&amp;L.
+            Closed round-trip fills, fees, slippage, and net P&amp;L.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -1200,10 +1289,10 @@ export function ResearchWorkspace() {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <GitCompare className="h-4 w-4 text-primary" />
-            10. Strategy Comparison ({compareIds.length} selected)
+            Strategy Comparison ({compareIds.length} selected)
           </CardTitle>
           <CardDescription>
-            Compare 2+ runs sharing identical instrument, timeframe, date range, capital, and fees.
+            Compare 2+ runs with matching instrument, timeframe, capital, and fees.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">

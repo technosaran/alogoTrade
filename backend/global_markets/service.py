@@ -13,6 +13,7 @@ import uuid
 
 import numpy as np
 from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from backend.backtesting.metrics import compute_periods_per_year
@@ -328,34 +329,41 @@ class GlobalMarketService:
         """Idempotently seed standard exchange registry entries & exchange CA conventions."""
         self._calendars.seed_defaults(session)
         now_utc = datetime.now(UTC)
+        dialect_name = session.get_bind().dialect.name
         for spec in DEFAULT_EXCHANGE_SPECS:
             code = str(spec["code"])
             if session.get(ExchangeRegistryModel, code) is None:
-                session.add(
-                    ExchangeRegistryModel(
-                        code=code,
-                        canonical_name=str(spec["canonical_name"]),
-                        mic_code=str(spec["mic_code"]),
-                        country_code=str(spec["country_code"]),
-                        market_region=str(spec["market_region"]),
-                        trading_currency=str(spec["trading_currency"]),
-                        timezone=str(spec["timezone"]),
-                        calendar_code=str(spec["calendar_code"]),
-                        trading_days_json=list(spec["trading_days"]),
-                        session_windows_json=dict(spec["session_windows"]),
-                        supported_asset_classes_json=list(spec["supported_asset_classes"]),
-                        supported_timeframes_json=list(spec["supported_timeframes"]),
-                        settlement_cycle=str(spec["settlement_cycle"]),
-                        settlement_conventions_json=dict(spec["settlement_conventions"]),
-                        default_tick_size=Decimal(str(spec["default_tick_size"])),
-                        default_lot_size=Decimal(str(spec["default_lot_size"])),
-                        compatible_providers_json=list(spec["compatible_providers"]),
-                        support_tier=str(spec["support_tier"]),
-                        is_operationally_supported=bool(spec["is_operationally_supported"]),
-                        limitations_json=list(spec["limitations"]),
-                        updated_at=now_utc,
+                values: dict[str, object] = {
+                    "code": code,
+                    "canonical_name": str(spec["canonical_name"]),
+                    "mic_code": str(spec["mic_code"]),
+                    "country_code": str(spec["country_code"]),
+                    "market_region": str(spec["market_region"]),
+                    "trading_currency": str(spec["trading_currency"]),
+                    "timezone": str(spec["timezone"]),
+                    "calendar_code": str(spec["calendar_code"]),
+                    "trading_days_json": list(spec["trading_days"]),
+                    "session_windows_json": dict(spec["session_windows"]),
+                    "supported_asset_classes_json": list(spec["supported_asset_classes"]),
+                    "supported_timeframes_json": list(spec["supported_timeframes"]),
+                    "settlement_cycle": str(spec["settlement_cycle"]),
+                    "settlement_conventions_json": dict(spec["settlement_conventions"]),
+                    "default_tick_size": Decimal(str(spec["default_tick_size"])),
+                    "default_lot_size": Decimal(str(spec["default_lot_size"])),
+                    "compatible_providers_json": list(spec["compatible_providers"]),
+                    "support_tier": str(spec["support_tier"]),
+                    "is_operationally_supported": bool(spec["is_operationally_supported"]),
+                    "limitations_json": list(spec["limitations"]),
+                    "updated_at": now_utc,
+                }
+                if dialect_name == "postgresql":
+                    session.execute(
+                        pg_insert(ExchangeRegistryModel)
+                        .values(**values)
+                        .on_conflict_do_nothing(index_elements=["code"])
                     )
-                )
+                else:
+                    session.add(ExchangeRegistryModel(**values))
         session.flush()
 
         for rule in DEFAULT_EXCHANGE_CA_RULES:
@@ -368,20 +376,26 @@ class GlobalMarketService:
                 )
             ).scalar_one_or_none()
             if existing_r is None:
-                session.add(
-                    ExchangeCorporateActionRuleModel(
-                        exchange_code=ex_code,
-                        action_type=act_t,
-                        settlement_basis=str(rule["settlement_basis"]),
-                        ex_date_convention=str(rule["ex_date_convention"]),
-                        price_adjustment_formula=str(rule["price_adjustment_formula"]),
-                        tax_withholding_note=str(rule["tax_withholding_note"]),
-                        requires_manual_attestation=bool(rule["requires_manual_attestation"]),
-                        validated=bool(rule["validated"]),
-                        notes=str(rule["notes"]),
-                        updated_at=now_utc,
+                rule_values: dict[str, object] = {
+                    "exchange_code": ex_code,
+                    "action_type": act_t,
+                    "settlement_basis": str(rule["settlement_basis"]),
+                    "ex_date_convention": str(rule["ex_date_convention"]),
+                    "price_adjustment_formula": str(rule["price_adjustment_formula"]),
+                    "tax_withholding_note": str(rule["tax_withholding_note"]),
+                    "requires_manual_attestation": bool(rule["requires_manual_attestation"]),
+                    "validated": bool(rule["validated"]),
+                    "notes": str(rule["notes"]),
+                    "updated_at": now_utc,
+                }
+                if dialect_name == "postgresql":
+                    session.execute(
+                        pg_insert(ExchangeCorporateActionRuleModel)
+                        .values(id=uuid.uuid4(), **rule_values)
+                        .on_conflict_do_nothing(index_elements=["exchange_code", "action_type"])
                     )
-                )
+                else:
+                    session.add(ExchangeCorporateActionRuleModel(**rule_values))
         session.flush()
 
     def _serialize_exchange(self, row: ExchangeRegistryModel) -> dict[str, object]:
